@@ -26,7 +26,7 @@ public:
             {"function", {{"name", "get_time"}, {"description", "Returns the current time"}, {"parameters", {{"type", "object"}, {"properties", {}}}}}}};
     }
 
-    nlohmann::json execute(const nlohmann::json &params) override
+    nlohmann::json execute(const nlohmann::json & /*params*/) override
     {
         auto now = std::chrono::system_clock::now();
         auto time_t_now = std::chrono::system_clock::to_time_t(now);
@@ -91,6 +91,8 @@ int main()
                     break;
                 case agent_sdk::Agent::StreamChunk::DONE:
                     std::cout << "\n";
+                    break;
+                case agent_sdk::Agent::StreamChunk::USAGE:
                     break;
             }
             std::cout.flush(); });

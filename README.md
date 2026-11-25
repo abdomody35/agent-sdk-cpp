@@ -1,420 +1,385 @@
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
-[![Header-only](https://img.shields.io/badge/style-header--only-brightgreen?style=flat-square)](#)
-[![Ollama Ready](https://img.shields.io/badge/ollama-supported-7C3AED?style=flat-square)](#)
-[![OpenRouter](https://img.shields.io/badge/openrouter-supported-7C3AED?style=flat-square)](#)
-
 # agent-sdk-cpp
 
-A modern, header-only C++ library for building intelligent ReAct (Reasoning + Acting) AI agents. Leverage large language models with tool integration for complex, multi-step problem solving.
-
-## Table of Contents
-
-- [Features](#features)
-- [Quick Start](#quick-start)
-- [Installation](#installation)
-- [Usage Examples](#usage-examples)
-- [API Overview](#api-overview)
-- [Tools Integration](#tools-integration)
-- [Streaming Support](#streaming-support)
-- [LLM Providers](#llm-providers)
-- [Configuration](#configuration)
-- [Building Examples](#building-examples)
-- [Dependencies](#dependencies)
-- [Documentation](#documentation)
-- [Contributing](#contributing)
-- [License](#license)
-
-## Features
-
-✨ **ReAct Pattern**: Implement reasoning + acting agents that can use tools and maintain context  
-🔧 **Tool Integration**: Create and integrate custom tools for data access, calculations, and actions  
-🎯 **Multiple Providers**: Support for Ollama (local) and OpenRouter (cloud) LLM providers (more to come in the future)
-📡 **Streaming Responses**: Real-time streaming for both reasoning and responses  
-🏗️ **Builder Pattern**: Fluent API for easy agent construction  
-⚙️ **JSON Configuration**: Configure agents using JSON objects  
-🔒 **Header-Only**: No compilation required - just include and use
-
-## Quick Start
+A modern, header-only C++17 SDK for building tool-using LLM agents. It speaks
+OpenAI-compatible, Ollama, and Anthropic Messages APIs, streams responses,
+executes tools safely, and exposes structured results instead of stringly-typed
+errors.
 
 ```cpp
-#include "agent_sdk.h"
+#include "agent_sdk/agent_sdk.hpp"
 
-// Create a simple conversational agent
-agent_sdk::Agent agent(
-    agent_sdk::LlmProvider::OLLAMA,     // or OPENROUTER
-    "qwen3",                            // model name
-    "You are a helpful assistant.",     // system prompt
-    {}                                  // tools (empty for basic chat)
-    , "YOUR_API_KEY"                    // API KEY for providers that require it
-);
+auto weather = agent_sdk::makeTool(
+    "get_weather", "Return the weather for a city",
+    agent_sdk::make_schema({{"city", {{"type", "string"}}}}, {"city"}),
+    [](const nlohmann::json &args) {
+        return nlohmann::json{{"ok", true}, {"temp_c", 21}};
+    });
 
-// Have a conversation
-nlohmann::json response = agent.processMessage("user", "Hello, how are you?"); //non streaming
-std::cout << response.dump(2) << std::endl;
+agent_sdk::AgentOptions options;
+options.base_url = "http://127.0.0.1:11434";       // Ollama
+agent_sdk::Agent agent(agent_sdk::LlmProvider::OLLAMA, "qwen3", "Be concise.",
+                       {weather}, options);
+
+agent_sdk::AgentResult result = agent.run("user-1", "What's the weather in Cairo?");
+if (!result.ok()) {
+    std::cerr << agent_sdk::to_string(result.error->code) << ": "
+              << result.error->message << '\n';
+}
 ```
+
+## Highlights
+
+- **Header-only C++17** with no build step for consumers.
+- **Three provider dialects**: Ollama native `/api/chat`, OpenAI-compatible
+  `/chat/completions` (OpenRouter, Unsloth, vLLM, llama.cpp, ...), and Anthropic
+  `/v1/messages`.
+- **Terminal tools** end a turn after a successful side effect — no wasted
+  follow-up request, no loop.
+- **Typed results and errors** (`AgentResult`, `Error`, `ErrorCode`,
+  `StopReason`) plus aggregate token usage.
+- **Robust streaming** for fragmented SSE, CRLF lines, reasoning channels
+  (`reasoning`, `reasoning_content`, `thinking` blocks), and multiple tool calls.
+- **Configurable limits**: iterations, loop detection, timeouts, retries,
+  history trimming, token/tool budgets, stop conditions.
+- **Provider escape hatches**: `extra_body`, `extra_headers`, `base_url`,
+  `enable_thinking`, and per-run overrides.
+- **Hooks** for prompt mutation, request mutation, tool allow/deny/rewrite, and
+  auditing.
+- **Cancellation** through an atomic flag, including mid-stream.
+- **Secret hygiene**: API keys are redacted from logs and error details.
+- **Hardened transport**: no `thread_local` stream state, typed network/timeout
+  errors, bounded retries, HTTPS verification controls.
+- **Everything is tested** with a deterministic scenario server, including
+  adversarial fragmentation, resets, timeouts, TLS, concurrency, and soak runs.
+
+## Requirements
+
+- A C++17 compiler (GCC 9+, Clang 10+, MSVC 2019+).
+- CMake 3.16+ when using the CMake package.
+- OpenSSL 3.0+ for HTTPS. Define `AGENT_SDK_ENABLE_HTTPS=OFF` (CMake) or omit
+  `CPPHTTPLIB_OPENSSL_SUPPORT` for HTTP-only builds.
+- No external dependencies at runtime: `nlohmann/json` and `cpp-httplib` are
+  vendored and pinned.
 
 ## Installation
 
-### Requirements
+### CMake (add_subdirectory)
 
-- **C++17 or later** - GCC 7+, Clang 5+, MSVC 2017+
-- **CMake 3.10+** (for building examples)
-- **LLM Access** - Either local Ollama instance or OpenRouter API key
-
-agent-sdk-cpp depends on two header-only libraries:
-
-1. **[nlohmann/json](https://github.com/nlohmann/json)** - JSON for Modern C++
-2. **[cpp-httplib](https://github.com/yhirose/cpp-httplib)** - HTTP/HTTPS client
-
-### Setup
-
-1. **Download dependencies:**
-
-   ```bash
-   # Download nlohmann/json
-   wget https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp -O nlohmann/json.hpp
-   ```
-
-   Download cpp-httplib from [Github](https://github.com/yhirose/cpp-httplib/blob/master/httplib.h)
-
-2. **Include in your project:**
-
-   ```cpp
-   #include "agent_sdk.h"
-
-   // That's it! The library is header-only.
-   ```
-
-### For SSL/HTTPS Support
-
-Define `CPPHTTPLIB_OPENSSL_SUPPORT` in your build and link against OpenSSL:
-
-```cpp
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-#include "agent_sdk.h"
+```cmake
+add_subdirectory(third_party/agent-sdk-cpp)
+target_link_libraries(my_app PRIVATE agent_sdk::agent_sdk)
 ```
 
-## Usage Examples
+### CMake (installed package)
 
-### Basic Chat (No Tools)
-
-```cpp
-#include "agent_sdk.h"
-
-int main() {
-    agent_sdk::Agent agent(
-        agent_sdk::LlmProvider::OLLAMA,
-        "qwen3",
-        "You are a helpful assistant.",
-        {}  // No tools
-    );
-
-    auto response = agent.processMessage("user123", "Hello!"); // not streaming
-    // Process response...
-}
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --install build --prefix /usr/local
 ```
 
-### Agent with Tools
-
-```cpp
-#include "agent_sdk.h"
-#include <memory>
-
-// Custom tool implementation
-class CalculatorTool : public agent_sdk::Tool {
-    std::string getName() const override { return "calculate"; }
-    std::string getDescription() const override { return "Basic calculator"; }
-
-    nlohmann::json getSchema() const override {
-        return {
-            {"type", "function"},
-            {"function", {
-                {"name", "calculate"},
-                {"parameters", {
-                    {"type", "object"},
-                    {"properties", {
-                        {"expression", {{"type", "string"}}}
-                    }},
-                    {"required", {"expression"}}
-                }}
-            }}
-        };
-    }
-
-    nlohmann::json execute(const nlohmann::json& params) override {
-        // Implementation...
-        return {{"result", 42}};
-    }
-};
-
-int main() {
-    auto calc_tool = std::make_shared<CalculatorTool>();
-    std::vector<std::shared_ptr<agent_sdk::Tool>> tools = {calc_tool};
-
-    agent_sdk::Agent agent(
-        agent_sdk::LlmProvider::OLLAMA,
-        "qwen3", // make sure to use a model that supports tool calls
-        "Use tools when needed to help users.",
-        tools
-    );
-
-    // Agent can now use the calculator tool automatically
-    // when users ask for calculations!
-}
+```cmake
+find_package(agent-sdk-cpp CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE agent_sdk::agent_sdk)
 ```
 
-## API Overview
+### Single header
 
-### Core Classes
+Two generated headers are published:
 
-- **`Agent`** - Main agent class for conversational AI with tool integration
-- **`Tool`** - Abstract base class for implementing custom tools
-- **`HttpClient`** - HTTP client for REST API calls (included utility)
-- **`Agent::Builder`** - Fluent builder for agent construction
-- **`Agent::StreamChunk`** - Structure for streaming response data
-
-### Agent Construction Methods
-
-1. **Direct constructor:**
-
-   ```cpp
-   Agent(provider, model, system_prompt, tools, api_key);
-   ```
-
-2. **JSON configuration:**
-
-   ```cpp
-   nlohmann::json config = {
-    {"provider", "OPENROUTER"},
-    {"model", "claude-3-sonnet"},
-    {"system_prompt", "You are a specialized assistant."},
-    {"api_key", "your-key"}
-   };
-
-    agent_sdk::Agent agent(config, tools);
-   ```
-
-3. **Builder pattern:**
-
-   ```cpp
-   agent_sdk::Agent agent = agent_sdk::Agent::Builder()
-    .provider(agent_sdk::LlmProvider::OPENROUTER)
-    .model("gpt-4")
-    .systemPrompt("You are an expert assistant.")
-    .tools(myTools)
-    .apiKey("your-openrouter-key")
-    .build();
-   ```
-
-### Message Processing
-
-- **`processMessage(userId, message)`** - Returns complete response as JSON array
-- **`processMessageStream(userId, message, callback)`** - Streams response in real-time
-
-## Tools Integration
-
-Tools allow agents to perform actions and access external data. Each tool must implement:
-
-- `getName()` - Unique identifier
-- `getDescription()` - Human-readable description
-- `getSchema()` - JSON schema for parameters
-- `execute(parameters)` - Run the tool with given parameters
-
-The agent automatically decides when to use tools based on user queries.
-
-### Example
+| Header | Contents |
+| --- | --- |
+| `single_include/agent_sdk.hpp` | SDK only; requires `nlohmann/json.hpp` and `httplib.h` |
+| `single_include/agent_sdk_standalone.hpp` | SDK + pinned dependencies embedded |
 
 ```cpp
-class GetTimeTool : public agent_sdk::Tool {
-public:
-    std::string getName() const override { return "get_current_time"; }
-    std::string getDescription() const override { return "Get the current time and date"; }
-
-    nlohmann::json getSchema() const override {
-        return {
-            {"type", "function"},
-            {"function", {
-                {"name", "get_current_time"},
-                {"description", "Returns the current date and time"},
-                {"parameters", {{"type", "object"}, {"properties", {}}}}
-            }}
-        };
-    }
-
-    nlohmann::json execute(const nlohmann::json& parameters) override {
-        auto now = std::chrono::system_clock::now();
-        auto time_t_now = std::chrono::system_clock::to_time_t(now);
-
-        std::stringstream ss;
-        ss << std::put_time(std::localtime(&time_t_now), "%Y-%m-%d %H:%M:%S");
-
-        return {{"current_time", ss.str()}, {"message", "The current time is " + ss.str()}};
-    }
-};
+#include "agent_sdk_standalone.hpp"
+// compile with: -lssl -lcrypto -pthread (or without HTTPS: no OpenSSL flags)
 ```
 
-## Streaming Support
+Regenerate after changing modular headers:
 
-Receive responses in real-time with detailed activity:
+```bash
+python3 tools/amalgamate.py
+python3 tools/amalgamate.py --check   # fails on drift
+```
+
+The legacy root header `agent_sdk.h` still forwards to the new API.
+
+## Providers
+
+| Provider | Default endpoint | Auth |
+| --- | --- | --- |
+| `LlmProvider::OLLAMA` | `http://localhost:11434/api/chat` | none |
+| `LlmProvider::OPENROUTER` | `https://openrouter.ai/api/v1/chat/completions` | `OPENROUTER_API_KEY` |
+| `LlmProvider::OPENAI_COMPATIBLE` | requires `base_url` (e.g. `http://127.0.0.1:8888/v1`) | `OPENAI_API_KEY` |
+| `LlmProvider::ANTHROPIC` | `https://api.anthropic.com/v1/messages` | `ANTHROPIC_API_KEY` |
+
+Environment variables are read for the JSON-config constructor when `api_key`
+is omitted. Explicit keys take precedence and are registered for redaction.
 
 ```cpp
-agent.processMessageStream("user", "Calculate 123 + 456", [](const agent_sdk::Agent::StreamChunk& chunk) {
-    switch(chunk.type) {
-        case agent_sdk::Agent::StreamChunk::THINKING:
-            std::cout << "🤔 " << chunk.data["content"] << std::endl;
-            break;
-        case agent_sdk::Agent::StreamChunk::TOOL_CALL:
-            std::cout << "🔧 Using tool: " << chunk.data["tool_name"] << std::endl;
-            break;
-        case agent_sdk::Agent::StreamChunk::TOOL_RESULT:
-            std::cout << "📊 Result: " << chunk.data << std::endl;
-            break;
-        case agent_sdk::Agent::StreamChunk::ASSISTANT_MESSAGE:
-            std::cout << chunk.data["content"];
-            break;
-    }
-});
+agent_sdk::Agent claude(
+    agent_sdk::LlmProvider::ANTHROPIC, "claude-sonnet-4-5", "Be precise.", {});
 ```
 
-## LLM Providers
+## Tools
 
-### Ollama (Local)
-
-- **Free** - Run models locally
-- **Private** - No data sent to external services
-- **Customizable** - Use any model you have installed
+Subclass `agent_sdk::Tool` or use `makeTool`:
 
 ```cpp
-agent_sdk::Agent agent(
-    agent_sdk::LlmProvider::OLLAMA,
-    "qwen3",  // or any model you have
-    system_prompt,
-    tools
-);
+auto write_file = agent_sdk::makeTool(
+    "write_file", "Write the final artifact to disk",
+    agent_sdk::make_schema(
+        {{"path", {{"type", "string"}}}, {"content", {{"type", "string"}}}},
+        {"path", "content"}),
+    [](const nlohmann::json &args) {
+        // ... write the file ...
+        return nlohmann::json{{"ok", true}, {"bytes", args["content"].size()}};
+    },
+    /*terminal=*/true);
 ```
 
-### OpenRouter (Cloud)
+Terminal semantics:
 
-- **Wide variety** - Access to 100+ models including GPT, Claude, Gemini
-- **Pay-per-use** - Cost-effective for occasional use
-- **High quality** - Production-ready models
+- `Tool::isTerminal()` marks a side-effecting tool.
+- `Tool::isTerminalResult(result)` defaults to true unless the result is an
+  object containing `"ok": false`, `"success": false`, or a non-empty
+  `"error"`. Override it for custom result shapes.
+- A successful terminal call stops the turn **without another model request**.
+- A failed terminal call is returned to the model as a normal tool result so it
+  can recover.
+- If any tool in a multi-call batch is terminal and succeeds, the turn stops
+  after the whole batch has been executed in order.
+
+Malformed arguments and unknown tools are never executed: a structured error is
+returned to the model, `success=false` is recorded, and an `ERROR` chunk is
+emitted.
+
+`ToolRegistry` rejects null tools, empty names, and duplicates at construction
+time, so misconfiguration fails fast.
+
+## Running and streaming
 
 ```cpp
-agent_sdk::Agent agent(
-    agent_sdk::LlmProvider::OPENROUTER,
-    "microsoft/wizardlm-2-8x22b",  // or any model
-    system_prompt,
-    tools,
-    "your-openrouter-api-key"     // Required
-);
+agent_sdk::AgentResult result = agent.run("user-1", "Summarize this file.");
+
+result.text;          // concatenated visible text
+result.thinking;      // concatenated reasoning text
+result.tool_calls;    // ordered invocations with parsed args/results/durations
+result.usage;         // aggregated prompt/completion/total tokens
+result.stop_reason;   // Completed, TerminalTool, StopCondition, ...
+result.iterations;
+result.error;         // std::optional<Error>
 ```
+
+Streaming emits `agent_sdk::StreamChunk`:
+
+| Chunk | Payload |
+| --- | --- |
+| `THINKING` | `{"content": "..."}` |
+| `ASSISTANT_MESSAGE` | `{"content": "..."}` |
+| `TOOL_CALL` | `{"tool_name", "arguments", "tool_call_id"}` |
+| `TOOL_RESULT` | `{"tool_name", "result", "tool_call_id", "success", "terminal"}` |
+| `USAGE` | `{"prompt_tokens", "completion_tokens", "total_tokens"}` |
+| `ERROR` | `{"message", "code", "detail"?, "http_status"?, "tool_signature"?}` |
+| `DONE` | `{}` — always the final chunk |
+
+`DONE` is emitted exactly once for every run, including failures and
+cancellation. The legacy `processMessage` / `processMessageStream` API returns or
+streams the same event shapes and remains source-compatible.
 
 ## Configuration
 
-### Compile-Time Options
-
 ```cpp
-// Enable logging (optional)
-#define AGENT_SDK_ENABLE_LOGGING
-
-// Set log level (optional, defaults to Debug)
-#define AGENT_SDK_LOG_LEVEL 1  // 0=Trace, 1=Debug, 2=Info, etc.
-
-// Enable SSL for HTTPS
-#define CPPHTTPLIB_OPENSSL_SUPPORT
+struct AgentOptions {
+    int max_iterations = 10;
+    LoopDetectionOptions loop_detection;   // enabled, max_repeats = 2
+    HttpOptions http;                      // connect/read/write timeouts, TLS
+    RetryOptions retry;                    // max_retries, bounded backoff
+    HistoryOptions history;                // max_messages (0 = unlimited)
+    ModelSettings model;                   // temperature, top_p, max_tokens, stop, ...
+    UsageLimits usage_limits;              // max_total_tokens, max_tool_calls
+    std::map<std::string, nlohmann::json> extra_body;
+    std::map<std::string, std::string> extra_headers;
+    std::string base_url;
+    bool include_tools_when_empty = false;
+    std::vector<StopCondition> stop_conditions;
+};
 ```
 
-### Environment Variables
-
-For production deployments, consider using environment variables for API keys:
+Per-run overrides:
 
 ```cpp
-std::string api_key = std::getenv("OPENROUTER_API_KEY") ?: "";
+agent_sdk::RunOptions run;
+run.max_iterations = 3;
+run.extra_body["enable_thinking"] = false;
+run.extra_headers["X-Request-Id"] = "abc";
+run.read_timeout = std::chrono::seconds(30);
+run.cancel_flag = cancel_flag;   // std::shared_ptr<std::atomic<bool>>
 ```
 
-## Building Examples
+Notes:
 
-1. **Clone and setup:**
+- Tools are omitted from the request when none are registered. Set
+  `include_tools_when_empty` for servers that require the field.
+- `extra_body` overrides generated model fields; per-run values override agent
+  values.
+- A stream that ends without a completion marker (or with no content at all) is
+  reported as `InvalidResponse` instead of a silent success.
+- Retries happen only for retryable failures (timeouts, network errors, 429,
+  5xx) and only before any output has been streamed.
+- History is trimmed in whole turns, preserves the system prompt, and never
+  separates assistant `tool_calls` from `tool` results.
 
-   ```bash
-   git clone https://github.com/abdomody35/agent-sdk-cpp.git
-   cd agent-sdk-cpp
-   ```
+### JSON configuration
 
-2. **Create build directory:**
+```cpp
+agent_sdk::Agent agent(nlohmann::json{
+    {"provider", "OPENAI_COMPATIBLE"},
+    {"model", "unsloth/Qwen3-8B"},
+    {"base_url", "http://127.0.0.1:8888/v1"},
+    {"api_key", "sk-..."},
+    {"system_prompt", "You are a precise coding agent."},
+    {"max_iterations", 8},
+    {"read_timeout_ms", 300000},
+    {"max_history_messages", 40},
+    {"temperature", 0.2},
+    {"extra_body", {{"enable_thinking", false}}}
+}, tools);
+```
 
-   ```bash
-   mkdir build && cd build
-   ```
+Invalid types and unknown providers throw `std::invalid_argument` with a
+specific message.
 
-3. **Configure with CMake:**
+## Hooks
 
-   ```cmake
-   cmake_minimum_required(VERSION 3.10)
-   project(AgentExample)
+```cpp
+class Audit : public agent_sdk::AgentHook {
+public:
+    agent_sdk::ToolDecision before_tool(const std::string &, const agent_sdk::ToolCall &call,
+                                        nlohmann::json &args) override {
+        if (call.name == "write_file" && args.value("path", "") == "/etc/passwd")
+            return agent_sdk::ToolDecision::block("path is not allowed");
+        return agent_sdk::ToolDecision::proceed();
+    }
+};
 
-   set(CMAKE_CXX_STANDARD 17)
-   set(CMAKE_CXX_STANDARD_REQUIRED ON)
+agent.addHook(std::make_shared<Audit>());
+```
 
-   # Find dependencies
-   find_package(nlohmann_json CONFIG REQUIRED)
-   find_package(OpenSSL REQUIRED)  # If using SSL
+Available callbacks: `before_agent`, `before_model` (mutate body/headers),
+`after_model`, `before_tool` (allow/deny/rewrite), `after_tool`, `after_agent`.
+Hook exceptions fail the run with `InternalError` and still emit `ERROR` +
+`DONE`.
 
-   # Include agent-sdk-cpp
-   include_directories(${CMAKE_SOURCE_DIR})
+Stop conditions run after each model turn:
 
-   # Define macros
-   add_compile_definitions(
-       AGENT_SDK_ENABLE_LOGGING
-       CPPHTTPLIB_OPENSSL_SUPPORT
-   )
+```cpp
+options.stop_conditions.push_back(
+    agent_sdk::stop_conditions::max_total_tokens(50'000));
+options.stop_conditions.push_back(
+    agent_sdk::stop_conditions::has_terminal_tool_success());
+```
 
-   add_executable(example ../examples/tool_use.cpp)
+## Logging and secrets
 
-   target_link_libraries(example PRIVATE
-       nlohmann_json::nlohmann_json
-       OpenSSL::SSL
-       OpenSSL::Crypto
-   )
-   ```
+Logging is silent by default. Install a callback and level at process scope:
 
-4. **Build:**
+```cpp
+agent_sdk::set_log_level(agent_sdk::LogLevel::Debug);
+agent_sdk::set_logger([](agent_sdk::LogLevel level, const std::string &message) {
+    my_logger(agent_sdk::to_string(level), message);
+});
+```
 
-   ```bash
-   cmake --build . --config Release
-   ```
+Equivalent helpers: `Agent::setLogger`, `Agent::setLogLevel`. Define
+`AGENT_SDK_ENABLE_LOGGING` to log to stderr by default.
 
-## Dependencies
+Every API key passed to an `Agent` is registered for exact-match redaction;
+`Bearer` tokens, `Authorization`/`x-api-key`/`api_key` values, and `sk-...`
+shapes are also scrubbed. Error bodies returned by providers are redacted before
+they reach `Error::detail`.
 
-| Library                                               | Version  | License | Purpose                         |
-| ----------------------------------------------------- | -------- | ------- | ------------------------------- |
-| [nlohmann/json](https://github.com/nlohmann/json)     | v3.11.3+ | MIT     | JSON parsing and serialization  |
-| [cpp-httplib](https://github.com/yhirose/cpp-httplib) | v0.15.3+ | MIT     | HTTP/HTTPS client functionality |
+## Error handling
 
-## Documentation
+```cpp
+enum class ErrorCode {
+    None, AuthError, RateLimited, HttpError, ServerError, Timeout,
+    NetworkError, InvalidResponse, InvalidToolArguments, UnknownTool,
+    ToolExecutionError, MaxIterationsReached, LoopDetected,
+    UsageLimitReached, Cancelled, InvalidConfig, InternalError
+};
+```
 
-- **API Reference**: See inline documentation in `agent_sdk.h`
-- **Examples**: Check the `examples/` directory
-- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md)
+```cpp
+if (!result.ok()) {
+    const auto &error = *result.error;
+    if (error.retryable) { /* your own retry policy */ }
+    log(error.code, error.message, error.detail, error.http_status);
+}
+```
 
-## Contributing
+`StopReason` distinguishes `Completed`, `TerminalTool`, `StopCondition`,
+`MaxIterations`, `LoopDetected`, `UsageLimitReached`, `Cancelled`, and `Error`.
 
-We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) for:
+## Compatibility and migration
 
-- Development setup instructions
-- Code style guidelines
-- How to create custom tools
-- Testing guidelines
-- Pull request process
+- `#include "agent_sdk.h"` still works.
+- The four-argument `Agent(provider, model, system_prompt, tools[, api_key])`
+  constructor is unchanged.
+- `processMessage` / `processMessageStream` keep their signatures and payloads.
+- `HttpClient`, `LogLevel`, and logging helpers moved into `namespace agent_sdk`.
+  For source compatibility during migration, define
+  `AGENT_SDK_LEGACY_GLOBAL_NAMES` to import them into the global namespace.
+
+Intentional hardening changes in 1.0:
+
+- Streaming requires a completion marker; truncated streams are errors.
+- Empty tool schemas are not sent unless `include_tools_when_empty` is set.
+- Tool arguments must be a JSON object; anything else is rejected before
+  execution.
+- `HttpClient` no longer uses `thread_local` state.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full list.
+
+## Building and testing
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
+  -DBUILD_TESTING=ON -DAGENT_SDK_BUILD_EXAMPLES=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+Or simply:
+
+```bash
+./scripts/verify.sh            # amalgamation check + build + tests
+./scripts/verify.sh --asan     # sanitizer build when the runtime is available
+```
+
+The suite covers unit tests (URLs, SSE, buffering, redaction, history), contract
+tests against a deterministic raw-socket scenario server (OpenAI-compatible,
+Ollama, Anthropic, HTTPS), adversarial tests (fragmentation, resets, timeouts,
+malformed payloads, hooks, concurrency, soak), an ODR check across translation
+units, and a standalone-header isolation test.
+
+## Project layout
+
+```
+include/agent_sdk/        modular public headers
+  detail/                 internal utilities (no stability guarantee)
+  providers/              wire-format adapters
+third_party/              pinned nlohmann/json and cpp-httplib
+single_include/           generated single-file distributions
+tests/                    unit, contract, adversarial, ODR, standalone
+examples/                 runnable examples
+tools/amalgamate.py       deterministic single-header generator
+scripts/verify.sh         one-command verification
+```
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) file for details.
-
-## Support
-
-- **Issues**: [GitHub Issues](https://github.com/abdomody35/agent-sdk-cpp/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/abdomody35/agent-sdk-cpp/discussions)
-
----
+MIT. See [LICENSE](LICENSE). Vendored dependencies are MIT-licensed and retain
+their upstream headers.

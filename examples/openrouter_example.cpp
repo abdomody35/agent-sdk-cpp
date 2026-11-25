@@ -8,7 +8,9 @@
  */
 
 #define AGENT_SDK_ENABLE_LOGGING
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
 #define CPPHTTPLIB_OPENSSL_SUPPORT // Required for HTTPS
+#endif
 
 #include "agent_sdk.h"
 #include <iostream>
@@ -120,6 +122,8 @@ int main()
                         break;
                     case agent_sdk::Agent::StreamChunk::DONE:
                         std::cout << "\n";
+                        break;
+                    case agent_sdk::Agent::StreamChunk::USAGE:
                         break;
                 }
                 std::cout.flush(); });
