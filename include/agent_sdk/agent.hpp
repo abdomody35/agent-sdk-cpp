@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/redaction.hpp"
@@ -105,6 +105,7 @@ inline Error sanitize_error(Error error)
 {
     error.message = sanitize_error_text(error.message);
     error.detail = sanitize_error_text(error.detail);
+    error.tool_signature = sanitize_error_text(error.tool_signature);
     return error;
 }
 
@@ -134,10 +135,11 @@ inline std::string extract_error_detail(const std::string &body)
     }
     catch (const std::exception &)
     {
-        // Fall through to a bounded raw body.
+        // Fall through to a bounded raw body; sanitize_error() redacts before truncating to 4096.
     }
 
-    return truncate_error_text(body);
+    constexpr std::size_t kRawCap = 65536;
+    return body.size() <= kRawCap ? body : body.substr(0, kRawCap);
 }
 
 inline Error map_transport_error(const HttpResponse &response)
@@ -204,11 +206,16 @@ inline std::string tool_signature(const std::vector<ToolCall> &calls)
     return signature;
 }
 
-inline nlohmann::json assistant_tool_message(const std::string &text,
-                                             const std::vector<ToolCall> &calls)
+inline nlohmann::json assistant_tool_message(
+    const std::string &text,
+    const std::vector<ToolCall> &calls,
+    const std::vector<nlohmann::json> &thinking_blocks = {})
 {
     nlohmann::json message = {{"role", "assistant"}};
     message["content"] = text.empty() ? nlohmann::json(nullptr) : nlohmann::json(text);
+
+    if (!thinking_blocks.empty())
+        message["thinking_blocks"] = thinking_blocks;
 
     nlohmann::json tool_calls = nlohmann::json::array();
     for (const auto &call : calls)
@@ -272,18 +279,27 @@ inline AgentOptions options_from_json(const nlohmann::json &config)
     AgentOptions options;
 
     if (config.contains("max_iterations"))
-        options.max_iterations = config["max_iterations"].get<int>();
+        options.max_iterations = require_json_int<int>(config, "max_iterations");
     if (config.contains("detect_repeated_tool_calls"))
         options.loop_detection.enabled = config["detect_repeated_tool_calls"].get<bool>();
     if (config.contains("max_repeated_tool_calls"))
-        options.loop_detection.max_repeats = config["max_repeated_tool_calls"].get<int>();
+        options.loop_detection.max_repeats = require_json_int<int>(config, "max_repeated_tool_calls");
 
     if (config.contains("connect_timeout_ms"))
-        options.http.connect_timeout = std::chrono::milliseconds(config["connect_timeout_ms"].get<long long>());
+    {
+        options.http.connect_timeout =
+            std::chrono::milliseconds(require_json_int<long long>(config, "connect_timeout_ms"));
+    }
     if (config.contains("read_timeout_ms"))
-        options.http.read_timeout = std::chrono::milliseconds(config["read_timeout_ms"].get<long long>());
+    {
+        options.http.read_timeout =
+            std::chrono::milliseconds(require_json_int<long long>(config, "read_timeout_ms"));
+    }
     if (config.contains("write_timeout_ms"))
-        options.http.write_timeout = std::chrono::milliseconds(config["write_timeout_ms"].get<long long>());
+    {
+        options.http.write_timeout =
+            std::chrono::milliseconds(require_json_int<long long>(config, "write_timeout_ms"));
+    }
     if (config.contains("verify_ssl"))
         options.http.verify_ssl = config["verify_ssl"].get<bool>();
     if (config.contains("ca_cert_path"))
@@ -292,51 +308,34 @@ inline AgentOptions options_from_json(const nlohmann::json &config)
         options.http.follow_redirects = config["follow_redirects"].get<bool>();
 
     if (config.contains("max_history_messages"))
-    {
-        const auto &value = config["max_history_messages"];
-        if (!value.is_number_integer())
-            throw std::invalid_argument("'max_history_messages' must be an integer");
-        if (value.is_number_unsigned())
-        {
-            const auto parsed = value.get<std::uint64_t>();
-            if (parsed > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-                throw std::invalid_argument("'max_history_messages' is out of range");
-            options.history.max_messages = static_cast<std::size_t>(parsed);
-        }
-        else
-        {
-            const auto parsed = value.get<std::int64_t>();
-            if (parsed < 0)
-                throw std::invalid_argument("'max_history_messages' must not be negative");
-            if (static_cast<std::uint64_t>(parsed) >
-                static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-            {
-                throw std::invalid_argument("'max_history_messages' is out of range");
-            }
-            options.history.max_messages = static_cast<std::size_t>(parsed);
-        }
-    }
+        options.history.max_messages = require_json_int<std::size_t>(config, "max_history_messages");
 
     if (config.contains("max_retries"))
-        options.retry.max_retries = config["max_retries"].get<int>();
+        options.retry.max_retries = require_json_int<int>(config, "max_retries");
     if (config.contains("retry_initial_backoff_ms"))
-        options.retry.initial_backoff = std::chrono::milliseconds(config["retry_initial_backoff_ms"].get<long long>());
+    {
+        options.retry.initial_backoff =
+            std::chrono::milliseconds(require_json_int<long long>(config, "retry_initial_backoff_ms"));
+    }
     if (config.contains("retry_backoff_multiplier"))
         options.retry.backoff_multiplier = config["retry_backoff_multiplier"].get<double>();
     if (config.contains("retry_max_backoff_ms"))
-        options.retry.max_backoff = std::chrono::milliseconds(config["retry_max_backoff_ms"].get<long long>());
+    {
+        options.retry.max_backoff =
+            std::chrono::milliseconds(require_json_int<long long>(config, "retry_max_backoff_ms"));
+    }
 
     if (config.contains("max_total_tokens"))
-        options.usage_limits.max_total_tokens = config["max_total_tokens"].get<int>();
+        options.usage_limits.max_total_tokens = require_json_int<int>(config, "max_total_tokens");
     if (config.contains("max_tool_calls"))
-        options.usage_limits.max_tool_calls = config["max_tool_calls"].get<int>();
+        options.usage_limits.max_tool_calls = require_json_int<int>(config, "max_tool_calls");
 
     if (config.contains("temperature"))
         options.model.temperature = config["temperature"].get<double>();
     if (config.contains("top_p"))
         options.model.top_p = config["top_p"].get<double>();
     if (config.contains("max_tokens"))
-        options.model.max_tokens = config["max_tokens"].get<int>();
+        options.model.max_tokens = require_json_int<int>(config, "max_tokens");
     if (config.contains("stop"))
         options.model.stop = config["stop"].get<std::vector<std::string>>();
     if (config.contains("tool_choice"))
@@ -593,6 +592,10 @@ public:
         }
         if (options_.model.max_tokens && *options_.model.max_tokens < 1)
             throw std::invalid_argument("max_tokens must be at least 1");
+        if (options_.model.temperature && !std::isfinite(*options_.model.temperature))
+            throw std::invalid_argument("temperature must be finite");
+        if (options_.model.top_p && !std::isfinite(*options_.model.top_p))
+            throw std::invalid_argument("top_p must be finite");
 
         if (provider == LlmProvider::ANTHROPIC && options_.model.enable_thinking &&
             *options_.model.enable_thinking &&
@@ -608,6 +611,7 @@ public:
 
         if (!api_key_.empty())
             detail::register_secret(api_key_);
+        detail::register_header_secrets(options_.extra_headers);
 
         adapter_ = detail::make_provider(provider_, model_, api_key_, options_.base_url);
         transport_ = std::make_unique<HttplibTransport>();
@@ -651,6 +655,26 @@ public:
             result.error = sanitized;
             emit_error(sanitized);
         };
+
+        if (executing_)
+        {
+            Error error;
+            error.code = ErrorCode::InvalidConfig;
+            error.message = "Re-entrant Agent run is not allowed";
+            error.detail = "Agent::run/runStream cannot be called from inside an active hook or callback";
+            fail(error);
+            emit_done();
+            return result;
+        }
+
+        struct ExecutingGuard
+        {
+            bool &flag;
+            explicit ExecutingGuard(bool &active) : flag(active) { flag = true; }
+            ~ExecutingGuard() { flag = false; }
+        } executing_guard{executing_};
+
+        detail::register_header_secrets(run_options.extra_headers);
 
         if (run_options.max_iterations != -1 && run_options.max_iterations < 1)
         {
@@ -776,7 +800,7 @@ public:
                 http_request.method = "POST";
                 http_request.url = provider_request.url;
                 http_request.headers = provider_request.headers;
-                http_request.body = provider_request.body.dump();
+                http_request.body = detail::safe_json_dump(provider_request.body);
                 http_request.content_type = "application/json";
 
                 ProviderTurn turn;
@@ -822,8 +846,15 @@ public:
 
                 if (turn.tool_calls.empty())
                 {
-                    if (!turn.text.empty())
-                        history().push_back({{"role", "assistant"}, {"content", turn.text}});
+                    if (!turn.text.empty() || !turn.thinking_blocks.empty())
+                    {
+                        nlohmann::json assistant_message = {
+                            {"role", "assistant"},
+                            {"content", turn.text}};
+                        if (!turn.thinking_blocks.empty())
+                            assistant_message["thinking_blocks"] = turn.thinking_blocks;
+                        history().push_back(std::move(assistant_message));
+                    }
 
                     if (stop_condition_met(result, iteration, aggregate_usage, have_usage))
                         result.stop_reason = StopReason::StopCondition;
@@ -857,7 +888,8 @@ public:
                     }
                 }
 
-                history().push_back(detail::assistant_tool_message(turn.text, turn.tool_calls));
+                history().push_back(detail::assistant_tool_message(
+                    turn.text, turn.tool_calls, turn.thinking_blocks));
 
                 bool terminal_success = false;
 
@@ -890,16 +922,17 @@ public:
                     std::string parse_error;
                     if (!detail::parse_json_object(call.arguments, arguments, parse_error))
                     {
+                        const std::string safe_parse_error = detail::sanitize_error_text(parse_error);
                         Error error;
                         error.code = ErrorCode::InvalidToolArguments;
                         error.message = "Invalid tool arguments for '" + call.name + "'";
-                        error.detail = parse_error;
+                        error.detail = safe_parse_error;
                         error.tool_signature = call.name;
                         emit_error(error);
 
                         const nlohmann::json result_json = {
                             {"ok", false},
-                            {"error", "invalid arguments: " + parse_error}};
+                            {"error", detail::sanitize_error_text("invalid arguments: " + safe_parse_error)}};
                         history().push_back(detail::tool_result_message(call.id, result_json));
 
                         invocation.arguments = nlohmann::json::object();
@@ -930,19 +963,43 @@ public:
 
                     if (!block_message.empty())
                     {
+                        const std::string safe_block = detail::sanitize_error_text(block_message);
                         Error error;
                         error.code = ErrorCode::ToolExecutionError;
                         error.message = "Tool call blocked: " + call.name;
-                        error.detail = block_message;
+                        error.detail = safe_block;
                         error.tool_signature = call.name;
                         emit_error(error);
 
                         const nlohmann::json result_json = {
                             {"ok", false},
-                            {"error", block_message}};
+                            {"error", safe_block}};
                         history().push_back(detail::tool_result_message(call.id, result_json));
 
                         invocation.arguments = arguments;
+                        invocation.result = result_json;
+                        invocation.success = false;
+                        result.tool_calls.push_back(std::move(invocation));
+                        ++executed_tool_calls;
+                        continue;
+                    }
+
+                    if (!arguments.is_object())
+                    {
+                        Error error;
+                        error.code = ErrorCode::InvalidToolArguments;
+                        error.message = "Invalid tool arguments for '" + call.name + "'";
+                        error.detail = "before_tool hook modified arguments to non-object " +
+                                       std::string(arguments.type_name());
+                        error.tool_signature = call.name;
+                        emit_error(error);
+
+                        const nlohmann::json result_json = {
+                            {"ok", false},
+                            {"error", error.detail}};
+                        history().push_back(detail::tool_result_message(call.id, result_json));
+
+                        invocation.arguments = nlohmann::json::object();
                         invocation.result = result_json;
                         invocation.success = false;
                         result.tool_calls.push_back(std::move(invocation));
@@ -1251,8 +1308,8 @@ public:
                 return false;
             }
 
-            if (turn.text.empty() && turn.thinking.empty() && turn.tool_calls.empty() &&
-                !turn.usage.has_value() && turn.finish_reason.empty())
+            if (turn.text.empty() && turn.thinking.empty() && turn.thinking_blocks.empty() &&
+                turn.tool_calls.empty() && !turn.usage.has_value() && turn.finish_reason.empty())
             {
                 error.code = ErrorCode::InvalidResponse;
                 error.message = "Provider returned an empty stream";
@@ -1312,6 +1369,7 @@ private:
 
     std::map<std::string, std::vector<nlohmann::json>> histories_;
     std::vector<std::shared_ptr<AgentHook>> hooks_;
+    bool executing_ = false;
     mutable std::recursive_mutex mutex_;
 };
 

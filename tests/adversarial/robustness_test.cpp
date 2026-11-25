@@ -1442,4 +1442,255 @@ TEST_SUITE("adversarial history and secrets")
         CHECK(tool_err.size() <= 4100);
         CHECK(has_single_terminal_done(tool_chunks));
     }
+
+    TEST_CASE("LoopDetected redacts secrets and bounds tool_signature")
+    {
+        const std::string huge_arg =
+            std::string("{\"payload\":\"secret_loop_key ") + std::string(5000, 'a') + "\"}";
+
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(
+                                   200, openai_tool_stream("echo", huge_arg, "c_loop")));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.loop_detection.max_repeats = 2;
+        auto agent = make_openai_agent(server.base_url(), {echo_tool()}, options, "secret_loop_key");
+
+        std::vector<StreamChunk> chunks;
+        const AgentResult result = agent.runStream(
+            "user", "go", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+
+        CHECK_FALSE(result.ok());
+        CHECK(result.stop_reason == StopReason::LoopDetected);
+        REQUIRE(result.error.has_value());
+        CHECK(result.error->tool_signature.find("secret_loop_key") == std::string::npos);
+        CHECK(result.error->tool_signature.size() <= 4100);
+        CHECK(has_error_before_done(chunks));
+
+        bool checked_error_chunk = false;
+        for (const auto &chunk : chunks)
+        {
+            if (chunk.type == StreamChunk::ERROR)
+            {
+                checked_error_chunk = true;
+                const std::string sig = chunk.data.value("tool_signature", std::string{});
+                CHECK(sig.find("secret_loop_key") == std::string::npos);
+                CHECK(sig.size() <= 4100);
+            }
+        }
+        CHECK(checked_error_chunk);
+    }
+
+    TEST_CASE("straddling secret past 4096 bytes and extra_headers credentials are redacted")
+    {
+        const std::string body =
+            std::string(4085, 'a') + "my_straddling_secret custom_hdr_secret_value tok_hdr_secret";
+
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(500, body, "text/plain"));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.extra_headers["x-api-key"] = "custom_hdr_secret_value";
+        options.extra_headers["Authorization"] = "Token tok_hdr_secret";
+        auto agent = make_openai_agent(server.base_url(), {}, options, "my_straddling_secret");
+
+        const AgentResult result = agent.run("user", "hi");
+        CHECK_FALSE(result.ok());
+        REQUIRE(result.error.has_value());
+        CHECK(result.error->detail.find("my_straddling_secret") == std::string::npos);
+        CHECK(result.error->detail.find("my_straddl") == std::string::npos);
+        CHECK(result.error->detail.find("custom_hdr_secret_value") == std::string::npos);
+        CHECK(result.error->detail.find("tok_hdr_secret") == std::string::npos);
+    }
+
+    TEST_CASE("non-UTF-8 bytes in user message and tool output do not poison history")
+    {
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               const int index = calls.fetch_add(1);
+                               if (index == 0)
+                               {
+                                   connection.write(http_response(
+                                       200, openai_tool_stream("raw_tool", "{}", "c_raw")));
+                                   return;
+                               }
+                               connection.write(http_response(200, openai_text_stream("ok")));
+                           });
+        server.start();
+
+        auto raw_tool = makeTool(
+            "raw_tool", "Returns raw bytes", make_schema({}),
+            [](const nlohmann::json &)
+            {
+                return nlohmann::json{{"ok", true}, {"bytes", std::string("bad\xFF\xFE" "bytes")}};
+            });
+        auto agent = make_openai_agent(server.base_url(), {raw_tool});
+
+        const AgentResult first = agent.run("user", std::string("hello \xFF\xFE"));
+        CHECK(first.ok());
+        CHECK(first.text == "ok");
+
+        const AgentResult second = agent.run("user", "follow-up");
+        CHECK(second.ok());
+        CHECK(second.text == "ok");
+    }
+
+    TEST_CASE("before_tool rewrite to non-object is rejected without executing tool")
+    {
+        class RefMutateHook : public AgentHook
+        {
+        public:
+            ToolDecision before_tool(const std::string &, const ToolCall &,
+                                     nlohmann::json &arguments) override
+            {
+                arguments = nlohmann::json::array({1, 2});
+                return ToolDecision::proceed();
+            }
+        };
+
+        class DecisionMutateHook : public AgentHook
+        {
+        public:
+            ToolDecision before_tool(const std::string &, const ToolCall &,
+                                     nlohmann::json &) override
+            {
+                return ToolDecision::modify(nlohmann::json(42));
+            }
+        };
+
+        for (const bool use_decision : {false, true})
+        {
+            ScenarioServer server;
+            std::atomic<int> calls{0};
+            std::atomic<int> executions{0};
+            server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                               {
+                                   if (calls.fetch_add(1) == 0)
+                                   {
+                                       connection.write(http_response(
+                                           200, openai_tool_stream("echo", "{}", "c1")));
+                                       return;
+                                   }
+                                   connection.write(http_response(200, openai_text_stream("fixed")));
+                               });
+            server.start();
+
+            auto tool = makeTool("echo", "Echo", make_schema({}),
+                                 [&](const nlohmann::json &args)
+                                 {
+                                     executions.fetch_add(1);
+                                     return args;
+                                 });
+            auto agent = make_openai_agent(server.base_url(), {tool});
+            if (use_decision)
+                agent.addHook(std::make_shared<DecisionMutateHook>());
+            else
+                agent.addHook(std::make_shared<RefMutateHook>());
+
+            std::vector<StreamChunk> chunks;
+            const AgentResult result = agent.runStream(
+                "user", "go", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+            CHECK(result.ok());
+            CHECK(executions.load() == 0);
+            REQUIRE(result.tool_calls.size() == 1);
+            CHECK_FALSE(result.tool_calls[0].success);
+            CHECK(has_error_before_done(chunks));
+        }
+    }
+
+    TEST_CASE("re-entrant agent.run inside hook fails cleanly without corrupting outer run")
+    {
+        class NestedRunHook : public AgentHook
+        {
+        public:
+            explicit NestedRunHook(Agent *agent_ptr) : agent(agent_ptr) {}
+
+            ToolDecision before_tool(const std::string &user_id, const ToolCall &,
+                                     nlohmann::json &) override
+            {
+                if (!triggered)
+                {
+                    triggered = true;
+                    nested = agent->run(user_id, "nested");
+                }
+                return ToolDecision::proceed();
+            }
+
+            Agent *agent;
+            bool triggered = false;
+            AgentResult nested;
+        };
+
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   connection.write(http_response(
+                                       200, openai_tool_stream("echo", R"({"text":"x"})", "c1")));
+                                   return;
+                               }
+                               connection.write(http_response(200, openai_text_stream("outer ok")));
+                           });
+        server.start();
+
+        auto agent = make_openai_agent(server.base_url(), {echo_tool()});
+        auto hook = std::make_shared<NestedRunHook>(&agent);
+        agent.addHook(hook);
+
+        const AgentResult outer = agent.run("user", "outer");
+        CHECK(outer.ok());
+        CHECK(outer.text == "outer ok");
+        CHECK_FALSE(hook->nested.ok());
+        REQUIRE(hook->nested.error.has_value());
+        CHECK(hook->nested.error->code == ErrorCode::InvalidConfig);
+    }
+
+    TEST_CASE("follow_redirects clears redirect body and postStream allows empty callback")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &request, RawConnection &connection)
+                           {
+                               if (request.target == "/v1/chat/completions")
+                               {
+                                   connection.write(http_response(
+                                       307, "<html>307</html>", "text/html",
+                                       {{"Location", server.base_url() + "/final"}}));
+                                   return;
+                               }
+                               if (request.target == "/final")
+                               {
+                                   connection.write(http_response(
+                                       401, R"({"error":{"message":"real auth failure"}})",
+                                       "application/json"));
+                                   return;
+                               }
+                               connection.write(http_response(200, "line-1\n", "text/plain"));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.http.follow_redirects = true;
+        auto agent = make_openai_agent(server.base_url(), {}, options);
+
+        const AgentResult result = agent.run("user", "hi");
+        CHECK_FALSE(result.ok());
+        REQUIRE(result.error.has_value());
+        CHECK(result.error->code == ErrorCode::AuthError);
+        CHECK(result.error->detail == "real auth failure");
+
+        HttpClient client(options.http);
+        CHECK(client.postStream(server.base_url() + "/stream", nlohmann::json{{"a", 1}}, {}, nullptr));
+    }
 }

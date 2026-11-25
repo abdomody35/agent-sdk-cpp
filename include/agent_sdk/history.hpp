@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/detail/json_utils.hpp"
 
@@ -181,7 +181,9 @@ inline bool has_orphan_tool_message(const std::vector<nlohmann::json> &messages)
         const bool previous_is_tool = json_string_or(previous, "role") == "tool";
         const bool previous_is_assistant_with_tools =
             json_string_or(previous, "role") == "assistant" &&
-            previous.contains("tool_calls");
+            previous.contains("tool_calls") &&
+            previous["tool_calls"].is_array() &&
+            !previous["tool_calls"].empty();
 
         if (!previous_is_tool && !previous_is_assistant_with_tools)
             return true;
@@ -215,11 +217,14 @@ inline void drop_incomplete_tool_turn(std::vector<nlohmann::json> &messages)
         return;
     }
 
+    bool has_malformed_call = false;
     std::multiset<std::string> pending;
     for (const auto &call : assistant["tool_calls"])
     {
         if (call.is_object())
             pending.insert(json_string_or(call, "id"));
+        else
+            has_malformed_call = true;
     }
 
     for (std::size_t i = assistant_index + 1; i < messages.size(); ++i)
@@ -229,7 +234,7 @@ inline void drop_incomplete_tool_turn(std::vector<nlohmann::json> &messages)
             pending.erase(it);
     }
 
-    if (!pending.empty())
+    if (!pending.empty() || has_malformed_call)
     {
         messages.erase(messages.begin() + static_cast<std::ptrdiff_t>(assistant_index),
                        messages.end());

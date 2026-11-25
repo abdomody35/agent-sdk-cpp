@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/provider_utils.hpp"
@@ -28,10 +28,13 @@ namespace detail
 
 inline std::string openai_endpoint(const std::string &base_url)
 {
-    const std::string base = trim_trailing_slash(base_url);
+    std::string path_part;
+    std::string query;
+    split_url_query(base_url, path_part, query);
+    const std::string base = trim_trailing_slash(path_part);
     if (base.size() >= 17 && base.compare(base.size() - 17, 17, "/chat/completions") == 0)
-        return base;
-    return join_url(base, "chat/completions");
+        return base + query;
+    return join_url(base, "chat/completions") + query;
 }
 
 class OpenAiCompatibleAdapter : public ProviderAdapter
@@ -58,9 +61,24 @@ public:
         ProviderRequest request;
         request.url = openai_endpoint(base_url_);
 
+        nlohmann::json sanitized_messages = nlohmann::json::array();
+        for (const auto &message : messages)
+        {
+            if (message.is_object() && message.contains("thinking_blocks"))
+            {
+                nlohmann::json copy = message;
+                copy.erase("thinking_blocks");
+                sanitized_messages.push_back(std::move(copy));
+            }
+            else
+            {
+                sanitized_messages.push_back(message);
+            }
+        }
+
         nlohmann::json body = nlohmann::json::object();
         body["model"] = model_;
-        body["messages"] = messages;
+        body["messages"] = std::move(sanitized_messages);
         body["stream"] = true;
 
         if (!tool_schemas.empty() || options.include_tools_when_empty)
@@ -234,7 +252,7 @@ private:
                         if (arguments.is_string())
                             accumulated.arguments += arguments.get<std::string>();
                         else if (!arguments.is_null())
-                            accumulated.arguments += arguments.dump();
+                            accumulated.arguments += safe_json_dump(arguments);
                     }
                 }
             }

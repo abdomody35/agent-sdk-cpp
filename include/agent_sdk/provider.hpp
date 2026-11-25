@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/options.hpp"
 #include "agent_sdk/types.hpp"
@@ -31,6 +31,7 @@ struct ProviderTurn
 {
     std::string text;
     std::string thinking;
+    std::vector<nlohmann::json> thinking_blocks;
     std::vector<ToolCall> tool_calls;
     std::optional<Usage> usage;
     std::string finish_reason;

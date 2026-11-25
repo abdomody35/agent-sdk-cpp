@@ -20,8 +20,7 @@ verify:
 	./scripts/verify.sh
 
 examples: configure
-	$(CMAKE) --build $(BUILD_DIR) --parallel --target simple_chat tool_use streaming_chat \
-		openrouter_example json_config terminal_tool
+	$(CMAKE) --build $(BUILD_DIR) --parallel --target agent_sdk_examples
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -113,6 +113,36 @@ TEST_SUITE("public API")
                                  {"max_history_messages", "ten"}},
                   {}),
             std::invalid_argument);
+        CHECK_THROWS_AS(
+            Agent(nlohmann::json{{"provider", "OLLAMA"}, {"model", "m"},
+                                 {"max_iterations", 1e30}},
+                  {}),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            Agent(nlohmann::json{{"provider", "OLLAMA"}, {"model", "m"},
+                                 {"max_iterations", 2.5}},
+                  {}),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            Agent(nlohmann::json{{"provider", "OLLAMA"}, {"model", "m"},
+                                 {"max_iterations", 4294967297LL}},
+                  {}),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            Agent(nlohmann::json{{"provider", "OLLAMA"}, {"model", "m"},
+                                 {"max_tool_calls", 4294967296LL}},
+                  {}),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            Agent(nlohmann::json{{"provider", "OLLAMA"}, {"model", "m"},
+                                 {"read_timeout_ms", 2.5}},
+                  {}),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            Agent(nlohmann::json{{"provider", "OLLAMA"}, {"model", "m"},
+                                 {"read_timeout_ms", 1e30}},
+                  {}),
+            std::invalid_argument);
     }
 
     TEST_CASE("constructor validation rejects unusable agents")
@@ -192,6 +222,19 @@ TEST_SUITE("public API")
         bad = AgentOptions{};
         bad.model.max_tokens = 0;
         CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        for (const double bad_float : {std::numeric_limits<double>::quiet_NaN(),
+                                       std::numeric_limits<double>::infinity(),
+                                       -std::numeric_limits<double>::infinity()})
+        {
+            bad = AgentOptions{};
+            bad.model.temperature = bad_float;
+            CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+            bad = AgentOptions{};
+            bad.model.top_p = bad_float;
+            CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+        }
     }
 
     TEST_CASE("builder sets options and defaults are explicit")
@@ -239,6 +282,8 @@ TEST_SUITE("public API")
         CHECK(tool->isTerminalResult(nlohmann::json{{"ok", true}}));
         CHECK_FALSE(tool->isTerminalResult(nlohmann::json{{"ok", false}}));
         CHECK_FALSE(tool->isTerminalResult(nlohmann::json{{"error", "boom"}}));
+        CHECK_FALSE(tool->isTerminalResult(nlohmann::json{{"error", true}}));
+        CHECK(tool->isTerminalResult(nlohmann::json{{"error", false}}));
         CHECK(tool->isTerminalResult(nlohmann::json{{"error", ""}}));
         CHECK(tool->isTerminalResult(nlohmann::json("plain")));
     }

@@ -425,4 +425,179 @@ TEST_SUITE("anthropic contract")
         CHECK(result.tool_calls[0].id == "tool_call_0");
         CHECK(result.tool_calls[1].id == "tool_call_1");
     }
+
+    TEST_CASE("extended thinking replays signed and redacted blocks across tool calls")
+    {
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &request, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   std::string body;
+                                   body += anthropic_event(
+                                       "content_block_start",
+                                       {{"type", "content_block_start"},
+                                        {"index", 0},
+                                        {"content_block", {{"type", "thinking"}, {"thinking", ""}}}});
+                                   body += anthropic_event(
+                                       "content_block_delta",
+                                       {{"type", "content_block_delta"},
+                                        {"index", 0},
+                                        {"delta", {{"type", "thinking_delta"}, {"thinking", "step 1"}}}});
+                                   body += anthropic_event(
+                                       "content_block_delta",
+                                       {{"type", "content_block_delta"},
+                                        {"index", 0},
+                                        {"delta", {{"type", "signature_delta"}, {"signature", "sig_abc"}}}});
+                                   body += anthropic_event(
+                                       "content_block_stop",
+                                       {{"type", "content_block_stop"}, {"index", 0}});
+                                   body += anthropic_event(
+                                       "content_block_start",
+                                       {{"type", "content_block_start"},
+                                        {"index", 1},
+                                        {"content_block", {{"type", "redacted_thinking"}, {"data", "enc_blob"}}}});
+                                   body += anthropic_event(
+                                       "content_block_stop",
+                                       {{"type", "content_block_stop"}, {"index", 1}});
+                                   body += anthropic_event(
+                                       "content_block_start",
+                                       {{"type", "content_block_start"},
+                                        {"index", 2},
+                                        {"content_block",
+                                         {{"type", "tool_use"},
+                                          {"id", "toolu_think"},
+                                          {"name", "echo"},
+                                          {"input", {{"text", "ping"}}}}}});
+                                   body += anthropic_event(
+                                       "content_block_stop",
+                                       {{"type", "content_block_stop"}, {"index", 2}});
+                                   body += anthropic_event(
+                                       "message_delta",
+                                       {{"type", "message_delta"},
+                                        {"delta", {{"stop_reason", "tool_use"}}}});
+                                   connection.write(http_response(200, body));
+                                   return;
+                               }
+
+                               const auto body = nlohmann::json::parse(request.body);
+                               REQUIRE(body["messages"].size() == 3);
+                               const auto &assistant = body["messages"][1];
+                               REQUIRE(assistant["role"] == "assistant");
+                               REQUIRE(assistant["content"].size() == 3);
+                               CHECK(assistant["content"][0]["type"] == "thinking");
+                               CHECK(assistant["content"][0]["thinking"] == "step 1");
+                               CHECK(assistant["content"][0]["signature"] == "sig_abc");
+                               CHECK(assistant["content"][1]["type"] == "redacted_thinking");
+                               CHECK(assistant["content"][1]["data"] == "enc_blob");
+                               CHECK(assistant["content"][2]["type"] == "tool_use");
+
+                               connection.write(http_response(200, anthropic_text_stream("done")));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url());
+        options.model.enable_thinking = true;
+        auto agent = make_anthropic_agent(server.base_url(), {echo_tool()}, options);
+        const AgentResult result = agent.run("user", "go");
+
+        CHECK(result.ok());
+        CHECK(result.thinking == "step 1");
+        CHECK(result.text == "done");
+        CHECK(calls.load() == 2);
+    }
+
+    TEST_CASE("empty user message is not dropped")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(200, anthropic_text_stream("ok")));
+                           });
+        server.start();
+
+        auto agent = make_anthropic_agent(server.base_url());
+        const AgentResult result = agent.run("user", "");
+        CHECK(result.ok());
+
+        const auto body = nlohmann::json::parse(server.request(0).body);
+        REQUIRE(body["messages"].is_array());
+        REQUIRE(body["messages"].size() == 1);
+        CHECK(body["messages"][0]["role"] == "user");
+    }
+
+    TEST_CASE("extra_body max_tokens override clamps thinking budget_tokens")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(200, anthropic_text_stream("ok")));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url());
+        options.model.enable_thinking = true;
+        options.extra_body["max_tokens"] = 1500;
+        auto agent = make_anthropic_agent(server.base_url(), {}, options);
+        const AgentResult result = agent.run("user", "hi");
+        CHECK(result.ok());
+
+        const auto body = nlohmann::json::parse(server.request(0).body);
+        CHECK(body["max_tokens"] == 1500);
+        CHECK(body["thinking"]["budget_tokens"].get<int>() < 1500);
+    }
+
+    TEST_CASE("whitespace partial_json does not mask invalid base input")
+    {
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        std::atomic<int> executions{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   std::string body;
+                                   body += anthropic_event(
+                                       "content_block_start",
+                                       {{"type", "content_block_start"},
+                                        {"index", 0},
+                                        {"content_block",
+                                         {{"type", "tool_use"},
+                                          {"id", "toolu_ws"},
+                                          {"name", "echo"},
+                                          {"input", nlohmann::json::array({1, 2})}}}});
+                                   body += anthropic_event(
+                                       "content_block_delta",
+                                       {{"type", "content_block_delta"},
+                                        {"index", 0},
+                                        {"delta",
+                                         {{"type", "input_json_delta"}, {"partial_json", "   "}}}});
+                                   body += anthropic_event(
+                                       "content_block_stop",
+                                       {{"type", "content_block_stop"}, {"index", 0}});
+                                   body += anthropic_event(
+                                       "message_delta",
+                                       {{"type", "message_delta"},
+                                        {"delta", {{"stop_reason", "tool_use"}}}});
+                                   connection.write(http_response(200, body));
+                                   return;
+                               }
+                               connection.write(http_response(200, anthropic_text_stream("ok")));
+                           });
+        server.start();
+
+        auto tool = makeTool("echo", "Echo", make_schema({}),
+                             [&](const nlohmann::json &args)
+                             {
+                                 executions.fetch_add(1);
+                                 return args;
+                             });
+        auto agent = make_anthropic_agent(server.base_url(), {tool});
+        const AgentResult result = agent.run("user", "go");
+        CHECK(result.ok());
+        CHECK(executions.load() == 0);
+        REQUIRE(result.tool_calls.size() == 1);
+        CHECK_FALSE(result.tool_calls[0].success);
+    }
 }

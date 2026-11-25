@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/error.hpp"
 

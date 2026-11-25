@@ -32,7 +32,12 @@ DEPENDENCIES = [
     ("httplib.h", ROOT / "third_party" / "httplib.h"),
 ]
 
-LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s+"(agent_sdk/[^"]+)"\s*$')
+DEPENDENCY_SHIMS = {
+    "agent_sdk/detail/json_include.hpp": DEPENDENCIES[0],
+    "agent_sdk/detail/httplib_include.hpp": DEPENDENCIES[1],
+}
+
+LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s+"(agent_sdk/(?!third_party/)[^"]+)"\s*$')
 SYSTEM_INCLUDE = re.compile(r"^\s*#\s*include\s*<([^>]+)>\s*$")
 PRAGMA_ONCE = re.compile(r"^\s*#\s*pragma\s+once\s*$")
 
@@ -121,17 +126,21 @@ def strip_license_blocks(text: str) -> str:
     return "\n".join(lines[end + 1:]).lstrip("\n")
 
 
+def embed_dependency(expected_name: str, path: Path) -> str:
+    if not path.exists():
+        raise SystemExit(f"missing vendored dependency: {path}")
+    body = path.read_text(encoding="utf-8")
+    return (
+        f"/* ---- begin vendored {expected_name} ---- */\n"
+        f"{body.rstrip()}\n"
+        f"/* ---- end vendored {expected_name} ---- */"
+    )
+
+
 def embed_dependencies() -> str:
     chunks: list[str] = []
     for expected_name, path in DEPENDENCIES:
-        if not path.exists():
-            raise SystemExit(f"missing vendored dependency: {path}")
-        body = path.read_text(encoding="utf-8")
-        chunks.append(
-            f"/* ---- begin vendored {expected_name} ---- */\n"
-            f"{body.rstrip()}\n"
-            f"/* ---- end vendored {expected_name} ---- */"
-        )
+        chunks.append(embed_dependency(expected_name, path))
     return "\n\n".join(chunks)
 
 
@@ -175,28 +184,41 @@ def build_standalone(headers: list[Header]) -> str:
     )
     parts.append("")
 
-    embedded = False
+    embedded_deps: set[str] = set()
     for header in headers:
+        if header.name in DEPENDENCY_SHIMS:
+            dep_name, dep_path = DEPENDENCY_SHIMS[header.name]
+            if dep_name not in embedded_deps:
+                parts.append("// ---------------------------------------------------------------------------")
+                parts.append(f"// {header.name} (embedded {dep_name})")
+                parts.append("// ---------------------------------------------------------------------------")
+                parts.append(embed_dependency(dep_name, dep_path))
+                parts.append("")
+                embedded_deps.add(dep_name)
+            continue
+
         text = header.path.read_text(encoding="utf-8")
         body_lines: list[str] = []
         for line in strip_license_blocks(strip_local_includes(text)).splitlines():
             match = SYSTEM_INCLUDE.match(line)
             if match and match.group(1) in {name for name, _ in DEPENDENCIES}:
-                if not embedded:
-                    body_lines.append(embed_dependencies())
-                    embedded = True
-                # A dependency that appears again is already guarded in-place.
+                dep_name = match.group(1)
+                if dep_name not in embedded_deps:
+                    dep_path = dict(DEPENDENCIES)[dep_name]
+                    body_lines.append(embed_dependency(dep_name, dep_path))
+                    embedded_deps.add(dep_name)
                 continue
             body_lines.append(line)
 
-        parts.append(f"// ---------------------------------------------------------------------------")
+        parts.append("// ---------------------------------------------------------------------------")
         parts.append(f"// {header.name}")
-        parts.append(f"// ---------------------------------------------------------------------------")
+        parts.append("// ---------------------------------------------------------------------------")
         parts.append("\n".join(body_lines))
         parts.append("")
 
-    if not embedded:
-        raise SystemExit("no dependency include was found to embed")
+    missing = {name for name, _ in DEPENDENCIES} - embedded_deps
+    if missing:
+        raise SystemExit(f"missing embedded dependencies: {sorted(missing)}")
 
     parts.append("#endif // AGENT_SDK_SINGLE_HEADER_STANDALONE_HPP")
     return "\n".join(parts).rstrip() + "\n"

@@ -355,4 +355,27 @@ TEST_SUITE("ollama contract")
         CHECK(args.is_object());
         CHECK(args["text"] == "hist");
     }
+
+    TEST_CASE("error stream does not flush buffered think prefix")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               std::string body;
+                               body += ollama_line({{"role", "assistant"}, {"content", "<thi"}}, false);
+                               body += nlohmann::json{{"error", "stream failed"}}.dump() + "\n";
+                               connection.write(http_response(200, body, "application/x-ndjson"));
+                           });
+        server.start();
+
+        auto agent = make_ollama_agent(server.base_url());
+        std::vector<StreamChunk> chunks;
+        const AgentResult result = agent.runStream(
+            "user", "hi", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+
+        CHECK_FALSE(result.ok());
+        CHECK(result.text.empty());
+        CHECK(count_chunks(chunks, StreamChunk::ASSISTANT_MESSAGE) == 0);
+        CHECK(has_error_before_done(chunks));
+    }
 }

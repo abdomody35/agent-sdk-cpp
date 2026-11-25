@@ -8,7 +8,7 @@
 #include <map>
 #include <string>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/options.hpp"

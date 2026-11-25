@@ -15,6 +15,9 @@
 #include "agent_sdk/detail/url.hpp"
 #include "agent_sdk/history.hpp"
 #include "agent_sdk/logging.hpp"
+#include "agent_sdk/providers/anthropic.hpp"
+#include "agent_sdk/providers/ollama.hpp"
+#include "agent_sdk/providers/openai_compatible.hpp"
 
 using namespace agent_sdk;
 using namespace agent_sdk::detail;
@@ -88,6 +91,18 @@ TEST_SUITE("url")
     {
         CHECK(url_encode("a b/c?d") == "a%20b%2Fc%3Fd");
         CHECK(url_encode("safe-_.~AZaz09") == "safe-_.~AZaz09");
+    }
+
+    TEST_CASE("provider endpoints preserve query strings and strip fragments")
+    {
+        CHECK(openai_endpoint("https://example.openai.azure.com/openai/deployments/gpt4?api-version=2024-10-21#frag") ==
+              "https://example.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-10-21");
+        CHECK(openai_endpoint("https://example.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-10-21") ==
+              "https://example.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-10-21");
+        CHECK(anthropic_endpoint("https://proxy.example/v1?api-version=1#x") ==
+              "https://proxy.example/v1/messages?api-version=1");
+        CHECK(ollama_endpoint("https://ollama.example/?proxy=1") ==
+              "https://ollama.example/api/chat?proxy=1");
     }
 }
 
@@ -247,6 +262,15 @@ TEST_SUITE("redaction")
         CHECK(schemes.find("tok_secret") == std::string::npos);
         CHECK(schemes.find("key_secret") == std::string::npos);
         CHECK(schemes.find("short12") == std::string::npos);
+
+        const std::string single_and_escaped = redact_secrets(
+            "{'x-api-key': 'secret12', 'Authorization': 'Basic dXNlcjpwYXNz'} "
+            "Authorization: 'Bearer secret123456' "
+            R"({\"x-api-key\": \"escaped_secret_12\"})");
+        CHECK(single_and_escaped.find("secret12") == std::string::npos);
+        CHECK(single_and_escaped.find("dXNlcjpwYXNz") == std::string::npos);
+        CHECK(single_and_escaped.find("secret123456") == std::string::npos);
+        CHECK(single_and_escaped.find("escaped_secret_12") == std::string::npos);
     }
 
     TEST_CASE("prefix-overlapping secrets redact longest match first")
@@ -418,5 +442,19 @@ TEST_SUITE("history")
         drop_incomplete_tool_turn(earlier_unmatched);
         REQUIRE(earlier_unmatched.size() == 4);
         CHECK(earlier_unmatched.back()["content"] == "finished");
+
+        std::vector<nlohmann::json> empty_calls = {
+            {{"role", "assistant"}, {"content", ""}, {"tool_calls", nlohmann::json::array()}},
+            {{"role", "tool"}, {"tool_call_id", "x"}, {"content", "r"}},
+        };
+        CHECK(has_orphan_tool_message(empty_calls));
+
+        std::vector<nlohmann::json> malformed_calls = {
+            {{"role", "user"}, {"content", "q"}},
+            {{"role", "assistant"}, {"content", ""}, {"tool_calls", nlohmann::json::array({42})}},
+        };
+        drop_incomplete_tool_turn(malformed_calls);
+        REQUIRE(malformed_calls.size() == 1);
+        CHECK(malformed_calls[0]["role"] == "user");
     }
 }

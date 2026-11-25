@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/types.hpp"
 
@@ -55,6 +55,8 @@ public:
             if (result.contains("error"))
             {
                 const auto &error = result["error"];
+                if (error.is_boolean())
+                    return !error.get<bool>();
                 if (!error.is_null())
                 {
                     if (error.is_string() && error.get<std::string>().empty())

@@ -12,9 +12,9 @@
 #include <memory>
 #include <string>
 
-#include <httplib.h>
-#include <nlohmann/json.hpp>
-
+#include "agent_sdk/detail/httplib_include.hpp"
+#include "agent_sdk/detail/json_include.hpp"
+#include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/line_buffer.hpp"
 #include "agent_sdk/detail/url.hpp"
 #include "agent_sdk/logging.hpp"
@@ -117,7 +117,8 @@ inline bool looks_like_timeout(httplib::Error error,
 {
     return error == httplib::Error::Timeout ||
            error == httplib::Error::ConnectionTimeout ||
-           (error == httplib::Error::Read && elapsed >= options.read_timeout);
+           (error == httplib::Error::Read && elapsed >= options.read_timeout) ||
+           (error == httplib::Error::Write && elapsed >= options.write_timeout);
 }
 
 inline HttpResponse transport_failure(httplib::Error error,
@@ -135,11 +136,19 @@ HttpResponse perform_send(ClientT &client,
                           const HttpOptions &options)
 {
     const auto started = std::chrono::steady_clock::now();
-    const auto headers = to_httplib_headers(request.headers);
 
-    auto result = request.method == "GET"
-                      ? client.Get(parsed.path, headers)
-                      : client.Post(parsed.path, headers, request.body, request.content_type);
+    httplib::Request req;
+    req.method = request.method.empty() ? "POST" : request.method;
+    req.path = parsed.path;
+    req.headers = to_httplib_headers(request.headers);
+    if (!request.body.empty())
+    {
+        req.body = request.body;
+        if (!request.content_type.empty() && !req.has_header("Content-Type"))
+            req.set_header("Content-Type", request.content_type);
+    }
+
+    auto result = client.send(req);
 
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
@@ -182,6 +191,7 @@ bool perform_stream(ClientT &client,
     req.response_handler = [&](const httplib::Response &res) -> bool
     {
         response_status = res.status;
+        captured.clear();
         last_activity = std::chrono::steady_clock::now();
         return true;
     };
@@ -321,7 +331,7 @@ public:
         request.method = "POST";
         request.url = url;
         request.headers = headers;
-        request.body = body.dump();
+        request.body = detail::safe_json_dump(body);
         return parse_json_response(transport_->send(request, options_));
     }
 
@@ -334,7 +344,7 @@ public:
         request.method = "POST";
         request.url = url;
         request.headers = headers;
-        request.body = body.dump();
+        request.body = detail::safe_json_dump(body);
 
         detail::LineBuffer lines;
         HttpResponse response;
@@ -344,7 +354,7 @@ public:
             {
                 lines.feed(data, size, [&](const std::string &line)
                            {
-                               if (!line.empty())
+                               if (on_chunk && !line.empty())
                                    on_chunk(line);
                            });
                 return true;
@@ -355,7 +365,7 @@ public:
         {
             lines.flush([&](const std::string &line)
                         {
-                            if (!line.empty())
+                            if (on_chunk && !line.empty())
                                 on_chunk(line);
                         });
         }

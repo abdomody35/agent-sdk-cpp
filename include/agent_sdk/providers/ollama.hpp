@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/line_buffer.hpp"
@@ -28,10 +28,13 @@ namespace detail
 
 inline std::string ollama_endpoint(const std::string &base_url)
 {
-    const std::string base = trim_trailing_slash(base_url);
+    std::string path_part;
+    std::string query;
+    split_url_query(base_url, path_part, query);
+    const std::string base = trim_trailing_slash(path_part);
     if (base.size() >= 9 && base.compare(base.size() - 9, 9, "/api/chat") == 0)
-        return base;
-    return join_url(base, "api/chat");
+        return base + query;
+    return join_url(base, "api/chat") + query;
 }
 
 inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &messages)
@@ -46,6 +49,7 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
         }
 
         nlohmann::json copy = message;
+        copy.erase("thinking_blocks");
         if (json_string_or(copy, "role") == "assistant" &&
             copy.contains("tool_calls") && copy["tool_calls"].is_array())
         {
@@ -160,10 +164,13 @@ public:
     ProviderTurn finish() override
     {
         lines_.flush([this](const std::string &line) { handle_line(line); });
-        splitter_.flush([this](const std::string &text, bool thinking)
-                        {
-                            emit_text(text, thinking);
-                        });
+        if (!turn_.error.has_value())
+        {
+            splitter_.flush([this](const std::string &text, bool thinking)
+                            {
+                                emit_text(text, thinking);
+                            });
+        }
         return std::move(turn_);
     }
 
@@ -274,7 +281,7 @@ private:
                         if (arguments.is_string())
                             call.arguments = arguments.get<std::string>();
                         else if (!arguments.is_null())
-                            call.arguments = arguments.dump();
+                            call.arguments = safe_json_dump(arguments);
                     }
                     if (call.arguments.empty())
                         call.arguments = "{}";

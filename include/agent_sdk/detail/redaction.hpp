@@ -6,6 +6,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
+#include <map>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -71,7 +73,7 @@ public:
         }
 
         static const std::regex header_value(
-            R"re(((?:x-api-key|authorization|api[_-]?key)"?\s*[:=]\s*"?(?:(?:bearer|basic|token|apikey)\s+)?)(?!\[REDACTED\](?:$|[\s",}\]\\]))([^\s",}\]\\]+))re",
+            R"re(((?:x-api-key|authorization|api[_-]?key)(?:\\"|['"])?\s*[:=]\s*(?:\\"|['"])?(?:(?:bearer|basic|token|apikey)\s+)?)(?!\[REDACTED\](?:$|[\s"',}\]\\]))([^\s"',}\]\\]+))re",
             std::regex_constants::icase);
         text = std::regex_replace(text, header_value, "$1[REDACTED]");
 
@@ -95,6 +97,58 @@ private:
 inline void register_secret(const std::string &secret)
 {
     SecretRegistry::instance().add(secret);
+}
+
+inline void register_header_secrets(const std::map<std::string, std::string> &headers)
+{
+    auto to_lower = [](std::string text)
+    {
+        for (char &c : text)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return text;
+    };
+
+    auto trim = [](const std::string &text) -> std::string
+    {
+        std::size_t begin = 0;
+        std::size_t end = text.size();
+        while (begin < end && std::isspace(static_cast<unsigned char>(text[begin])))
+            ++begin;
+        while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1])))
+            --end;
+        return text.substr(begin, end - begin);
+    };
+
+    for (const auto &entry : headers)
+    {
+        const std::string key = to_lower(entry.first);
+        if (key != "authorization" && key != "x-api-key" &&
+            key != "api-key" && key != "api_key")
+        {
+            continue;
+        }
+
+        const std::string value = trim(entry.second);
+        if (value.empty())
+            continue;
+
+        register_secret(value);
+
+        std::size_t pos = 0;
+        while (pos < value.size() && !std::isspace(static_cast<unsigned char>(value[pos])))
+            ++pos;
+        if (pos < value.size())
+        {
+            const std::string scheme = to_lower(value.substr(0, pos));
+            if (scheme == "bearer" || scheme == "basic" ||
+                scheme == "token" || scheme == "apikey")
+            {
+                const std::string token = trim(value.substr(pos));
+                if (!token.empty())
+                    register_secret(token);
+            }
+        }
+    }
 }
 
 inline std::string redact_secrets(const std::string &text)

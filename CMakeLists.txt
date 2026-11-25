@@ -8,12 +8,19 @@ project(agent-sdk-cpp
 )
 
 include(GNUInstallDirs)
-include(CTest)
+
+string(COMPARE EQUAL "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}" AGENT_SDK_IS_TOP_LEVEL)
 
 option(AGENT_SDK_BUILD_EXAMPLES "Build the example programs" OFF)
+option(AGENT_SDK_BUILD_TESTS "Build the agent-sdk-cpp test suite" ${AGENT_SDK_IS_TOP_LEVEL})
+option(AGENT_SDK_INSTALL "Generate install rules for agent-sdk-cpp" ${AGENT_SDK_IS_TOP_LEVEL})
 option(AGENT_SDK_ENABLE_HTTPS "Enable HTTPS support (requires OpenSSL)" ON)
 option(AGENT_SDK_ENABLE_LOGGING "Log to stderr by default" OFF)
 option(AGENT_SDK_SANITIZE "Build tests with AddressSanitizer and UBSan" OFF)
+
+if(AGENT_SDK_BUILD_TESTS)
+    include(CTest)
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -57,7 +64,7 @@ endfunction()
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-if(BUILD_TESTING)
+if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
     set(AGENT_SDK_TEST_SOURCES
         tests/main.cpp
         tests/unit/api_test.cpp
@@ -244,48 +251,53 @@ if(AGENT_SDK_BUILD_EXAMPLES)
         list(APPEND AGENT_SDK_EXAMPLES openrouter_example)
     endif()
 
+    set(AGENT_SDK_BUILT_EXAMPLES)
     foreach(example ${AGENT_SDK_EXAMPLES})
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/${example}.cpp")
             add_executable(${example} "examples/${example}.cpp")
             target_link_libraries(${example} PRIVATE agent_sdk::agent_sdk)
             agent_sdk_apply_warnings(${example})
+            list(APPEND AGENT_SDK_BUILT_EXAMPLES ${example})
         endif()
     endforeach()
+    add_custom_target(agent_sdk_examples DEPENDS ${AGENT_SDK_BUILT_EXAMPLES})
 endif()
 
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
-install(TARGETS agent_sdk EXPORT agent-sdk-cpp-targets)
-install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES agent_sdk.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(DIRECTORY third_party/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/agent_sdk/third_party
-    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
-)
-install(DIRECTORY single_include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    FILES_MATCHING PATTERN "*.hpp"
-)
-set(AGENT_SDK_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/agent-sdk-cpp")
+if(AGENT_SDK_INSTALL)
+    install(TARGETS agent_sdk EXPORT agent-sdk-cpp-targets)
+    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(FILES agent_sdk.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(DIRECTORY third_party/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/agent_sdk/third_party
+        FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
+    )
+    install(DIRECTORY single_include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+        FILES_MATCHING PATTERN "*.hpp"
+    )
+    set(AGENT_SDK_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/agent-sdk-cpp")
 
-install(EXPORT agent-sdk-cpp-targets
-    FILE agent-sdk-cpp-targets.cmake
-    NAMESPACE agent_sdk::
-    DESTINATION ${AGENT_SDK_CMAKE_DIR}
-)
+    install(EXPORT agent-sdk-cpp-targets
+        FILE agent-sdk-cpp-targets.cmake
+        NAMESPACE agent_sdk::
+        DESTINATION ${AGENT_SDK_CMAKE_DIR}
+    )
 
-include(CMakePackageConfigHelpers)
-configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/agent-sdk-cpp-config.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config.cmake"
-    INSTALL_DESTINATION ${AGENT_SDK_CMAKE_DIR}
-)
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config-version.cmake"
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
-)
-install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config-version.cmake"
-    DESTINATION ${AGENT_SDK_CMAKE_DIR}
-)
+    include(CMakePackageConfigHelpers)
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/agent-sdk-cpp-config.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config.cmake"
+        INSTALL_DESTINATION ${AGENT_SDK_CMAKE_DIR}
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config-version.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config-version.cmake"
+        DESTINATION ${AGENT_SDK_CMAKE_DIR}
+    )
+endif()

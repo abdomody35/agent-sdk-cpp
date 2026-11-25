@@ -11,6 +11,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Public `agent_sdk::to_string(LogLevel)` helper matching `ErrorCode` and
   `StopReason`.
+- CMake options `AGENT_SDK_BUILD_TESTS` and `AGENT_SDK_INSTALL` (defaulting to
+  `OFF` when consumed via `add_subdirectory`), plus an `agent_sdk_examples`
+  aggregate target used by `make examples`.
+- Internal dependency inclusion shims (`detail/json_include.hpp`,
+  `detail/httplib_include.hpp`) falling back to `agent_sdk/third_party/` so
+  non-CMake installed consumers work with `-I<prefix>/include` alone.
 - Regression and distribution tests covering HTTP-only builds
   (`AGENT_SDK_ENABLE_HTTPS=OFF`), `single_include/agent_sdk.hpp`, root
   `agent_sdk.h`, strict `ERROR`/`DONE` invariants, truncated streams, `null`
@@ -30,6 +36,35 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - CMake installs vendored third-party headers into
   `${CMAKE_INSTALL_INCLUDEDIR}/agent_sdk/third_party` and exports the repository
   root in the `agent_sdk` build interface for `agent_sdk.h` consumers.
+- `Tool::isTerminalResult` treats boolean `"error": false` as success.
+
+### Fixed
+
+- Anthropic extended thinking (`enable_thinking = true`) captures and replays
+  signed `thinking` and `redacted_thinking` blocks across multi-turn tool calls,
+  clamps `budget_tokens` below `extra_body["max_tokens"]` overrides, and keeps
+  empty user turns intact.
+- Non-UTF-8 bytes in user messages, tool outputs, or wire payloads serialize via
+  UTF-8 replacement (`safe_json_dump`) instead of poisoning per-user history with
+  `InternalError`.
+- Strict integer JSON parsing (`require_json_int`) across all `options_from_json`
+  integer keys prevents float-cast UB and silent 64-bit wraparound; `temperature`
+  and `top_p` reject non-finite values.
+- Redaction now covers `Error::tool_signature`, runs before 4096-byte truncation,
+  handles single-quoted and JSON-escaped header values, registers credential
+  headers from `extra_headers`, and covers `InvalidToolArguments` / blocked tool
+  results.
+- `before_tool` hook argument rewrites are re-checked for `is_object()`, and
+  whitespace-only Anthropic `partial_json` no longer masks invalid `base_input`.
+- Re-entrant `Agent::run` / `runStream` inside an active hook or callback is
+  rejected cleanly with `ErrorCode::InvalidConfig`.
+- Provider endpoint helpers preserve `?query` suffixes and strip `#fragment`;
+  `perform_stream` clears redirect-hop capture buffers and classifies `Error::Write`
+  timeouts; `perform_send` forwards arbitrary HTTP methods via `client.send(req)`;
+  `HttpClient::postStream` guards empty callbacks; `OllamaStreamDecoder::finish()`
+  skips flushing `<think` prefixes when `turn_.error` is set; `has_orphan_tool_message`
+  and `drop_incomplete_tool_turn` handle empty/malformed `tool_calls` arrays;
+  `examples/json_config.cpp` avoids passing nullable `std::getenv` to JSON.
 
 ### Fixed
 

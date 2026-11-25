@@ -217,5 +217,23 @@ inline std::string trim_trailing_slash(std::string value)
     return value;
 }
 
+/// Strip `#fragment` and split `url` into its path prefix and `?query` suffix.
+inline void split_url_query(const std::string &url,
+                            std::string &base,
+                            std::string &query)
+{
+    const auto hash = url.find('#');
+    const std::string clean = hash == std::string::npos ? url : url.substr(0, hash);
+    const auto question = clean.find('?');
+    if (question == std::string::npos)
+    {
+        base = clean;
+        query.clear();
+        return;
+    }
+    base = clean.substr(0, question);
+    query = clean.substr(question);
+}
+
 } // namespace detail
 } // namespace agent_sdk

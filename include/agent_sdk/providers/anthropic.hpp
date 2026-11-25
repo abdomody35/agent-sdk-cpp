@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/provider_utils.hpp"
@@ -28,12 +28,15 @@ namespace detail
 
 inline std::string anthropic_endpoint(const std::string &base_url)
 {
-    const std::string base = trim_trailing_slash(base_url);
+    std::string path_part;
+    std::string query;
+    split_url_query(base_url, path_part, query);
+    const std::string base = trim_trailing_slash(path_part);
     if (base.size() >= 12 && base.compare(base.size() - 12, 12, "/v1/messages") == 0)
-        return base;
+        return base + query;
     if (base.size() >= 3 && base.compare(base.size() - 3, 3, "/v1") == 0)
-        return join_url(base, "messages");
-    return join_url(base, "v1/messages");
+        return join_url(base, "messages") + query;
+    return join_url(base, "v1/messages") + query;
 }
 
 inline std::string message_content_text(const nlohmann::json &message)
@@ -45,7 +48,7 @@ inline std::string message_content_text(const nlohmann::json &message)
         return content.get<std::string>();
     if (content.is_null())
         return {};
-    return content.dump();
+    return safe_json_dump(content);
 }
 
 inline nlohmann::json anthropic_text_block(const std::string &text)
@@ -145,17 +148,23 @@ inline nlohmann::json anthropic_messages(const std::vector<nlohmann::json> &mess
         if (role == "user")
         {
             nlohmann::json blocks = nlohmann::json::array();
-            const std::string text = message_content_text(message);
-            if (!text.empty())
-                blocks.push_back(anthropic_text_block(text));
-            if (!blocks.empty())
-                append_anthropic_message(converted, "user", std::move(blocks));
+            blocks.push_back(anthropic_text_block(message_content_text(message)));
+            append_anthropic_message(converted, "user", std::move(blocks));
             continue;
         }
 
         if (role == "assistant")
         {
             nlohmann::json blocks = nlohmann::json::array();
+            if (message.contains("thinking_blocks") && message["thinking_blocks"].is_array())
+            {
+                for (const auto &block : message["thinking_blocks"])
+                {
+                    if (block.is_object())
+                        blocks.push_back(block);
+                }
+            }
+
             const std::string text = message_content_text(message);
             if (!text.empty())
                 blocks.push_back(anthropic_text_block(text));
@@ -279,6 +288,15 @@ public:
         if (options.model.tool_choice)
             body["tool_choice"] = anthropic_tool_choice(*options.model.tool_choice);
 
+        auto has_explicit_budget = [](const std::map<std::string, nlohmann::json> &extra) -> bool
+        {
+            const auto it = extra.find("thinking");
+            return it != extra.end() && it->second.is_object() &&
+                   it->second.contains("budget_tokens");
+        };
+        const bool explicit_budget =
+            has_explicit_budget(options.extra_body) || has_explicit_budget(run_options.extra_body);
+
         if (options.model.enable_thinking && *options.model.enable_thinking)
         {
             const int max_tokens = options.model.max_tokens.value_or(4096);
@@ -289,6 +307,18 @@ public:
 
         apply_extra_body(body, options.extra_body);
         apply_extra_body(body, run_options.extra_body);
+
+        if (options.model.enable_thinking && *options.model.enable_thinking &&
+            !explicit_budget && body.contains("thinking") && body["thinking"].is_object())
+        {
+            const int effective_max_tokens = json_int_or(body, "max_tokens", 4096);
+            if (effective_max_tokens > 1024)
+            {
+                body["thinking"]["budget_tokens"] = std::min(
+                    std::max(1024, effective_max_tokens / 2),
+                    effective_max_tokens - 1);
+            }
+        }
 
         request.body = std::move(body);
         request.headers["Content-Type"] = "application/json";
@@ -328,6 +358,8 @@ public:
     ProviderTurn finish() override
     {
         parser_.flush();
+        while (!thinking_blocks_.empty())
+            finalize_thinking(thinking_blocks_.begin()->first);
         while (!tools_.empty())
             finalize_tool(tools_.begin()->first);
         if (input_tokens_ > 0 || output_tokens_ > 0)
@@ -437,12 +469,22 @@ private:
             else if (block_type == "thinking")
             {
                 const std::string thinking = json_string_or(block, "thinking");
+                thinking_blocks_[index] = {
+                    {"type", "thinking"},
+                    {"thinking", thinking},
+                    {"signature", json_string_or(block, "signature")}};
                 if (!thinking.empty())
                 {
                     turn_.thinking += thinking;
                     if (callbacks_.on_thinking)
                         callbacks_.on_thinking(thinking);
                 }
+            }
+            else if (block_type == "redacted_thinking")
+            {
+                thinking_blocks_[index] = {
+                    {"type", "redacted_thinking"},
+                    {"data", json_string_or(block, "data")}};
             }
             return;
         }
@@ -471,9 +513,24 @@ private:
                 const std::string thinking = json_string_or(delta, "thinking");
                 if (!thinking.empty())
                 {
+                    auto &block = thinking_blocks_[index];
+                    if (!block.is_object())
+                        block = {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}};
+                    block["thinking"] = json_string_or(block, "thinking") + thinking;
                     turn_.thinking += thinking;
                     if (callbacks_.on_thinking)
                         callbacks_.on_thinking(thinking);
+                }
+            }
+            else if (delta_type == "signature_delta")
+            {
+                const std::string signature = json_string_or(delta, "signature");
+                if (!signature.empty())
+                {
+                    auto &block = thinking_blocks_[index];
+                    if (!block.is_object())
+                        block = {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}};
+                    block["signature"] = json_string_or(block, "signature") + signature;
                 }
             }
             else if (delta_type == "input_json_delta" && delta.contains("partial_json") &&
@@ -486,7 +543,9 @@ private:
 
         if (type == "content_block_stop")
         {
-            finalize_tool(json_size_or(chunk, "index", 0));
+            const std::size_t index = json_size_or(chunk, "index", 0);
+            finalize_thinking(index);
+            finalize_tool(index);
             return;
         }
 
@@ -509,6 +568,28 @@ private:
         }
     }
 
+    void finalize_thinking(std::size_t index)
+    {
+        const auto it = thinking_blocks_.find(index);
+        if (it == thinking_blocks_.end())
+            return;
+
+        nlohmann::json block = std::move(it->second);
+        thinking_blocks_.erase(it);
+        if (!block.is_object())
+            return;
+
+        const std::string type = json_string_or(block, "type");
+        if (type == "thinking" && !json_string_or(block, "signature").empty())
+        {
+            turn_.thinking_blocks.push_back(std::move(block));
+        }
+        else if (type == "redacted_thinking" && !json_string_or(block, "data").empty())
+        {
+            turn_.thinking_blocks.push_back(std::move(block));
+        }
+    }
+
     void finalize_tool(std::size_t index)
     {
         const auto it = tools_.find(index);
@@ -523,10 +604,10 @@ private:
         ToolCall call;
         call.id = std::move(tool.id);
         call.name = std::move(tool.name);
-        if (!tool.partial_json.empty())
+        if (!trim_copy(tool.partial_json).empty())
             call.arguments = std::move(tool.partial_json);
         else
-            call.arguments = tool.base_input.dump();
+            call.arguments = safe_json_dump(tool.base_input);
         turn_.tool_calls.push_back(std::move(call));
     }
 
@@ -534,6 +615,7 @@ private:
     SseParser parser_;
     ProviderTurn turn_;
     std::map<std::size_t, AccumulatedTool> tools_;
+    std::map<std::size_t, nlohmann::json> thinking_blocks_;
     int input_tokens_ = 0;
     int output_tokens_ = 0;
 };

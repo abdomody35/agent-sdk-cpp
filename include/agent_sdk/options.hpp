@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/hooks.hpp"
 
@@ -27,6 +27,7 @@ struct HttpOptions
     std::chrono::milliseconds write_timeout{30000};
     bool verify_ssl = true;
     std::string ca_cert_path;
+    /// Note: cpp-httplib strips Authorization on cross-host redirects, not custom headers like x-api-key.
     bool follow_redirects = false;
 };
 

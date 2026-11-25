@@ -9,9 +9,11 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 
-#include <nlohmann/json.hpp>
+#include "agent_sdk/detail/json_include.hpp"
 
 namespace agent_sdk
 {
@@ -89,9 +91,15 @@ inline nlohmann::json canonicalize(const nlohmann::json &value)
     return value;
 }
 
+/// Serialize JSON without throwing on non-UTF-8 byte sequences in strings.
+inline std::string safe_json_dump(const nlohmann::json &value)
+{
+    return value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 inline std::string canonical_dump(const nlohmann::json &value)
 {
-    return canonicalize(value).dump();
+    return safe_json_dump(canonicalize(value));
 }
 
 /// Convert a tool result into the text placed in a `role: tool` message.
@@ -101,7 +109,7 @@ inline std::string json_to_string(const nlohmann::json &value)
         return "null";
     if (value.is_string())
         return value.get<std::string>();
-    return value.dump();
+    return safe_json_dump(value);
 }
 
 /// Recursively merge `overlay` into `target`; non-object values replace.
@@ -202,6 +210,53 @@ inline bool json_bool_or(const nlohmann::json &object,
     if (it == object.end() || !it->is_boolean())
         return fallback;
     return it->get<bool>();
+}
+
+template <typename IntT>
+inline IntT require_json_int(const nlohmann::json &object, const char *key)
+{
+    const auto &value = object.at(key);
+    if (!value.is_number_integer())
+    {
+        throw std::invalid_argument(std::string("'") + key + "' must be an integer");
+    }
+
+    if constexpr (std::is_unsigned_v<IntT>)
+    {
+        if (value.is_number_unsigned())
+        {
+            const auto parsed = value.get<std::uint64_t>();
+            if (parsed > static_cast<std::uint64_t>(std::numeric_limits<IntT>::max()))
+                throw std::invalid_argument(std::string("'") + key + "' is out of range");
+            return static_cast<IntT>(parsed);
+        }
+        const auto parsed = value.get<std::int64_t>();
+        if (parsed < 0 ||
+            static_cast<std::uint64_t>(parsed) >
+                static_cast<std::uint64_t>(std::numeric_limits<IntT>::max()))
+        {
+            throw std::invalid_argument(
+                std::string("'") + key + "' must not be negative or out of range");
+        }
+        return static_cast<IntT>(parsed);
+    }
+    else
+    {
+        if (value.is_number_unsigned())
+        {
+            const auto parsed = value.get<std::uint64_t>();
+            if (parsed > static_cast<std::uint64_t>(std::numeric_limits<IntT>::max()))
+                throw std::invalid_argument(std::string("'") + key + "' is out of range");
+            return static_cast<IntT>(parsed);
+        }
+        const auto parsed = value.get<std::int64_t>();
+        if (parsed < static_cast<std::int64_t>(std::numeric_limits<IntT>::min()) ||
+            parsed > static_cast<std::int64_t>(std::numeric_limits<IntT>::max()))
+        {
+            throw std::invalid_argument(std::string("'") + key + "' is out of range");
+        }
+        return static_cast<IntT>(parsed);
+    }
 }
 
 } // namespace detail
