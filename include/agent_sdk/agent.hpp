@@ -563,16 +563,26 @@ public:
             throw std::invalid_argument("max_repeats must be at least 1");
         if (options_.http.connect_timeout.count() <= 0)
             throw std::invalid_argument("connect_timeout must be positive");
+        if (options_.http.connect_timeout.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("connect_timeout exceeds maximum supported duration");
         if (options_.http.read_timeout.count() <= 0)
             throw std::invalid_argument("read_timeout must be positive");
+        if (options_.http.read_timeout.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("read_timeout exceeds maximum supported duration");
         if (options_.http.write_timeout.count() <= 0)
             throw std::invalid_argument("write_timeout must be positive");
+        if (options_.http.write_timeout.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("write_timeout exceeds maximum supported duration");
         if (options_.retry.max_retries < 0)
             throw std::invalid_argument("max_retries must not be negative");
         if (options_.retry.initial_backoff.count() < 0)
             throw std::invalid_argument("initial_backoff must not be negative");
+        if (options_.retry.initial_backoff.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("initial_backoff exceeds maximum supported duration");
         if (options_.retry.max_backoff.count() < 0)
             throw std::invalid_argument("max_backoff must not be negative");
+        if (options_.retry.max_backoff.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("max_backoff exceeds maximum supported duration");
         if (options_.retry.initial_backoff > options_.retry.max_backoff)
             throw std::invalid_argument("initial_backoff must not exceed max_backoff");
         if (!std::isfinite(options_.retry.backoff_multiplier) ||
@@ -687,12 +697,16 @@ public:
             return result;
         }
 
-        if (run_options.read_timeout && run_options.read_timeout->count() <= 0)
+        if (run_options.read_timeout &&
+            (run_options.read_timeout->count() <= 0 ||
+             run_options.read_timeout->count() > detail::kMaxTimeoutMs))
         {
             Error error;
             error.code = ErrorCode::InvalidConfig;
             error.message = "Invalid run configuration";
-            error.detail = "read_timeout must be positive";
+            error.detail = run_options.read_timeout->count() <= 0
+                               ? "read_timeout must be positive"
+                               : "read_timeout exceeds maximum supported duration";
             fail(error);
             emit_done();
             return result;
@@ -795,6 +809,7 @@ public:
                 const auto before_model_hooks = hooks_;
                 for (const auto &hook : before_model_hooks)
                     hook->before_model(user_id, provider_request.body, provider_request.headers);
+                detail::register_header_secrets(provider_request.headers);
 
                 HttpRequest http_request;
                 http_request.method = "POST";
@@ -959,6 +974,8 @@ public:
                         }
                         if (decision.arguments)
                             arguments = *decision.arguments;
+                        if (!arguments.is_object())
+                            break;
                     }
 
                     if (!block_message.empty())
@@ -976,7 +993,9 @@ public:
                             {"error", safe_block}};
                         history().push_back(detail::tool_result_message(call.id, result_json));
 
-                        invocation.arguments = arguments;
+                        invocation.arguments = arguments.is_object()
+                                                   ? arguments
+                                                   : nlohmann::json::object();
                         invocation.result = result_json;
                         invocation.success = false;
                         result.tool_calls.push_back(std::move(invocation));
@@ -1024,7 +1043,7 @@ public:
                         success = false;
                         tool_result = {
                             {"ok", false},
-                            {"error", "unknown tool: " + call.name}};
+                            {"error", detail::sanitize_error_text("unknown tool: " + call.name)}};
 
                         Error error;
                         error.code = ErrorCode::UnknownTool;
@@ -1179,15 +1198,16 @@ public:
             if (duration.count() <= 0)
                 return !is_cancelled(run_options);
 
-            const auto deadline = std::chrono::steady_clock::now() + duration;
+            const auto started = std::chrono::steady_clock::now();
             for (;;)
             {
                 if (is_cancelled(run_options))
                     return false;
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= deadline)
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started);
+                if (elapsed >= duration)
                     return true;
-                const auto remaining = deadline - now;
+                const auto remaining = duration - elapsed;
                 const auto max_slice = std::chrono::milliseconds(20);
                 std::this_thread::sleep_for(remaining < max_slice ? remaining : max_slice);
             }
@@ -1481,6 +1501,8 @@ inline nlohmann::json Agent::processMessage(const std::string &user_id,
                     item["http_status"] = chunk.data["http_status"];
                 if (chunk.data.contains("tool_signature"))
                     item["tool_signature"] = chunk.data["tool_signature"];
+                if (chunk.data.contains("retryable"))
+                    item["retryable"] = chunk.data["retryable"];
                 break;
             case StreamChunk::USAGE:
                 item = {{"type", "usage"},

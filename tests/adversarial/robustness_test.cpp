@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -1692,5 +1693,312 @@ TEST_SUITE("adversarial history and secrets")
 
         HttpClient client(options.http);
         CHECK(client.postStream(server.base_url() + "/stream", nlohmann::json{{"a", 1}}, {}, nullptr));
+    }
+
+    TEST_CASE("read_timeout above INT_MAX fails and large retry backoff cancels without overflow")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(503, R"({"error":{"message":"busy"}})"));
+                           });
+        server.start();
+
+        {
+            auto agent = make_openai_agent(server.base_url());
+            RunOptions bad_timeout;
+            bad_timeout.read_timeout = std::chrono::milliseconds(
+                static_cast<long long>(std::numeric_limits<int>::max()) + 1);
+            std::vector<StreamChunk> chunks;
+            const AgentResult res = agent.runStream(
+                "user", "hi", [&](const StreamChunk &chunk) { chunks.push_back(chunk); }, bad_timeout);
+            CHECK_FALSE(res.ok());
+            REQUIRE(res.error.has_value());
+            CHECK(res.error->code == ErrorCode::InvalidConfig);
+            CHECK(has_error_before_done(chunks));
+            CHECK(agent.getHistory("user").empty());
+            CHECK(server.request_count() == 0);
+        }
+
+        {
+            AgentOptions options = fast_options(server.base_url() + "/v1");
+            options.retry.max_retries = 1;
+            options.retry.initial_backoff = std::chrono::milliseconds(std::numeric_limits<int>::max());
+            options.retry.max_backoff = std::chrono::milliseconds(std::numeric_limits<int>::max());
+            auto agent = make_openai_agent(server.base_url(), {}, options);
+
+            auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+            std::thread canceller([&]()
+                                  {
+                                      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                                      cancel_flag->store(true);
+                                  });
+            RunOptions run;
+            run.cancel_flag = cancel_flag;
+            const auto started = std::chrono::steady_clock::now();
+            const AgentResult res = agent.run("user", "hi", run);
+            const auto elapsed = std::chrono::steady_clock::now() - started;
+            canceller.join();
+
+            CHECK_FALSE(res.ok());
+            CHECK(res.stop_reason == StopReason::Cancelled);
+            REQUIRE(res.error.has_value());
+            CHECK(res.error->code == ErrorCode::Cancelled);
+            CHECK(server.request_count() == 1);
+            CHECK(elapsed < std::chrono::seconds(2));
+        }
+    }
+
+    TEST_CASE("negative and overflowing wire token counts cannot bypass max_total_tokens")
+    {
+        auto make_usage_stream = [](const nlohmann::json &usage_obj) -> std::string
+        {
+            const nlohmann::json tool_call = {
+                {"index", 0},
+                {"id", "c_u"},
+                {"type", "function"},
+                {"function", {{"name", "echo"}, {"arguments", "{}"}}}};
+            const nlohmann::json first_chunk = {
+                {"id", "chatcmpl-u"},
+                {"object", "chat.completion.chunk"},
+                {"choices",
+                 {{{"index", 0},
+                   {"delta", {{"role", "assistant"}, {"tool_calls", nlohmann::json::array({tool_call})}}},
+                   {"finish_reason", nullptr}}}}};
+            const nlohmann::json second_chunk = {
+                {"id", "chatcmpl-u"},
+                {"object", "chat.completion.chunk"},
+                {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", "tool_calls"}}}},
+                {"usage", usage_obj}};
+            return sse(first_chunk) + sse(second_chunk) + sse_done();
+        };
+
+        for (const nlohmann::json &bad_usage : {
+                 nlohmann::json{{"prompt_tokens", 100}, {"completion_tokens", 100}, {"total_tokens", -500}},
+                 nlohmann::json{{"prompt_tokens", 1500000000}, {"completion_tokens", 1500000000}}})
+        {
+            ScenarioServer server;
+            server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                               {
+                                   connection.write(http_response(200, make_usage_stream(bad_usage)));
+                               });
+            server.start();
+
+            std::atomic<int> executions{0};
+            auto tool = makeTool("echo", "Echo", make_schema({}),
+                                 [&](const nlohmann::json &args)
+                                 {
+                                     executions.fetch_add(1);
+                                     return args;
+                                 });
+            AgentOptions options = fast_options(server.base_url() + "/v1");
+            options.usage_limits.max_total_tokens = 50;
+            auto agent = make_openai_agent(server.base_url(), {tool}, options);
+
+            const AgentResult result = agent.run("user", "go");
+            CHECK_FALSE(result.ok());
+            CHECK(result.stop_reason == StopReason::UsageLimitReached);
+            REQUIRE(result.error.has_value());
+            CHECK(result.error->code == ErrorCode::UsageLimitReached);
+            REQUIRE(result.usage.has_value());
+            CHECK(result.usage->total_tokens >= 50);
+            CHECK(executions.load() == 0);
+        }
+    }
+
+    TEST_CASE("before_model credential header injection is redacted from error details")
+    {
+        class HeaderSecretHook : public AgentHook
+        {
+        public:
+            void before_model(const std::string &, nlohmann::json &,
+                              std::map<std::string, std::string> &headers) override
+            {
+                headers["x-api-key"] = "hook_rotated_secret_999";
+            }
+        };
+
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(
+                                   500, "rejected credential hook_rotated_secret_999", "text/plain"));
+                           });
+        server.start();
+
+        auto agent = make_openai_agent(server.base_url());
+        agent.addHook(std::make_shared<HeaderSecretHook>());
+        const AgentResult result = agent.run("user", "hi");
+        CHECK_FALSE(result.ok());
+        REQUIRE(result.error.has_value());
+        CHECK(result.error->detail.find("hook_rotated_secret_999") == std::string::npos);
+    }
+
+    TEST_CASE("before_tool chain stops on non-object rewrite and normalizes blocked arguments")
+    {
+        class ArrayRewriteHook : public AgentHook
+        {
+        public:
+            ToolDecision before_tool(const std::string &, const ToolCall &,
+                                     nlohmann::json &) override
+            {
+                return ToolDecision::modify(nlohmann::json::array({1, 2}));
+            }
+        };
+
+        class ObjectReaderHook : public AgentHook
+        {
+        public:
+            int calls = 0;
+            ToolDecision before_tool(const std::string &, const ToolCall &,
+                                     nlohmann::json &arguments) override
+            {
+                ++calls;
+                const std::string path = arguments.value("path", std::string{});
+                (void)path;
+                return ToolDecision::proceed();
+            }
+        };
+
+        class RefMutateAndBlockHook : public AgentHook
+        {
+        public:
+            ToolDecision before_tool(const std::string &, const ToolCall &,
+                                     nlohmann::json &arguments) override
+            {
+                arguments = 42;
+                return ToolDecision::block("blocked non-object");
+            }
+        };
+
+        {
+            ScenarioServer server;
+            std::atomic<int> calls{0};
+            std::atomic<int> executions{0};
+            server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                               {
+                                   if (calls.fetch_add(1) == 0)
+                                   {
+                                       connection.write(http_response(
+                                           200, openai_tool_stream("echo", R"({"path":"/tmp"})", "c1")));
+                                       return;
+                                   }
+                                   connection.write(http_response(200, openai_text_stream("recovered")));
+                               });
+            server.start();
+
+            auto tool = makeTool("echo", "Echo", make_schema({}),
+                                 [&](const nlohmann::json &args)
+                                 {
+                                     executions.fetch_add(1);
+                                     return args;
+                                 });
+            auto reader = std::make_shared<ObjectReaderHook>();
+            auto agent = make_openai_agent(server.base_url(), {tool});
+            agent.addHook(std::make_shared<ArrayRewriteHook>());
+            agent.addHook(reader);
+
+            std::vector<StreamChunk> chunks;
+            const AgentResult result = agent.runStream(
+                "user", "go", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+            CHECK(result.ok());
+            CHECK(result.text == "recovered");
+            CHECK(executions.load() == 0);
+            CHECK(reader->calls == 0);
+            REQUIRE(result.tool_calls.size() == 1);
+            CHECK_FALSE(result.tool_calls[0].success);
+
+            bool saw_invalid_args = false;
+            for (const auto &chunk : chunks)
+            {
+                if (chunk.type == StreamChunk::ERROR &&
+                    chunk.data.value("code", std::string{}) == "invalid_tool_arguments")
+                {
+                    saw_invalid_args = true;
+                }
+            }
+            CHECK(saw_invalid_args);
+        }
+
+        {
+            ScenarioServer server;
+            std::atomic<int> calls{0};
+            server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                               {
+                                   if (calls.fetch_add(1) == 0)
+                                   {
+                                       connection.write(http_response(
+                                           200, openai_tool_stream("echo", "{}", "c1")));
+                                       return;
+                                   }
+                                   connection.write(http_response(200, openai_text_stream("ok")));
+                               });
+            server.start();
+
+            auto agent = make_openai_agent(server.base_url(), {echo_tool()});
+            agent.addHook(std::make_shared<RefMutateAndBlockHook>());
+
+            const AgentResult result = agent.run("user", "go");
+            CHECK(result.ok());
+            REQUIRE(result.tool_calls.size() == 1);
+            CHECK_FALSE(result.tool_calls[0].success);
+            CHECK(result.tool_calls[0].arguments.is_object());
+        }
+    }
+
+    TEST_CASE("unknown tool result error redacts secrets and bounds length")
+    {
+        const std::string bad_tool_name =
+            std::string("secret_unknown_key_") + std::string(5000, 'z');
+
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   connection.write(http_response(
+                                       200, openai_tool_stream(bad_tool_name, "{}", "c_unk")));
+                                   return;
+                               }
+                               connection.write(http_response(200, openai_text_stream("done")));
+                           });
+        server.start();
+
+        auto agent = make_openai_agent(server.base_url(), {}, {}, "secret_unknown_key_");
+        const AgentResult result = agent.run("user", "go");
+        CHECK(result.ok());
+        REQUIRE(result.tool_calls.size() == 1);
+        CHECK_FALSE(result.tool_calls[0].success);
+        const std::string err = result.tool_calls[0].result["error"].get<std::string>();
+        CHECK(err.find("secret_unknown_key_") == std::string::npos);
+        CHECK(err.size() <= 4100);
+    }
+
+    TEST_CASE("legacy processMessage includes retryable flag on error items")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(503, R"({"error":{"message":"unavailable"}})"));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.retry.max_retries = 0;
+        auto agent = make_openai_agent(server.base_url(), {}, options);
+
+        const nlohmann::json events = agent.processMessage("user", "hi");
+        bool saw_retryable_error = false;
+        for (const auto &item : events)
+        {
+            if (item.value("type", std::string{}) == "error")
+            {
+                CHECK(item.contains("retryable"));
+                CHECK(item["retryable"] == true);
+                saw_retryable_error = true;
+            }
+        }
+        CHECK(saw_retryable_error);
     }
 }

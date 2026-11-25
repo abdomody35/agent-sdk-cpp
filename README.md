@@ -185,7 +185,7 @@ Streaming emits `agent_sdk::StreamChunk`:
 | `TOOL_CALL` | `{"tool_name", "arguments", "tool_call_id"}` |
 | `TOOL_RESULT` | `{"tool_name", "result", "tool_call_id", "success", "terminal"}` |
 | `USAGE` | `{"prompt_tokens", "completion_tokens", "total_tokens"}` |
-| `ERROR` | `{"message", "code", "detail"?, "http_status"?, "tool_signature"?}` |
+| `ERROR` | `{"message", "code", "detail"?, "http_status"?, "tool_signature"?, "retryable"?}` |
 | `DONE` | `{}` — always the final chunk |
 
 `DONE` is emitted exactly once for every run, including failures and

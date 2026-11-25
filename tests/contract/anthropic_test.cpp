@@ -600,4 +600,71 @@ TEST_SUITE("anthropic contract")
         REQUIRE(result.tool_calls.size() == 1);
         CHECK_FALSE(result.tool_calls[0].success);
     }
+
+    TEST_CASE("extra_body thinking type override omits budget_tokens unless explicit")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(200, anthropic_text_stream("ok")));
+                           });
+        server.start();
+
+        {
+            AgentOptions options = fast_options(server.base_url());
+            options.model.enable_thinking = true;
+            auto agent = make_anthropic_agent(server.base_url(), {}, options);
+
+            RunOptions run;
+            run.extra_body["thinking"] = {{"type", "disabled"}};
+            const AgentResult result = agent.run("user", "hi", run);
+            CHECK(result.ok());
+
+            const auto body = nlohmann::json::parse(server.request(0).body);
+            CHECK(body["thinking"] == nlohmann::json{{"type", "disabled"}});
+        }
+
+        {
+            AgentOptions options = fast_options(server.base_url());
+            options.model.enable_thinking = true;
+            options.extra_body["thinking"] = {{"type", "adaptive"}};
+            auto agent = make_anthropic_agent(server.base_url(), {}, options);
+
+            const AgentResult result = agent.run("user", "hi");
+            CHECK(result.ok());
+
+            const auto body = nlohmann::json::parse(server.request(1).body);
+            CHECK(body["thinking"] == nlohmann::json{{"type", "adaptive"}});
+        }
+
+        {
+            AgentOptions options = fast_options(server.base_url());
+            options.model.enable_thinking = true;
+            options.extra_body["thinking"] = {{"type", "enabled"}, {"budget_tokens", 2048}};
+            auto agent = make_anthropic_agent(server.base_url(), {}, options);
+
+            RunOptions run;
+            run.extra_body["thinking"] = {{"type", "disabled"}};
+            const AgentResult result = agent.run("user", "hi", run);
+            CHECK(result.ok());
+
+            const auto body = nlohmann::json::parse(server.request(2).body);
+            CHECK(body["thinking"] == nlohmann::json{{"type", "disabled"}});
+        }
+
+        {
+            AgentOptions options = fast_options(server.base_url());
+            options.model.enable_thinking = true;
+            auto agent = make_anthropic_agent(server.base_url(), {}, options);
+
+            RunOptions run;
+            run.extra_body["thinking"] = {{"type", "adaptive"}, {"budget_tokens", 1234}};
+            const AgentResult result = agent.run("user", "hi", run);
+            CHECK(result.ok());
+
+            const auto body = nlohmann::json::parse(server.request(3).body);
+            CHECK(body["thinking"] ==
+                  nlohmann::json{{"type", "adaptive"}, {"budget_tokens", 1234}});
+        }
+    }
 }

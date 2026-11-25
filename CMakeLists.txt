@@ -294,6 +294,7 @@ if(AGENT_SDK_INSTALL)
         "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config-version.cmake"
         VERSION ${PROJECT_VERSION}
         COMPATIBILITY SameMajorVersion
+        ARCH_INDEPENDENT
     )
     install(FILES
         "${CMAKE_CURRENT_BINARY_DIR}/agent-sdk-cpp-config.cmake"

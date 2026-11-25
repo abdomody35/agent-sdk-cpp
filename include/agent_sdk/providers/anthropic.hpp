@@ -288,14 +288,18 @@ public:
         if (options.model.tool_choice)
             body["tool_choice"] = anthropic_tool_choice(*options.model.tool_choice);
 
-        auto has_explicit_budget = [](const std::map<std::string, nlohmann::json> &extra) -> bool
+        auto has_thinking_field = [](const std::map<std::string, nlohmann::json> &extra,
+                                     const char *field) -> bool
         {
             const auto it = extra.find("thinking");
             return it != extra.end() && it->second.is_object() &&
-                   it->second.contains("budget_tokens");
+                   it->second.contains(field);
         };
+        const bool options_explicit_budget = has_thinking_field(options.extra_body, "budget_tokens");
+        const bool run_explicit_budget = has_thinking_field(run_options.extra_body, "budget_tokens");
+        const bool run_overrides_type = has_thinking_field(run_options.extra_body, "type");
         const bool explicit_budget =
-            has_explicit_budget(options.extra_body) || has_explicit_budget(run_options.extra_body);
+            run_explicit_budget || (options_explicit_budget && !run_overrides_type);
 
         if (options.model.enable_thinking && *options.model.enable_thinking)
         {
@@ -308,15 +312,26 @@ public:
         apply_extra_body(body, options.extra_body);
         apply_extra_body(body, run_options.extra_body);
 
-        if (options.model.enable_thinking && *options.model.enable_thinking &&
-            !explicit_budget && body.contains("thinking") && body["thinking"].is_object())
+        if (body.contains("thinking") && body["thinking"].is_object())
         {
-            const int effective_max_tokens = json_int_or(body, "max_tokens", 4096);
-            if (effective_max_tokens > 1024)
+            const std::string thinking_type = json_string_or(body["thinking"], "type");
+            if (thinking_type == "enabled")
             {
-                body["thinking"]["budget_tokens"] = std::min(
-                    std::max(1024, effective_max_tokens / 2),
-                    effective_max_tokens - 1);
+                if (options.model.enable_thinking && *options.model.enable_thinking &&
+                    !explicit_budget)
+                {
+                    const int effective_max_tokens = json_int_or(body, "max_tokens", 4096);
+                    if (effective_max_tokens > 1024)
+                    {
+                        body["thinking"]["budget_tokens"] = std::min(
+                            std::max(1024, effective_max_tokens / 2),
+                            effective_max_tokens - 1);
+                    }
+                }
+            }
+            else if (!explicit_budget)
+            {
+                body["thinking"].erase("budget_tokens");
             }
         }
 
@@ -367,7 +382,7 @@ public:
             Usage usage;
             usage.prompt_tokens = input_tokens_;
             usage.completion_tokens = output_tokens_;
-            usage.total_tokens = input_tokens_ + output_tokens_;
+            usage.total_tokens = saturating_add_int(input_tokens_, output_tokens_);
             turn_.usage = usage;
         }
         return std::move(turn_);
@@ -426,7 +441,7 @@ private:
             {
                 const auto &message = chunk["message"];
                 if (message.contains("usage") && message["usage"].is_object())
-                    input_tokens_ = json_int_or(message["usage"], "input_tokens", input_tokens_);
+                    input_tokens_ = json_token_count_or(message["usage"], "input_tokens", input_tokens_);
                 if (message.contains("model") && message["model"].is_string())
                     turn_.finish_reason.clear();
             }
@@ -558,7 +573,7 @@ private:
                     turn_.finish_reason = stop_reason;
             }
             if (chunk.contains("usage") && chunk["usage"].is_object())
-                output_tokens_ = json_int_or(chunk["usage"], "output_tokens", output_tokens_);
+                output_tokens_ = json_token_count_or(chunk["usage"], "output_tokens", output_tokens_);
             return;
         }
 

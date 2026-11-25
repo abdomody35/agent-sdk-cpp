@@ -7,10 +7,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "agent_sdk/detail/httplib_include.hpp"
 #include "agent_sdk/detail/json_include.hpp"
@@ -71,17 +74,26 @@ inline httplib::Headers to_httplib_headers(const std::map<std::string, std::stri
     return result;
 }
 
+constexpr long long kMaxTimeoutMs = std::numeric_limits<int>::max();
+
+inline std::pair<time_t, time_t> split_timeout_ms(std::chrono::milliseconds timeout)
+{
+    const long long clamped = std::clamp<long long>(timeout.count(), 0, kMaxTimeoutMs);
+    return {static_cast<time_t>(clamped / 1000),
+            static_cast<time_t>((clamped % 1000) * 1000)};
+}
+
 // `httplib::Client` and `httplib::SSLClient` expose the same timeout API, so the
 // shared part is configured once and TLS-specific settings stay in their overload.
 template <typename ClientT>
 inline void configure_timeouts(ClientT &client, const HttpOptions &options)
 {
-    client.set_connection_timeout(options.connect_timeout.count() / 1000,
-                                  (options.connect_timeout.count() % 1000) * 1000);
-    client.set_read_timeout(options.read_timeout.count() / 1000,
-                            (options.read_timeout.count() % 1000) * 1000);
-    client.set_write_timeout(options.write_timeout.count() / 1000,
-                             (options.write_timeout.count() % 1000) * 1000);
+    const auto connect = split_timeout_ms(options.connect_timeout);
+    const auto read = split_timeout_ms(options.read_timeout);
+    const auto write = split_timeout_ms(options.write_timeout);
+    client.set_connection_timeout(connect.first, connect.second);
+    client.set_read_timeout(read.first, read.second);
+    client.set_write_timeout(write.first, write.second);
     client.set_follow_location(options.follow_redirects);
 }
 

@@ -262,13 +262,13 @@ private:
     void parse_usage(const nlohmann::json &usage)
     {
         Usage parsed;
-        parsed.prompt_tokens = json_int_or(
-            usage, "prompt_tokens", json_int_or(usage, "input_tokens", 0));
-        parsed.completion_tokens = json_int_or(
-            usage, "completion_tokens", json_int_or(usage, "output_tokens", 0));
-        parsed.total_tokens = json_int_or(usage, "total_tokens", 0);
+        parsed.prompt_tokens = json_token_count_or(
+            usage, "prompt_tokens", json_token_count_or(usage, "input_tokens", 0));
+        parsed.completion_tokens = json_token_count_or(
+            usage, "completion_tokens", json_token_count_or(usage, "output_tokens", 0));
+        parsed.total_tokens = json_token_count_or(usage, "total_tokens", 0);
         if (parsed.total_tokens == 0)
-            parsed.total_tokens = parsed.prompt_tokens + parsed.completion_tokens;
+            parsed.total_tokens = saturating_add_int(parsed.prompt_tokens, parsed.completion_tokens);
         turn_.usage = parsed;
     }
 

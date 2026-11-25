@@ -221,6 +221,49 @@ inline int json_int_or(const nlohmann::json &object,
     return static_cast<int>(value);
 }
 
+inline int clamp_token_count(int value)
+{
+    return value > 0 ? value : 0;
+}
+
+inline int saturating_add_int(int lhs, int rhs)
+{
+    const int a = clamp_token_count(lhs);
+    const int b = clamp_token_count(rhs);
+    constexpr int kMax = std::numeric_limits<int>::max();
+    if (a > kMax - b)
+        return kMax;
+    return a + b;
+}
+
+inline int json_token_count_or(const nlohmann::json &object,
+                               const char *key,
+                               int fallback = 0)
+{
+    const int safe_fallback = clamp_token_count(fallback);
+    if (!object.is_object())
+        return safe_fallback;
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_number_integer())
+        return safe_fallback;
+
+    constexpr int kMax = std::numeric_limits<int>::max();
+    if (it->is_number_unsigned())
+    {
+        const auto value = it->get<std::uint64_t>();
+        if (value > static_cast<std::uint64_t>(kMax))
+            return kMax;
+        return static_cast<int>(value);
+    }
+
+    const auto value = it->get<std::int64_t>();
+    if (value <= 0)
+        return 0;
+    if (value > static_cast<std::int64_t>(kMax))
+        return kMax;
+    return static_cast<int>(value);
+}
+
 inline std::size_t json_size_or(const nlohmann::json &object,
                                 const char *key,
                                 std::size_t fallback = 0)
@@ -859,12 +902,14 @@ struct Usage
 
     void add(const Usage &other)
     {
-        prompt_tokens += other.prompt_tokens;
-        completion_tokens += other.completion_tokens;
-        const int other_total = other.total_tokens != 0
-                                    ? other.total_tokens
-                                    : (other.prompt_tokens + other.completion_tokens);
-        total_tokens += other_total;
+        const int other_prompt = detail::clamp_token_count(other.prompt_tokens);
+        const int other_completion = detail::clamp_token_count(other.completion_tokens);
+        const int other_sum = detail::saturating_add_int(other_prompt, other_completion);
+        const int other_total = other.total_tokens > 0 ? other.total_tokens : other_sum;
+
+        prompt_tokens = detail::saturating_add_int(prompt_tokens, other_prompt);
+        completion_tokens = detail::saturating_add_int(completion_tokens, other_completion);
+        total_tokens = detail::saturating_add_int(total_tokens, other_total);
     }
 
     nlohmann::json to_json() const
@@ -2115,14 +2160,18 @@ public:
         if (options.model.tool_choice)
             body["tool_choice"] = anthropic_tool_choice(*options.model.tool_choice);
 
-        auto has_explicit_budget = [](const std::map<std::string, nlohmann::json> &extra) -> bool
+        auto has_thinking_field = [](const std::map<std::string, nlohmann::json> &extra,
+                                     const char *field) -> bool
         {
             const auto it = extra.find("thinking");
             return it != extra.end() && it->second.is_object() &&
-                   it->second.contains("budget_tokens");
+                   it->second.contains(field);
         };
+        const bool options_explicit_budget = has_thinking_field(options.extra_body, "budget_tokens");
+        const bool run_explicit_budget = has_thinking_field(run_options.extra_body, "budget_tokens");
+        const bool run_overrides_type = has_thinking_field(run_options.extra_body, "type");
         const bool explicit_budget =
-            has_explicit_budget(options.extra_body) || has_explicit_budget(run_options.extra_body);
+            run_explicit_budget || (options_explicit_budget && !run_overrides_type);
 
         if (options.model.enable_thinking && *options.model.enable_thinking)
         {
@@ -2135,15 +2184,26 @@ public:
         apply_extra_body(body, options.extra_body);
         apply_extra_body(body, run_options.extra_body);
 
-        if (options.model.enable_thinking && *options.model.enable_thinking &&
-            !explicit_budget && body.contains("thinking") && body["thinking"].is_object())
+        if (body.contains("thinking") && body["thinking"].is_object())
         {
-            const int effective_max_tokens = json_int_or(body, "max_tokens", 4096);
-            if (effective_max_tokens > 1024)
+            const std::string thinking_type = json_string_or(body["thinking"], "type");
+            if (thinking_type == "enabled")
             {
-                body["thinking"]["budget_tokens"] = std::min(
-                    std::max(1024, effective_max_tokens / 2),
-                    effective_max_tokens - 1);
+                if (options.model.enable_thinking && *options.model.enable_thinking &&
+                    !explicit_budget)
+                {
+                    const int effective_max_tokens = json_int_or(body, "max_tokens", 4096);
+                    if (effective_max_tokens > 1024)
+                    {
+                        body["thinking"]["budget_tokens"] = std::min(
+                            std::max(1024, effective_max_tokens / 2),
+                            effective_max_tokens - 1);
+                    }
+                }
+            }
+            else if (!explicit_budget)
+            {
+                body["thinking"].erase("budget_tokens");
             }
         }
 
@@ -2194,7 +2254,7 @@ public:
             Usage usage;
             usage.prompt_tokens = input_tokens_;
             usage.completion_tokens = output_tokens_;
-            usage.total_tokens = input_tokens_ + output_tokens_;
+            usage.total_tokens = saturating_add_int(input_tokens_, output_tokens_);
             turn_.usage = usage;
         }
         return std::move(turn_);
@@ -2253,7 +2313,7 @@ private:
             {
                 const auto &message = chunk["message"];
                 if (message.contains("usage") && message["usage"].is_object())
-                    input_tokens_ = json_int_or(message["usage"], "input_tokens", input_tokens_);
+                    input_tokens_ = json_token_count_or(message["usage"], "input_tokens", input_tokens_);
                 if (message.contains("model") && message["model"].is_string())
                     turn_.finish_reason.clear();
             }
@@ -2385,7 +2445,7 @@ private:
                     turn_.finish_reason = stop_reason;
             }
             if (chunk.contains("usage") && chunk["usage"].is_object())
-                output_tokens_ = json_int_or(chunk["usage"], "output_tokens", output_tokens_);
+                output_tokens_ = json_token_count_or(chunk["usage"], "output_tokens", output_tokens_);
             return;
         }
 
@@ -2858,9 +2918,9 @@ private:
                 turn_.finish_reason = "stop";
 
             Usage usage;
-            usage.prompt_tokens = json_int_or(chunk, "prompt_eval_count", 0);
-            usage.completion_tokens = json_int_or(chunk, "eval_count", 0);
-            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+            usage.prompt_tokens = json_token_count_or(chunk, "prompt_eval_count", 0);
+            usage.completion_tokens = json_token_count_or(chunk, "eval_count", 0);
+            usage.total_tokens = saturating_add_int(usage.prompt_tokens, usage.completion_tokens);
             if (usage.total_tokens > 0)
                 turn_.usage = usage;
         }
@@ -3134,13 +3194,13 @@ private:
     void parse_usage(const nlohmann::json &usage)
     {
         Usage parsed;
-        parsed.prompt_tokens = json_int_or(
-            usage, "prompt_tokens", json_int_or(usage, "input_tokens", 0));
-        parsed.completion_tokens = json_int_or(
-            usage, "completion_tokens", json_int_or(usage, "output_tokens", 0));
-        parsed.total_tokens = json_int_or(usage, "total_tokens", 0);
+        parsed.prompt_tokens = json_token_count_or(
+            usage, "prompt_tokens", json_token_count_or(usage, "input_tokens", 0));
+        parsed.completion_tokens = json_token_count_or(
+            usage, "completion_tokens", json_token_count_or(usage, "output_tokens", 0));
+        parsed.total_tokens = json_token_count_or(usage, "total_tokens", 0);
         if (parsed.total_tokens == 0)
-            parsed.total_tokens = parsed.prompt_tokens + parsed.completion_tokens;
+            parsed.total_tokens = saturating_add_int(parsed.prompt_tokens, parsed.completion_tokens);
         turn_.usage = parsed;
     }
 
@@ -3490,10 +3550,13 @@ private:
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 
 namespace agent_sdk
@@ -3547,17 +3610,26 @@ inline httplib::Headers to_httplib_headers(const std::map<std::string, std::stri
     return result;
 }
 
+constexpr long long kMaxTimeoutMs = std::numeric_limits<int>::max();
+
+inline std::pair<time_t, time_t> split_timeout_ms(std::chrono::milliseconds timeout)
+{
+    const long long clamped = std::clamp<long long>(timeout.count(), 0, kMaxTimeoutMs);
+    return {static_cast<time_t>(clamped / 1000),
+            static_cast<time_t>((clamped % 1000) * 1000)};
+}
+
 // `httplib::Client` and `httplib::SSLClient` expose the same timeout API, so the
 // shared part is configured once and TLS-specific settings stay in their overload.
 template <typename ClientT>
 inline void configure_timeouts(ClientT &client, const HttpOptions &options)
 {
-    client.set_connection_timeout(options.connect_timeout.count() / 1000,
-                                  (options.connect_timeout.count() % 1000) * 1000);
-    client.set_read_timeout(options.read_timeout.count() / 1000,
-                            (options.read_timeout.count() % 1000) * 1000);
-    client.set_write_timeout(options.write_timeout.count() / 1000,
-                             (options.write_timeout.count() % 1000) * 1000);
+    const auto connect = split_timeout_ms(options.connect_timeout);
+    const auto read = split_timeout_ms(options.read_timeout);
+    const auto write = split_timeout_ms(options.write_timeout);
+    client.set_connection_timeout(connect.first, connect.second);
+    client.set_read_timeout(read.first, read.second);
+    client.set_write_timeout(write.first, write.second);
     client.set_follow_location(options.follow_redirects);
 }
 
@@ -4431,16 +4503,26 @@ public:
             throw std::invalid_argument("max_repeats must be at least 1");
         if (options_.http.connect_timeout.count() <= 0)
             throw std::invalid_argument("connect_timeout must be positive");
+        if (options_.http.connect_timeout.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("connect_timeout exceeds maximum supported duration");
         if (options_.http.read_timeout.count() <= 0)
             throw std::invalid_argument("read_timeout must be positive");
+        if (options_.http.read_timeout.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("read_timeout exceeds maximum supported duration");
         if (options_.http.write_timeout.count() <= 0)
             throw std::invalid_argument("write_timeout must be positive");
+        if (options_.http.write_timeout.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("write_timeout exceeds maximum supported duration");
         if (options_.retry.max_retries < 0)
             throw std::invalid_argument("max_retries must not be negative");
         if (options_.retry.initial_backoff.count() < 0)
             throw std::invalid_argument("initial_backoff must not be negative");
+        if (options_.retry.initial_backoff.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("initial_backoff exceeds maximum supported duration");
         if (options_.retry.max_backoff.count() < 0)
             throw std::invalid_argument("max_backoff must not be negative");
+        if (options_.retry.max_backoff.count() > detail::kMaxTimeoutMs)
+            throw std::invalid_argument("max_backoff exceeds maximum supported duration");
         if (options_.retry.initial_backoff > options_.retry.max_backoff)
             throw std::invalid_argument("initial_backoff must not exceed max_backoff");
         if (!std::isfinite(options_.retry.backoff_multiplier) ||
@@ -4555,12 +4637,16 @@ public:
             return result;
         }
 
-        if (run_options.read_timeout && run_options.read_timeout->count() <= 0)
+        if (run_options.read_timeout &&
+            (run_options.read_timeout->count() <= 0 ||
+             run_options.read_timeout->count() > detail::kMaxTimeoutMs))
         {
             Error error;
             error.code = ErrorCode::InvalidConfig;
             error.message = "Invalid run configuration";
-            error.detail = "read_timeout must be positive";
+            error.detail = run_options.read_timeout->count() <= 0
+                               ? "read_timeout must be positive"
+                               : "read_timeout exceeds maximum supported duration";
             fail(error);
             emit_done();
             return result;
@@ -4663,6 +4749,7 @@ public:
                 const auto before_model_hooks = hooks_;
                 for (const auto &hook : before_model_hooks)
                     hook->before_model(user_id, provider_request.body, provider_request.headers);
+                detail::register_header_secrets(provider_request.headers);
 
                 HttpRequest http_request;
                 http_request.method = "POST";
@@ -4827,6 +4914,8 @@ public:
                         }
                         if (decision.arguments)
                             arguments = *decision.arguments;
+                        if (!arguments.is_object())
+                            break;
                     }
 
                     if (!block_message.empty())
@@ -4844,7 +4933,9 @@ public:
                             {"error", safe_block}};
                         history().push_back(detail::tool_result_message(call.id, result_json));
 
-                        invocation.arguments = arguments;
+                        invocation.arguments = arguments.is_object()
+                                                   ? arguments
+                                                   : nlohmann::json::object();
                         invocation.result = result_json;
                         invocation.success = false;
                         result.tool_calls.push_back(std::move(invocation));
@@ -4892,7 +4983,7 @@ public:
                         success = false;
                         tool_result = {
                             {"ok", false},
-                            {"error", "unknown tool: " + call.name}};
+                            {"error", detail::sanitize_error_text("unknown tool: " + call.name)}};
 
                         Error error;
                         error.code = ErrorCode::UnknownTool;
@@ -5047,15 +5138,16 @@ public:
             if (duration.count() <= 0)
                 return !is_cancelled(run_options);
 
-            const auto deadline = std::chrono::steady_clock::now() + duration;
+            const auto started = std::chrono::steady_clock::now();
             for (;;)
             {
                 if (is_cancelled(run_options))
                     return false;
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= deadline)
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started);
+                if (elapsed >= duration)
                     return true;
-                const auto remaining = deadline - now;
+                const auto remaining = duration - elapsed;
                 const auto max_slice = std::chrono::milliseconds(20);
                 std::this_thread::sleep_for(remaining < max_slice ? remaining : max_slice);
             }
@@ -5349,6 +5441,8 @@ inline nlohmann::json Agent::processMessage(const std::string &user_id,
                     item["http_status"] = chunk.data["http_status"];
                 if (chunk.data.contains("tool_signature"))
                     item["tool_signature"] = chunk.data["tool_signature"];
+                if (chunk.data.contains("retryable"))
+                    item["retryable"] = chunk.data["retryable"];
                 break;
             case StreamChunk::USAGE:
                 item = {{"type", "usage"},

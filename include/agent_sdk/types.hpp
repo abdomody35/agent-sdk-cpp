@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "agent_sdk/detail/json_include.hpp"
+#include "agent_sdk/detail/json_utils.hpp"
 
 #include "agent_sdk/error.hpp"
 
@@ -69,12 +70,14 @@ struct Usage
 
     void add(const Usage &other)
     {
-        prompt_tokens += other.prompt_tokens;
-        completion_tokens += other.completion_tokens;
-        const int other_total = other.total_tokens != 0
-                                    ? other.total_tokens
-                                    : (other.prompt_tokens + other.completion_tokens);
-        total_tokens += other_total;
+        const int other_prompt = detail::clamp_token_count(other.prompt_tokens);
+        const int other_completion = detail::clamp_token_count(other.completion_tokens);
+        const int other_sum = detail::saturating_add_int(other_prompt, other_completion);
+        const int other_total = other.total_tokens > 0 ? other.total_tokens : other_sum;
+
+        prompt_tokens = detail::saturating_add_int(prompt_tokens, other_prompt);
+        completion_tokens = detail::saturating_add_int(completion_tokens, other_completion);
+        total_tokens = detail::saturating_add_int(total_tokens, other_total);
     }
 
     nlohmann::json to_json() const

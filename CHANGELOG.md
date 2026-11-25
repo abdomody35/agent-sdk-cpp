@@ -40,6 +40,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Anthropic `thinking.budget_tokens` is no longer retained or re-injected when
+  `extra_body["thinking"]["type"]` overrides `enable_thinking` to `"disabled"`
+  or `"adaptive"` without an explicit `budget_tokens`.
+- Bounded HTTP timeouts and retry backoffs to `INT_MAX` milliseconds (both at
+  construction and in `RunOptions::read_timeout`), clamped `configure_timeouts`,
+  and replaced `steady_clock` deadline addition in `sleep_cancellable` with
+  elapsed-time comparison to prevent signed overflow and `poll()` wraparound.
+- Clamped negative wire token counts and used saturating `int` addition in
+  `Usage::add` and all three provider decoders so malformed usage payloads
+  cannot overflow or bypass `UsageLimits::max_total_tokens`.
+- Registered credential headers injected or rotated by `before_model` hooks for
+  redaction.
+- Stopped `before_tool` hook chains immediately if a hook rewrites `arguments`
+  to a non-object, normalized blocked non-object `invocation.arguments`, and
+  sanitized/truncated `UnknownTool` `tool_result["error"]` strings.
+- Forwarded `"retryable"` on `ERROR` chunks in legacy `Agent::processMessage`
+  and marked generated CMake package version files `ARCH_INDEPENDENT`.
 - Anthropic extended thinking (`enable_thinking = true`) captures and replays
   signed `thinking` and `redacted_thinking` blocks across multi-turn tool calls,
   clamps `budget_tokens` below `extra_body["max_tokens"]` overrides, and keeps
@@ -65,9 +82,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   skips flushing `<think` prefixes when `turn_.error` is set; `has_orphan_tool_message`
   and `drop_incomplete_tool_turn` handle empty/malformed `tool_calls` arrays;
   `examples/json_config.cpp` avoids passing nullable `std::getenv` to JSON.
-
-### Fixed
-
 - Heap use-after-free (iterator invalidation) in
   `AnthropicStreamDecoder::finish()` when finalizing unclosed `tool_use` blocks.
 - HTTP-only builds without `CPPHTTPLIB_OPENSSL_SUPPORT` (`transport.hpp` and

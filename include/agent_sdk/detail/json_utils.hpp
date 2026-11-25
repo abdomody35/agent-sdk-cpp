@@ -172,6 +172,49 @@ inline int json_int_or(const nlohmann::json &object,
     return static_cast<int>(value);
 }
 
+inline int clamp_token_count(int value)
+{
+    return value > 0 ? value : 0;
+}
+
+inline int saturating_add_int(int lhs, int rhs)
+{
+    const int a = clamp_token_count(lhs);
+    const int b = clamp_token_count(rhs);
+    constexpr int kMax = std::numeric_limits<int>::max();
+    if (a > kMax - b)
+        return kMax;
+    return a + b;
+}
+
+inline int json_token_count_or(const nlohmann::json &object,
+                               const char *key,
+                               int fallback = 0)
+{
+    const int safe_fallback = clamp_token_count(fallback);
+    if (!object.is_object())
+        return safe_fallback;
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_number_integer())
+        return safe_fallback;
+
+    constexpr int kMax = std::numeric_limits<int>::max();
+    if (it->is_number_unsigned())
+    {
+        const auto value = it->get<std::uint64_t>();
+        if (value > static_cast<std::uint64_t>(kMax))
+            return kMax;
+        return static_cast<int>(value);
+    }
+
+    const auto value = it->get<std::int64_t>();
+    if (value <= 0)
+        return 0;
+    if (value > static_cast<std::int64_t>(kMax))
+        return kMax;
+    return static_cast<int>(value);
+}
+
 inline std::size_t json_size_or(const nlohmann::json &object,
                                 const char *key,
                                 std::size_t fallback = 0)

@@ -235,6 +235,47 @@ TEST_SUITE("public API")
             bad.model.top_p = bad_float;
             CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
         }
+
+        const auto over_max_ms =
+            std::chrono::milliseconds(static_cast<long long>(std::numeric_limits<int>::max()) + 1);
+
+        bad = AgentOptions{};
+        bad.http.connect_timeout = over_max_ms;
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.http.read_timeout = over_max_ms;
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.http.write_timeout = over_max_ms;
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.retry.max_backoff = over_max_ms;
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.retry.initial_backoff = over_max_ms;
+        bad.retry.max_backoff = over_max_ms;
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        for (const char *key : {"connect_timeout_ms", "read_timeout_ms", "write_timeout_ms",
+                                "retry_max_backoff_ms"})
+        {
+            nlohmann::json cfg = {
+                {"provider", "ollama"},
+                {"model", "m"},
+                {key, 2147483648LL}};
+            CHECK_THROWS_AS(Agent(cfg, {}), std::invalid_argument);
+        }
+
+        nlohmann::json bad_initial_cfg = {
+            {"provider", "ollama"},
+            {"model", "m"},
+            {"retry_initial_backoff_ms", 2147483648LL},
+            {"retry_max_backoff_ms", 2147483648LL}};
+        CHECK_THROWS_AS(Agent(bad_initial_cfg, {}), std::invalid_argument);
     }
 
     TEST_CASE("builder sets options and defaults are explicit")
@@ -392,6 +433,44 @@ TEST_SUITE("public API")
         CHECK(total.prompt_tokens == 14);
         CHECK(total.completion_tokens == 11);
         CHECK(total.total_tokens == 25);
+
+        Usage clamped{10, 5, 15};
+        clamped.add(Usage{10, 20, -500});
+        CHECK(clamped.prompt_tokens == 20);
+        CHECK(clamped.completion_tokens == 25);
+        CHECK(clamped.total_tokens == 45);
+
+        Usage negative{0, 0, 0};
+        negative.add(Usage{-5, -7, -9});
+        CHECK(negative.prompt_tokens == 0);
+        CHECK(negative.completion_tokens == 0);
+        CHECK(negative.total_tokens == 0);
+
+        Usage saturated{std::numeric_limits<int>::max() - 10, 0, std::numeric_limits<int>::max() - 5};
+        saturated.add(Usage{50, 0, 100});
+        CHECK(saturated.prompt_tokens == std::numeric_limits<int>::max());
+        CHECK(saturated.total_tokens == std::numeric_limits<int>::max());
+    }
+
+    TEST_CASE("detail timeout splitting and token parsing clamp bounds safely")
+    {
+        const auto neg = detail::split_timeout_ms(std::chrono::milliseconds(-5));
+        CHECK(neg.first == 0);
+        CHECK(neg.second == 0);
+
+        const auto clamped = detail::split_timeout_ms(std::chrono::milliseconds(5000000000LL));
+        CHECK(clamped.first == 2147483);
+        CHECK(clamped.second == 647000);
+
+        const nlohmann::json obj = {
+            {"neg", -500},
+            {"huge_u", 5000000000ULL},
+            {"huge_s", 5000000000LL}};
+        CHECK(detail::json_token_count_or(obj, "neg", 9) == 0);
+        CHECK(detail::json_token_count_or(obj, "huge_u", 0) == std::numeric_limits<int>::max());
+        CHECK(detail::json_token_count_or(obj, "huge_s", 0) == std::numeric_limits<int>::max());
+        CHECK(detail::json_token_count_or(obj, "missing", 7) == 7);
+        CHECK(detail::json_token_count_or(obj, "missing", -3) == 0);
     }
 
     TEST_CASE("stream chunk enum values are stable for ABI consumers")

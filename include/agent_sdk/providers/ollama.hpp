@@ -300,9 +300,9 @@ private:
                 turn_.finish_reason = "stop";
 
             Usage usage;
-            usage.prompt_tokens = json_int_or(chunk, "prompt_eval_count", 0);
-            usage.completion_tokens = json_int_or(chunk, "eval_count", 0);
-            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+            usage.prompt_tokens = json_token_count_or(chunk, "prompt_eval_count", 0);
+            usage.completion_tokens = json_token_count_or(chunk, "eval_count", 0);
+            usage.total_tokens = saturating_add_int(usage.prompt_tokens, usage.completion_tokens);
             if (usage.total_tokens > 0)
                 turn_.usage = usage;
         }
