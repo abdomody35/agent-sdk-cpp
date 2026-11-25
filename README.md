@@ -120,7 +120,10 @@ is omitted. Explicit keys take precedence and are registered for redaction.
 
 ```cpp
 agent_sdk::Agent claude(
-    agent_sdk::LlmProvider::ANTHROPIC, "claude-sonnet-4-5", "Be precise.", {});
+    nlohmann::json{{"provider", "ANTHROPIC"},
+                   {"model", "claude-sonnet-4-5"},
+                   {"system_prompt", "Be precise."}},
+    {});
 ```
 
 ## Tools

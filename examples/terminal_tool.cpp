@@ -13,6 +13,7 @@
 #include "agent_sdk/agent_sdk.hpp"
 
 #include <atomic>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -64,8 +65,10 @@ std::shared_ptr<Tool> make_write_tool()
 
 int main()
 {
+    const char *env_base_url = std::getenv("AGENT_SDK_BASE_URL");
     AgentOptions options;
-    options.base_url = "http://127.0.0.1:8888/v1";
+    options.base_url =
+        (env_base_url && *env_base_url) ? env_base_url : "http://127.0.0.1:8888/v1";
 
     Agent agent(LlmProvider::OPENAI_COMPATIBLE,
                 "unsloth/Qwen3-8B",
