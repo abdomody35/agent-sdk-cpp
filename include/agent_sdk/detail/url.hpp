@@ -101,7 +101,13 @@ inline bool parse_url(const std::string &url, ParsedUrl &out, std::string *error
     {
         const auto colon = authority.rfind(':');
         const auto first_colon = authority.find(':');
-        if (colon != std::string::npos && colon == first_colon)
+        if (colon != first_colon)
+        {
+            if (error)
+                *error = "invalid host (multiple ':' without IPv6 brackets)";
+            return false;
+        }
+        if (colon != std::string::npos)
         {
             out.host = authority.substr(0, colon);
             out.port = authority.substr(colon + 1);
@@ -122,6 +128,16 @@ inline bool parse_url(const std::string &url, ParsedUrl &out, std::string *error
     if (out.port.empty())
     {
         out.port = out.secure ? "443" : "80";
+    }
+
+    for (const char c : out.port)
+    {
+        if (!std::isdigit(static_cast<unsigned char>(c)))
+        {
+            if (error)
+                *error = "invalid port '" + out.port + "'";
+            return false;
+        }
     }
 
     char *end_ptr = nullptr;

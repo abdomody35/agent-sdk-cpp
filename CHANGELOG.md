@@ -7,6 +7,65 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Public `agent_sdk::to_string(LogLevel)` helper matching `ErrorCode` and
+  `StopReason`.
+- Regression and distribution tests covering HTTP-only builds
+  (`AGENT_SDK_ENABLE_HTTPS=OFF`), `single_include/agent_sdk.hpp`, root
+  `agent_sdk.h`, strict `ERROR`/`DONE` invariants, truncated streams, `null`
+  wire fields, `max_tool_calls`, `RunOptions` validation, re-entrant hooks,
+  secret redaction, and concurrent logging.
+
+### Changed
+
+- `OllamaAdapter::build_request` now converts canonical string `tool_calls`
+  arguments to JSON objects on the wire instead of storing Ollama-specific
+  history in `Agent`.
+- `apply_extra_body` recursively merges nested JSON objects (preserving
+  `options` fields on Ollama and `thinking` fields on Anthropic).
+- `UsageLimits::max_tool_calls` is enforced per tool invocation rather than
+  between model iterations, allowing `max_tool_calls=1` turns to finish and
+  preventing multi-tool batches from exceeding the budget.
+- CMake installs vendored third-party headers into
+  `${CMAKE_INSTALL_INCLUDEDIR}/agent_sdk/third_party` and exports the repository
+  root in the `agent_sdk` build interface for `agent_sdk.h` consumers.
+
+### Fixed
+
+- Heap use-after-free (iterator invalidation) in
+  `AnthropicStreamDecoder::finish()` when finalizing unclosed `tool_use` blocks.
+- HTTP-only builds without `CPPHTTPLIB_OPENSSL_SUPPORT` (`transport.hpp` and
+  conditional `https_test.cpp` in `CMakeLists.txt`).
+- Silent coercion of malformed/non-object Anthropic `partial_json` / base
+  `input` and Ollama scalar tool `arguments` to `{}` before tool validation.
+- Data race between `set_logger()` and `log_message()`.
+- Non-2xx response bodies no longer stream into `StreamDecoder` or
+  `HttpClient::postStream`.
+- Type-safe JSON accessors in stream decoders and history helpers prevent
+  `nlohmann::json::type_error` exceptions on `null` or mismatched wire fields.
+- Re-entrant hook/callback mutations (`clearHistory`, `clearAllHistories`,
+  `addHook`) no longer invalidate references or iterators; an RAII guard ensures
+  incomplete tool turns are repaired even if a callback throws.
+- Secret redaction and 4096-byte truncation now apply to all error paths
+  (including HTTP-200 stream errors and exceptions), `Basic`/`Token`/`ApiKey`/short
+  `Authorization` headers, and prefix-overlapping secrets.
+- `OpenAiStreamDecoder` no longer overwrites tool call IDs on empty-string
+  deltas or clobbers specific stream errors on `finish_reason="error"`.
+- `drop_incomplete_tool_turn` now tracks duplicate tool call IDs via
+  `std::multiset` and never erases completed later turns.
+- Timeout detection includes `httplib::Error::Timeout` and measures idle time
+  since the last streamed byte rather than request start.
+- `RunOptions` validation runs before mutating history or invoking hooks and
+  reports `ErrorCode::InvalidConfig`; constructor validation rejects invalid
+  timeouts, retry parameters, usage limits, and negative `max_history_messages`.
+- Retry backoff sleeps in short cancellable slices and clamps scaled values
+  safely; `after_model` hooks still run when `max_total_tokens` triggers.
+- `Usage::add()` checks `other.total_tokens`, URL parsing rejects multi-colon
+  unbracketed hosts and non-digit ports, Anthropic preserves usage without
+  `message_stop` and emits initial `text` blocks, and `agent_sdk.h` falls back
+  to `single_include/` when `include/` is absent.
+
 ## [1.0.0] - 2026-11-25
 
 ### Added

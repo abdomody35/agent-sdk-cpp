@@ -31,10 +31,7 @@ enum class LogLevel
 
 using LogCallback = std::function<void(LogLevel, const std::string &)>;
 
-namespace detail
-{
-
-inline const char *log_level_name(LogLevel level)
+inline const char *to_string(LogLevel level)
 {
     switch (level)
     {
@@ -54,6 +51,14 @@ inline const char *log_level_name(LogLevel level)
         return "OFF";
     }
     return "UNKNOWN";
+}
+
+namespace detail
+{
+
+inline const char *log_level_name(LogLevel level)
+{
+    return agent_sdk::to_string(level);
 }
 
 inline void stderr_logger(LogLevel level, const std::string &message)
@@ -76,6 +81,12 @@ inline std::atomic<int> &log_level_slot()
 {
     static std::atomic<int> level{static_cast<int>(LogLevel::Info)};
     return level;
+}
+
+inline std::mutex &logger_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
 }
 
 inline LogCallback &logger_slot()
@@ -120,6 +131,7 @@ inline LogLevel get_log_level()
 /// Install a log sink. Pass an empty callback to silence logging.
 inline void set_logger(LogCallback callback)
 {
+    std::lock_guard<std::mutex> lock(detail::logger_mutex());
     detail::logger_slot() = std::move(callback);
 }
 
@@ -130,7 +142,11 @@ inline void log_message(LogLevel level, const std::string &message)
     if (static_cast<int>(level) < detail::log_level_slot().load())
         return;
 
-    auto &callback = detail::logger_slot();
+    LogCallback callback;
+    {
+        std::lock_guard<std::mutex> lock(detail::logger_mutex());
+        callback = detail::logger_slot();
+    }
     if (!callback)
         return;
 

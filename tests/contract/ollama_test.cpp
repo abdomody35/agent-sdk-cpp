@@ -202,4 +202,157 @@ TEST_SUITE("ollama contract")
         CHECK(result.error->code == ErrorCode::InvalidResponse);
         CHECK(result.error->message == "model not found");
     }
+
+    TEST_CASE("scalar tool arguments never execute the tool")
+    {
+        for (const nlohmann::json &scalar : {nlohmann::json(42), nlohmann::json(true)})
+        {
+            ScenarioServer server;
+            std::atomic<int> calls{0};
+            std::atomic<int> executions{0};
+            server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                               {
+                                   if (calls.fetch_add(1) == 0)
+                                   {
+                                       connection.write(http_response(
+                                           200, ollama_tool_stream("echo", scalar),
+                                           "application/x-ndjson"));
+                                       return;
+                                   }
+                                   connection.write(http_response(
+                                       200, ollama_text_stream("ok"), "application/x-ndjson"));
+                               });
+            server.start();
+
+            auto tool = makeTool("echo", "Echo", make_schema({}),
+                                 [&](const nlohmann::json &args)
+                                 {
+                                     executions.fetch_add(1);
+                                     return args;
+                                 });
+            auto agent = make_ollama_agent(server.base_url(), {tool});
+            std::vector<StreamChunk> chunks;
+            const AgentResult result = agent.runStream(
+                "user", "go", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+
+            CHECK(result.ok());
+            CHECK(executions.load() == 0);
+            REQUIRE(result.tool_calls.size() == 1);
+            CHECK_FALSE(result.tool_calls[0].success);
+            CHECK(has_error_before_done(chunks));
+        }
+    }
+
+    TEST_CASE("truncated 200 stream without done=true fails with InvalidResponse")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(
+                                   200,
+                                   ollama_line({{"role", "assistant"}, {"content", "partial"}}, false),
+                                   "application/x-ndjson"));
+                           });
+        server.start();
+
+        auto agent = make_ollama_agent(server.base_url());
+        std::vector<StreamChunk> chunks;
+        const AgentResult result = agent.runStream(
+            "user", "hi", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+
+        CHECK_FALSE(result.ok());
+        REQUIRE(result.error.has_value());
+        CHECK(result.error->code == ErrorCode::InvalidResponse);
+        CHECK(has_error_before_done(chunks));
+    }
+
+    TEST_CASE("null wire fields and non-object lines do not throw InternalError")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               std::string body = "[1,2,3]\n";
+                               body += nlohmann::json{
+                                           {"error", nullptr},
+                                           {"done", nullptr},
+                                           {"message", {{"role", "assistant"}, {"content", "ok"}}}}
+                                           .dump() +
+                                       "\n";
+                               body += nlohmann::json{
+                                           {"done", true},
+                                           {"done_reason", nullptr},
+                                           {"prompt_eval_count", nullptr},
+                                           {"eval_count", 3}}
+                                           .dump() +
+                                       "\n";
+                               connection.write(http_response(200, body, "application/x-ndjson"));
+                           });
+        server.start();
+
+        auto agent = make_ollama_agent(server.base_url());
+        const AgentResult result = agent.run("user", "hi");
+        CHECK(result.ok());
+        CHECK(result.text == "ok");
+        REQUIRE(result.usage.has_value());
+        CHECK(result.usage->completion_tokens == 3);
+    }
+
+    TEST_CASE("extra_body options merge with model settings")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(
+                                   200, ollama_text_stream("ok"), "application/x-ndjson"));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url());
+        options.model.temperature = 0.25;
+        options.model.max_tokens = 256;
+        options.extra_body["options"] = {{"num_ctx", 8192}};
+
+        auto agent = make_ollama_agent(server.base_url(), {}, options);
+        const AgentResult result = agent.run("user", "hi");
+        CHECK(result.ok());
+
+        const auto body = nlohmann::json::parse(server.request(0).body);
+        REQUIRE(body["options"].is_object());
+        CHECK(body["options"]["temperature"] == doctest::Approx(0.25));
+        CHECK(body["options"]["num_predict"] == 256);
+        CHECK(body["options"]["num_ctx"] == 8192);
+    }
+
+    TEST_CASE("setHistory string tool arguments serialize as objects on Ollama wire")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(
+                                   200, ollama_text_stream("ok"), "application/x-ndjson"));
+                           });
+        server.start();
+
+        auto agent = make_ollama_agent(server.base_url(), {echo_tool()});
+        agent.setHistory(
+            "user",
+            nlohmann::json::array({
+                {{"role", "user"}, {"content", "hi"}},
+                {{"role", "assistant"},
+                 {"content", nullptr},
+                 {"tool_calls",
+                  {{{"id", "call_1"},
+                    {"type", "function"},
+                    {"function", {{"name", "echo"}, {"arguments", R"({"text":"hist"})"}}}}}}},
+                {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "hist"}},
+            }));
+
+        const AgentResult result = agent.run("user", "next");
+        CHECK(result.ok());
+
+        const auto body = nlohmann::json::parse(server.request(0).body);
+        const auto &args = body["messages"][1]["tool_calls"][0]["function"]["arguments"];
+        CHECK(args.is_object());
+        CHECK(args["text"] == "hist");
+    }
 }

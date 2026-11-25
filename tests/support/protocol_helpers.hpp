@@ -399,6 +399,31 @@ inline bool has_chunk(const std::vector<agent_sdk::StreamChunk> &chunks,
     return false;
 }
 
+inline std::size_t count_chunks(const std::vector<agent_sdk::StreamChunk> &chunks,
+                                agent_sdk::StreamChunk::Type type)
+{
+    std::size_t count = 0;
+    for (const auto &chunk : chunks)
+    {
+        if (chunk.type == type)
+            ++count;
+    }
+    return count;
+}
+
+inline bool has_single_terminal_done(const std::vector<agent_sdk::StreamChunk> &chunks)
+{
+    return !chunks.empty() &&
+           count_chunks(chunks, agent_sdk::StreamChunk::DONE) == 1 &&
+           chunks.back().type == agent_sdk::StreamChunk::DONE;
+}
+
+inline bool has_error_before_done(const std::vector<agent_sdk::StreamChunk> &chunks)
+{
+    return has_single_terminal_done(chunks) &&
+           has_chunk(chunks, agent_sdk::StreamChunk::ERROR);
+}
+
 inline std::string chunk_text(const std::vector<agent_sdk::StreamChunk> &chunks,
                               agent_sdk::StreamChunk::Type type)
 {

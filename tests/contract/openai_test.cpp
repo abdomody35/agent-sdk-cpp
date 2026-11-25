@@ -95,7 +95,7 @@ TEST_SUITE("openai-compatible contract")
         CHECK(result.tool_calls[0].result["echo"] == "ping");
         CHECK(has_chunk(chunks, StreamChunk::TOOL_CALL));
         CHECK(has_chunk(chunks, StreamChunk::TOOL_RESULT));
-        CHECK(has_chunk(chunks, StreamChunk::DONE));
+        CHECK(has_single_terminal_done(chunks));
     }
 
     TEST_CASE("successful terminal tool ends the turn after exactly one request")
@@ -223,6 +223,7 @@ TEST_SUITE("openai-compatible contract")
         CHECK(executions.load() == 0);
         CHECK(result.iterations == 2);
         CHECK(has_chunk(chunks, StreamChunk::ERROR));
+        CHECK(has_single_terminal_done(chunks));
     }
 
     TEST_CASE("empty tool list omits the tools field")
@@ -434,8 +435,7 @@ TEST_SUITE("openai-compatible contract")
         REQUIRE(result.error.has_value());
         CHECK(result.error->code == ErrorCode::MaxIterationsReached);
         CHECK(server.request_count() == 3);
-        CHECK(has_chunk(chunks, StreamChunk::ERROR));
-        CHECK(has_chunk(chunks, StreamChunk::DONE));
+        CHECK(has_error_before_done(chunks));
     }
 
     TEST_CASE("repeated identical tool calls are detected before max iterations")
@@ -487,5 +487,143 @@ TEST_SUITE("openai-compatible contract")
         REQUIRE(result.error.has_value());
         CHECK(result.error->code == ErrorCode::Cancelled);
         CHECK(server.request_count() == 0);
+    }
+
+    TEST_CASE("truncated 200 stream without finish_reason fails with InvalidResponse")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               const std::string body = sse(
+                                   {{"choices", {{{"index", 0},
+                                                  {"delta", {{"content", "partial"}}},
+                                                  {"finish_reason", nullptr}}}}});
+                               connection.write(http_response(200, body));
+                           });
+        server.start();
+
+        auto agent = make_openai_agent(server.base_url());
+        std::vector<StreamChunk> chunks;
+        const AgentResult result = agent.runStream(
+            "user", "hi", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+
+        CHECK_FALSE(result.ok());
+        REQUIRE(result.error.has_value());
+        CHECK(result.error->code == ErrorCode::InvalidResponse);
+        CHECK(has_error_before_done(chunks));
+    }
+
+    TEST_CASE("empty id on follow-up tool deltas preserves original tool call id")
+    {
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &request, RawConnection &connection)
+                           {
+                               const int index = calls.fetch_add(1);
+                               if (index == 0)
+                               {
+                                   std::string body;
+                                   body += sse({{"choices", {{{"index", 0},
+                                                              {"delta",
+                                                               {{"tool_calls",
+                                                                 {{{"index", 0},
+                                                                   {"id", "call_real"},
+                                                                   {"type", "function"},
+                                                                   {"function", {{"name", "echo"}, {"arguments", "{\"te"}}}}}}}},
+                                                              {"finish_reason", nullptr}}}}});
+                                   body += sse({{"choices", {{{"index", 0},
+                                                              {"delta",
+                                                               {{"tool_calls",
+                                                                 {{{"index", 0},
+                                                                   {"id", ""},
+                                                                   {"function", {{"arguments", "xt\":\"ok\"}"}}}}}}}},
+                                                              {"finish_reason", "tool_calls"}}}}});
+                                   body += sse_done();
+                                   connection.write(http_response(200, body));
+                                   return;
+                               }
+
+                               const auto body = nlohmann::json::parse(request.body);
+                               bool matched_id = false;
+                               for (const auto &message : body["messages"])
+                               {
+                                   if (message.value("role", std::string{}) == "tool" &&
+                                       message.value("tool_call_id", std::string{}) == "call_real")
+                                   {
+                                       matched_id = true;
+                                   }
+                               }
+                               CHECK(matched_id);
+                               connection.write(http_response(200, openai_text_stream("done")));
+                           });
+        server.start();
+
+        auto agent = make_openai_agent(server.base_url(), {echo_tool()});
+        const AgentResult result = agent.run("user", "hi");
+        CHECK(result.ok());
+        REQUIRE(result.tool_calls.size() == 1);
+        CHECK(result.tool_calls[0].id == "call_real");
+        CHECK(result.tool_calls[0].result["echo"] == "ok");
+    }
+
+    TEST_CASE("finish_reason error does not overwrite specific stream error")
+    {
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   std::string body;
+                                   body += sse({{"error", {{"message", "rate limit"}, {"code", 429}}}});
+                                   body += sse({{"choices", {{{"index", 0},
+                                                              {"delta", nlohmann::json::object()},
+                                                              {"finish_reason", "error"}}}}});
+                                   body += sse_done();
+                                   connection.write(http_response(200, body));
+                                   return;
+                               }
+                               connection.write(http_response(200, openai_text_stream("ok")));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.retry.max_retries = 1;
+        auto agent = make_openai_agent(server.base_url(), {}, options);
+        const AgentResult result = agent.run("user", "hi");
+
+        CHECK(result.ok());
+        CHECK(result.text == "ok");
+        CHECK(calls.load() == 2);
+    }
+
+    TEST_CASE("null wire fields and non-object chunks do not throw InternalError")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               std::string body;
+                               body += "data: [1,2,3]\n\n";
+                               body += sse({{"id", nullptr},
+                                            {"error", nullptr},
+                                            {"usage", {{"prompt_tokens", 5},
+                                                       {"completion_tokens", nullptr},
+                                                       {"total_tokens", nullptr}}},
+                                            {"choices", {{{"index", nullptr},
+                                                          {"delta", {{"content", "safe"}}},
+                                                          {"finish_reason", "stop"}}}}});
+                               body += sse_done();
+                               connection.write(http_response(200, body));
+                           });
+        server.start();
+
+        auto agent = make_openai_agent(server.base_url());
+        const AgentResult result = agent.run("user", "hi");
+        CHECK(result.ok());
+        CHECK(result.text == "safe");
+        REQUIRE(result.usage.has_value());
+        CHECK(result.usage->prompt_tokens == 5);
+        CHECK(result.usage->completion_tokens == 0);
+        CHECK(result.usage->total_tokens == 5);
     }
 }

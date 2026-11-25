@@ -1,6 +1,7 @@
 #include "doctest.h"
 
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -102,6 +103,16 @@ TEST_SUITE("public API")
                                  {"max_iterations", "many"}},
                   {}),
             std::invalid_argument);
+        CHECK_THROWS_AS(
+            Agent(nlohmann::json{{"provider", "OLLAMA"}, {"model", "m"},
+                                 {"max_history_messages", -1}},
+                  {}),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            Agent(nlohmann::json{{"provider", "OLLAMA"}, {"model", "m"},
+                                 {"max_history_messages", "ten"}},
+                  {}),
+            std::invalid_argument);
     }
 
     TEST_CASE("constructor validation rejects unusable agents")
@@ -130,6 +141,57 @@ TEST_SUITE("public API")
         CHECK_THROWS_AS(
             Agent(LlmProvider::ANTHROPIC, "m", "sys", {}, small_thinking_budget, "k"),
             std::invalid_argument);
+
+        AgentOptions bad = options;
+        bad = AgentOptions{};
+        bad.http.connect_timeout = std::chrono::milliseconds(0);
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.http.read_timeout = std::chrono::milliseconds(0);
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.http.write_timeout = std::chrono::milliseconds(-5);
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.retry.max_retries = -1;
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.retry.initial_backoff = std::chrono::milliseconds(-1);
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.retry.max_backoff = std::chrono::milliseconds(-1);
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.retry.initial_backoff = std::chrono::milliseconds(500);
+        bad.retry.max_backoff = std::chrono::milliseconds(100);
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        for (const double multiplier : {0.0, -1.0,
+                                        std::numeric_limits<double>::quiet_NaN(),
+                                        std::numeric_limits<double>::infinity()})
+        {
+            bad = AgentOptions{};
+            bad.retry.backoff_multiplier = multiplier;
+            CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+        }
+
+        bad = AgentOptions{};
+        bad.usage_limits.max_total_tokens = 0;
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.usage_limits.max_tool_calls = -1;
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
+
+        bad = AgentOptions{};
+        bad.model.max_tokens = 0;
+        CHECK_THROWS_AS(Agent(LlmProvider::OLLAMA, "m", "sys", {}, bad), std::invalid_argument);
     }
 
     TEST_CASE("builder sets options and defaults are explicit")
@@ -261,14 +323,30 @@ TEST_SUITE("public API")
         CHECK_FALSE(stop_conditions::max_total_tokens(4)(context));
     }
 
-    TEST_CASE("error codes and stop reasons stringify stably")
+    TEST_CASE("error codes, stop reasons, and log levels stringify stably")
     {
         CHECK(std::string(to_string(ErrorCode::RateLimited)) == "rate_limited");
         CHECK(std::string(to_string(StopReason::TerminalTool)) == "terminal_tool");
+        CHECK(std::string(to_string(LogLevel::Trace)) == "TRACE");
+        CHECK(std::string(to_string(LogLevel::Debug)) == "DEBUG");
+        CHECK(std::string(to_string(LogLevel::Info)) == "INFO");
+        CHECK(std::string(to_string(LogLevel::Warning)) == "WARNING");
+        CHECK(std::string(to_string(LogLevel::Error)) == "ERROR");
+        CHECK(std::string(to_string(LogLevel::Critical)) == "CRITICAL");
+        CHECK(std::string(to_string(LogLevel::Off)) == "OFF");
         Error error;
         CHECK_FALSE(error.ok());
         error.code = ErrorCode::None;
         CHECK(error.ok());
+    }
+
+    TEST_CASE("Usage::add computes missing total_tokens per operand")
+    {
+        Usage total{10, 5, 15};
+        total.add(Usage{4, 6, 0});
+        CHECK(total.prompt_tokens == 14);
+        CHECK(total.completion_tokens == 11);
+        CHECK(total.total_tokens == 25);
     }
 
     TEST_CASE("stream chunk enum values are stable for ABI consumers")

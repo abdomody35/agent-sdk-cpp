@@ -1,6 +1,8 @@
 #include "doctest.h"
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -66,6 +68,10 @@ TEST_SUITE("url")
         CHECK_FALSE(parse_url("http://host:99999", url, &error));
         CHECK_FALSE(parse_url("http://host:abc", url, &error));
         CHECK_FALSE(parse_url("http://[::1", url, &error));
+        CHECK_FALSE(parse_url("http://host:1:2", url, &error));
+        CHECK_FALSE(parse_url("http://host:+80", url, &error));
+        CHECK_FALSE(parse_url("http://host: 80", url, &error));
+        CHECK_FALSE(parse_url("http://host:-1", url, &error));
     }
 
     TEST_CASE("joins URLs without duplicate slashes")
@@ -231,6 +237,63 @@ TEST_SUITE("redaction")
             redact_secrets("Authorization: Bearer abcdefghijklmnop api_key=sk-1234567890");
         CHECK(redacted.find("abcdefghijklmnop") == std::string::npos);
         CHECK(redacted.find("sk-1234567890") == std::string::npos);
+
+        const std::string schemes = redact_secrets(
+            "Authorization: Basic dXNlcjpwYXNz "
+            "Authorization: Token tok_secret "
+            "Authorization: ApiKey key_secret "
+            "Authorization: Bearer short12");
+        CHECK(schemes.find("dXNlcjpwYXNz") == std::string::npos);
+        CHECK(schemes.find("tok_secret") == std::string::npos);
+        CHECK(schemes.find("key_secret") == std::string::npos);
+        CHECK(schemes.find("short12") == std::string::npos);
+    }
+
+    TEST_CASE("prefix-overlapping secrets redact longest match first")
+    {
+        register_secret("mykey");
+        register_secret("mykey_prod_123");
+        const std::string redacted = redact_secrets("token=mykey_prod_123 and mykey");
+        CHECK(redacted.find("mykey") == std::string::npos);
+        CHECK(redacted.find("_prod_123") == std::string::npos);
+    }
+
+    TEST_CASE("concurrent set_logger and logf do not race")
+    {
+        const auto previous_level = get_log_level();
+        set_log_level(LogLevel::Trace);
+
+        std::atomic<bool> stop{false};
+        std::atomic<int> logged{0};
+
+        std::thread writer([&]()
+                           {
+                               for (int i = 0; i < 200; ++i)
+                               {
+                                   if (i % 2 == 0)
+                                   {
+                                       set_logger([&](LogLevel, const std::string &)
+                                                  { logged.fetch_add(1); });
+                                   }
+                                   else
+                                   {
+                                       set_logger(nullptr);
+                                   }
+                               }
+                               stop.store(true);
+                           });
+
+        std::thread reader([&]()
+                           {
+                               while (!stop.load())
+                                   logf(LogLevel::Info, "msg {}", 1);
+                           });
+
+        writer.join();
+        reader.join();
+        set_logger(nullptr);
+        set_log_level(previous_level);
+        CHECK(logged.load() >= 0);
     }
 
     TEST_CASE("logging callback receives redacted text")
@@ -329,5 +392,31 @@ TEST_SUITE("history")
         };
         drop_incomplete_tool_turn(complete);
         CHECK(complete.size() == 4);
+    }
+
+    TEST_CASE("drop_incomplete_tool_turn handles duplicate IDs and preserves earlier turns")
+    {
+        std::vector<nlohmann::json> duplicate_ids = {
+            {{"role", "user"}, {"content", "q"}},
+            {{"role", "assistant"},
+             {"content", ""},
+             {"tool_calls", nlohmann::json::array({{{"id", "dup"}}, {{"id", "dup"}}})}},
+            {{"role", "tool"}, {"tool_call_id", "dup"}, {"content", "r1"}},
+        };
+        drop_incomplete_tool_turn(duplicate_ids);
+        REQUIRE(duplicate_ids.size() == 1);
+        CHECK(duplicate_ids[0]["role"] == "user");
+
+        std::vector<nlohmann::json> earlier_unmatched = {
+            {{"role", "user"}, {"content", "q1"}},
+            {{"role", "assistant"},
+             {"content", ""},
+             {"tool_calls", nlohmann::json::array({{{"id", "missing"}}})}},
+            {{"role", "user"}, {"content", "q2"}},
+            {{"role", "assistant"}, {"content", "finished"}},
+        };
+        drop_incomplete_tool_turn(earlier_unmatched);
+        REQUIRE(earlier_unmatched.size() == 4);
+        CHECK(earlier_unmatched.back()["content"] == "finished");
     }
 }

@@ -12,6 +12,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "agent_sdk/detail/json_utils.hpp"
+
 namespace agent_sdk
 {
 namespace detail
@@ -30,8 +32,7 @@ inline std::vector<HistoryGroup> group_history(const std::vector<nlohmann::json>
     std::size_t index = 0;
 
     if (index < messages.size() &&
-        messages[index].is_object() &&
-        messages[index].value("role", std::string{}) == "system")
+        json_string_or(messages[index], "role") == "system")
     {
         groups.push_back({index, index + 1, true});
         ++index;
@@ -43,8 +44,7 @@ inline std::vector<HistoryGroup> group_history(const std::vector<nlohmann::json>
         std::size_t end = index + 1;
 
         const bool assistant_with_tools =
-            messages[index].is_object() &&
-            messages[index].value("role", std::string{}) == "assistant" &&
+            json_string_or(messages[index], "role") == "assistant" &&
             messages[index].contains("tool_calls") &&
             messages[index]["tool_calls"].is_array() &&
             !messages[index]["tool_calls"].empty();
@@ -52,8 +52,7 @@ inline std::vector<HistoryGroup> group_history(const std::vector<nlohmann::json>
         if (assistant_with_tools)
         {
             while (end < messages.size() &&
-                   messages[end].is_object() &&
-                   messages[end].value("role", std::string{}) == "tool")
+                   json_string_or(messages[end], "role") == "tool")
             {
                 ++end;
             }
@@ -92,9 +91,9 @@ inline void trim_history(std::vector<nlohmann::json> &messages, std::size_t max_
 
     const auto role_at = [&messages](std::size_t index) -> std::string
     {
-        if (index >= messages.size() || !messages[index].is_object())
+        if (index >= messages.size())
             return {};
-        return messages[index].value("role", std::string{});
+        return json_string_or(messages[index], "role");
     };
 
     // Anchor the window on the most recent user message so retained history
@@ -160,8 +159,7 @@ inline void trim_history(std::vector<nlohmann::json> &messages, std::size_t max_
     // Defensive: never leave a tool result without its assistant tool_calls.
     std::size_t first = first_non_system == 1 ? 1 : 0;
     while (first < trimmed.size() &&
-           trimmed[first].is_object() &&
-           trimmed[first].value("role", std::string{}) == "tool")
+           json_string_or(trimmed[first], "role") == "tool")
     {
         trimmed.erase(trimmed.begin() + static_cast<std::ptrdiff_t>(first));
     }
@@ -173,21 +171,16 @@ inline bool has_orphan_tool_message(const std::vector<nlohmann::json> &messages)
 {
     for (std::size_t index = 0; index < messages.size(); ++index)
     {
-        if (!messages[index].is_object() ||
-            messages[index].value("role", std::string{}) != "tool")
-        {
+        if (json_string_or(messages[index], "role") != "tool")
             continue;
-        }
 
         if (index == 0)
             return true;
 
         const auto &previous = messages[index - 1];
-        const bool previous_is_tool =
-            previous.is_object() && previous.value("role", std::string{}) == "tool";
+        const bool previous_is_tool = json_string_or(previous, "role") == "tool";
         const bool previous_is_assistant_with_tools =
-            previous.is_object() &&
-            previous.value("role", std::string{}) == "assistant" &&
+            json_string_or(previous, "role") == "assistant" &&
             previous.contains("tool_calls");
 
         if (!previous_is_tool && !previous_is_assistant_with_tools)
@@ -205,39 +198,35 @@ inline bool has_orphan_tool_message(const std::vector<nlohmann::json> &messages)
  */
 inline void drop_incomplete_tool_turn(std::vector<nlohmann::json> &messages)
 {
-    std::size_t assistant_index = messages.size();
-    for (std::size_t index = messages.size(); index > 0; --index)
-    {
-        const auto &message = messages[index - 1];
-        if (message.is_object() &&
-            message.value("role", std::string{}) == "assistant" &&
-            message.contains("tool_calls") &&
-            message["tool_calls"].is_array() &&
-            !message["tool_calls"].empty())
-        {
-            assistant_index = index - 1;
-            break;
-        }
-    }
+    std::size_t index = messages.size();
+    while (index > 0 && json_string_or(messages[index - 1], "role") == "tool")
+        --index;
 
-    if (assistant_index == messages.size())
+    if (index == 0)
         return;
 
-    std::set<std::string> pending;
-    for (const auto &call : messages[assistant_index]["tool_calls"])
+    const std::size_t assistant_index = index - 1;
+    const auto &assistant = messages[assistant_index];
+    if (json_string_or(assistant, "role") != "assistant" ||
+        !assistant.contains("tool_calls") ||
+        !assistant["tool_calls"].is_array() ||
+        assistant["tool_calls"].empty())
     {
-        if (call.is_object())
-            pending.insert(call.value("id", std::string{}));
+        return;
     }
 
-    for (std::size_t index = assistant_index + 1; index < messages.size(); ++index)
+    std::multiset<std::string> pending;
+    for (const auto &call : assistant["tool_calls"])
     {
-        if (!messages[index].is_object() ||
-            messages[index].value("role", std::string{}) != "tool")
-        {
-            break;
-        }
-        pending.erase(messages[index].value("tool_call_id", std::string{}));
+        if (call.is_object())
+            pending.insert(json_string_or(call, "id"));
+    }
+
+    for (std::size_t i = assistant_index + 1; i < messages.size(); ++i)
+    {
+        const auto it = pending.find(json_string_or(messages[i], "tool_call_id"));
+        if (it != pending.end())
+            pending.erase(it);
     }
 
     if (!pending.empty())

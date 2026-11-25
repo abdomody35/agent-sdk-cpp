@@ -9,9 +9,12 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -86,6 +89,25 @@ inline Error cancelled_error()
     return error;
 }
 
+inline std::string truncate_error_text(const std::string &text,
+                                       std::size_t limit = 4096)
+{
+    return text.size() <= limit ? text : text.substr(0, limit) + "...";
+}
+
+inline std::string sanitize_error_text(const std::string &text,
+                                       std::size_t limit = 4096)
+{
+    return truncate_error_text(redact_secrets(text), limit);
+}
+
+inline Error sanitize_error(Error error)
+{
+    error.message = sanitize_error_text(error.message);
+    error.detail = sanitize_error_text(error.detail);
+    return error;
+}
+
 inline std::string extract_error_detail(const std::string &body)
 {
     if (body.empty())
@@ -115,8 +137,7 @@ inline std::string extract_error_detail(const std::string &body)
         // Fall through to a bounded raw body.
     }
 
-    constexpr std::size_t kLimit = 4096;
-    return body.size() <= kLimit ? body : body.substr(0, kLimit) + "...";
+    return truncate_error_text(body);
 }
 
 inline Error map_transport_error(const HttpResponse &response)
@@ -129,11 +150,11 @@ inline Error map_transport_error(const HttpResponse &response)
         error.message = response.timed_out ? "Request timed out" : "Network error";
         error.detail = response.error;
         error.retryable = true;
-        return error;
+        return sanitize_error(std::move(error));
     }
 
     error.http_status = response.status;
-    error.detail = redact_secrets(extract_error_detail(response.body));
+    error.detail = extract_error_detail(response.body);
 
     if (response.status == 401 || response.status == 403)
     {
@@ -160,7 +181,7 @@ inline Error map_transport_error(const HttpResponse &response)
         error.retryable = false;
     }
 
-    return error;
+    return sanitize_error(std::move(error));
 }
 
 inline std::string tool_signature(const std::vector<ToolCall> &calls)
@@ -184,8 +205,7 @@ inline std::string tool_signature(const std::vector<ToolCall> &calls)
 }
 
 inline nlohmann::json assistant_tool_message(const std::string &text,
-                                             const std::vector<ToolCall> &calls,
-                                             bool ollama_wire_format)
+                                             const std::vector<ToolCall> &calls)
 {
     nlohmann::json message = {{"role", "assistant"}};
     message["content"] = text.empty() ? nlohmann::json(nullptr) : nlohmann::json(text);
@@ -198,16 +218,6 @@ inline nlohmann::json assistant_tool_message(const std::string &text,
             {"function",
              {{"name", call.name},
               {"arguments", call.arguments.empty() ? "{}" : call.arguments}}}};
-
-        if (ollama_wire_format)
-        {
-            nlohmann::json parsed;
-            std::string parse_error;
-            if (parse_json_object(call.arguments, parsed, parse_error))
-                entry["function"]["arguments"] = std::move(parsed);
-            else
-                entry["function"]["arguments"] = nlohmann::json::object();
-        }
 
         if (!call.id.empty())
             entry["id"] = call.id;
@@ -282,7 +292,30 @@ inline AgentOptions options_from_json(const nlohmann::json &config)
         options.http.follow_redirects = config["follow_redirects"].get<bool>();
 
     if (config.contains("max_history_messages"))
-        options.history.max_messages = config["max_history_messages"].get<std::size_t>();
+    {
+        const auto &value = config["max_history_messages"];
+        if (!value.is_number_integer())
+            throw std::invalid_argument("'max_history_messages' must be an integer");
+        if (value.is_number_unsigned())
+        {
+            const auto parsed = value.get<std::uint64_t>();
+            if (parsed > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+                throw std::invalid_argument("'max_history_messages' is out of range");
+            options.history.max_messages = static_cast<std::size_t>(parsed);
+        }
+        else
+        {
+            const auto parsed = value.get<std::int64_t>();
+            if (parsed < 0)
+                throw std::invalid_argument("'max_history_messages' must not be negative");
+            if (static_cast<std::uint64_t>(parsed) >
+                static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            {
+                throw std::invalid_argument("'max_history_messages' is out of range");
+            }
+            options.history.max_messages = static_cast<std::size_t>(parsed);
+        }
+    }
 
     if (config.contains("max_retries"))
         options.retry.max_retries = config["max_retries"].get<int>();
@@ -529,6 +562,37 @@ public:
             throw std::invalid_argument("max_iterations must be at least 1");
         if (options_.loop_detection.max_repeats < 1)
             throw std::invalid_argument("max_repeats must be at least 1");
+        if (options_.http.connect_timeout.count() <= 0)
+            throw std::invalid_argument("connect_timeout must be positive");
+        if (options_.http.read_timeout.count() <= 0)
+            throw std::invalid_argument("read_timeout must be positive");
+        if (options_.http.write_timeout.count() <= 0)
+            throw std::invalid_argument("write_timeout must be positive");
+        if (options_.retry.max_retries < 0)
+            throw std::invalid_argument("max_retries must not be negative");
+        if (options_.retry.initial_backoff.count() < 0)
+            throw std::invalid_argument("initial_backoff must not be negative");
+        if (options_.retry.max_backoff.count() < 0)
+            throw std::invalid_argument("max_backoff must not be negative");
+        if (options_.retry.initial_backoff > options_.retry.max_backoff)
+            throw std::invalid_argument("initial_backoff must not exceed max_backoff");
+        if (!std::isfinite(options_.retry.backoff_multiplier) ||
+            options_.retry.backoff_multiplier <= 0.0)
+        {
+            throw std::invalid_argument("backoff_multiplier must be finite and positive");
+        }
+        if (options_.usage_limits.max_total_tokens &&
+            *options_.usage_limits.max_total_tokens < 1)
+        {
+            throw std::invalid_argument("max_total_tokens must be at least 1");
+        }
+        if (options_.usage_limits.max_tool_calls &&
+            *options_.usage_limits.max_tool_calls < 0)
+        {
+            throw std::invalid_argument("max_tool_calls must not be negative");
+        }
+        if (options_.model.max_tokens && *options_.model.max_tokens < 1)
+            throw std::invalid_argument("max_tokens must be at least 1");
 
         if (provider == LlmProvider::ANTHROPIC && options_.model.enable_thinking &&
             *options_.model.enable_thinking &&
@@ -577,34 +641,87 @@ public:
 
         auto emit_error = [&](const Error &error)
         {
-            emit(StreamChunk::ERROR, detail::error_to_json(error));
+            emit(StreamChunk::ERROR, detail::error_to_json(detail::sanitize_error(error)));
         };
 
         auto fail = [&](const Error &error)
         {
-            result.stop_reason = detail::stop_reason_for(error.code);
-            result.error = error;
-            emit_error(error);
+            Error sanitized = detail::sanitize_error(error);
+            result.stop_reason = detail::stop_reason_for(sanitized.code);
+            result.error = sanitized;
+            emit_error(sanitized);
         };
 
-        auto &history = histories_[user_id];
+        if (run_options.max_iterations != -1 && run_options.max_iterations < 1)
+        {
+            Error error;
+            error.code = ErrorCode::InvalidConfig;
+            error.message = "Invalid run configuration";
+            error.detail = "max_iterations must be -1 or at least 1";
+            fail(error);
+            emit_done();
+            return result;
+        }
+
+        if (run_options.read_timeout && run_options.read_timeout->count() <= 0)
+        {
+            Error error;
+            error.code = ErrorCode::InvalidConfig;
+            error.message = "Invalid run configuration";
+            error.detail = "read_timeout must be positive";
+            fail(error);
+            emit_done();
+            return result;
+        }
+
+        struct HistoryCleanupGuard
+        {
+            std::map<std::string, std::vector<nlohmann::json>> &histories;
+            const std::string &user_id;
+            bool done = false;
+
+            void run()
+            {
+                if (done)
+                    return;
+                done = true;
+                const auto it = histories.find(user_id);
+                if (it != histories.end())
+                    detail::drop_incomplete_tool_turn(it->second);
+            }
+
+            ~HistoryCleanupGuard()
+            {
+                try
+                {
+                    run();
+                }
+                catch (...)
+                {
+                }
+            }
+        } history_cleanup{histories_, user_id};
+
+        auto history = [&]() -> std::vector<nlohmann::json> &
+        {
+            return histories_[user_id];
+        };
 
         try
         {
-            if (history.empty() && !system_prompt_.empty())
+            if (history().empty() && !system_prompt_.empty())
             {
-                history.push_back({{"role", "system"}, {"content", system_prompt_}});
+                history().push_back({{"role", "system"}, {"content", system_prompt_}});
             }
-            history.push_back({{"role", "user"}, {"content", message}});
+            history().push_back({{"role", "user"}, {"content", message}});
 
-            for (auto &hook : hooks_)
-                hook->before_agent(user_id, history);
+            const auto before_agent_hooks = hooks_;
+            for (const auto &hook : before_agent_hooks)
+                hook->before_agent(user_id, history());
 
             const int max_iterations =
                 run_options.max_iterations >= 0 ? run_options.max_iterations
                                                 : options_.max_iterations;
-            if (max_iterations < 1)
-                throw std::invalid_argument("max_iterations must be at least 1");
 
             const bool loop_detection = options_.loop_detection.enabled;
             const int max_repeats = options_.loop_detection.max_repeats;
@@ -646,23 +763,13 @@ public:
                     break;
                 }
 
-                if (options_.usage_limits.max_tool_calls &&
-                    executed_tool_calls >= *options_.usage_limits.max_tool_calls)
-                {
-                    Error error;
-                    error.code = ErrorCode::UsageLimitReached;
-                    error.message = "Tool call limit reached";
-                    error.detail = "tool_calls=" + std::to_string(executed_tool_calls);
-                    fail(error);
-                    break;
-                }
-
-                detail::trim_history(history, options_.history.max_messages);
+                detail::trim_history(history(), options_.history.max_messages);
 
                 ProviderRequest provider_request =
-                    adapter_->build_request(history, tool_schemas_, options_, run_options);
+                    adapter_->build_request(history(), tool_schemas_, options_, run_options);
 
-                for (auto &hook : hooks_)
+                const auto before_model_hooks = hooks_;
+                for (const auto &hook : before_model_hooks)
                     hook->before_model(user_id, provider_request.body, provider_request.headers);
 
                 HttpRequest http_request;
@@ -693,29 +800,30 @@ public:
                     have_usage = true;
                     result.usage = aggregate_usage;
                     emit(StreamChunk::USAGE, turn.usage->to_json());
-
-                    if (options_.usage_limits.max_total_tokens &&
-                        aggregate_usage.total_tokens >= *options_.usage_limits.max_total_tokens)
-                    {
-                        Error error;
-                        error.code = ErrorCode::UsageLimitReached;
-                        error.message = "Token usage limit reached";
-                        error.detail = "total_tokens=" + std::to_string(aggregate_usage.total_tokens);
-                        fail(error);
-                        break;
-                    }
                 }
 
-                for (auto &hook : hooks_)
+                const auto after_model_hooks = hooks_;
+                for (const auto &hook : after_model_hooks)
                 {
                     hook->after_model(user_id, turn.text, turn.thinking,
                                       turn.tool_calls, turn.usage);
                 }
 
+                if (options_.usage_limits.max_total_tokens && have_usage &&
+                    aggregate_usage.total_tokens >= *options_.usage_limits.max_total_tokens)
+                {
+                    Error error;
+                    error.code = ErrorCode::UsageLimitReached;
+                    error.message = "Token usage limit reached";
+                    error.detail = "total_tokens=" + std::to_string(aggregate_usage.total_tokens);
+                    fail(error);
+                    break;
+                }
+
                 if (turn.tool_calls.empty())
                 {
                     if (!turn.text.empty())
-                        history.push_back({{"role", "assistant"}, {"content", turn.text}});
+                        history().push_back({{"role", "assistant"}, {"content", turn.text}});
 
                     if (stop_condition_met(result, iteration, aggregate_usage, have_usage))
                         result.stop_reason = StopReason::StopCondition;
@@ -749,8 +857,7 @@ public:
                     }
                 }
 
-                history.push_back(detail::assistant_tool_message(
-                    turn.text, turn.tool_calls, provider_ == LlmProvider::OLLAMA));
+                history().push_back(detail::assistant_tool_message(turn.text, turn.tool_calls));
 
                 bool terminal_success = false;
 
@@ -759,6 +866,18 @@ public:
                     if (is_cancelled(run_options))
                     {
                         fail(detail::cancelled_error());
+                        abort = true;
+                        break;
+                    }
+
+                    if (options_.usage_limits.max_tool_calls &&
+                        executed_tool_calls >= *options_.usage_limits.max_tool_calls)
+                    {
+                        Error error;
+                        error.code = ErrorCode::UsageLimitReached;
+                        error.message = "Tool call limit reached";
+                        error.detail = "tool_calls=" + std::to_string(executed_tool_calls);
+                        fail(error);
                         abort = true;
                         break;
                     }
@@ -781,7 +900,7 @@ public:
                         const nlohmann::json result_json = {
                             {"ok", false},
                             {"error", "invalid arguments: " + parse_error}};
-                        history.push_back(detail::tool_result_message(call.id, result_json));
+                        history().push_back(detail::tool_result_message(call.id, result_json));
 
                         invocation.arguments = nlohmann::json::object();
                         invocation.result = result_json;
@@ -794,7 +913,8 @@ public:
                     invocation.arguments = arguments;
 
                     std::string block_message;
-                    for (auto &hook : hooks_)
+                    const auto before_tool_hooks = hooks_;
+                    for (const auto &hook : before_tool_hooks)
                     {
                         ToolDecision decision = hook->before_tool(user_id, call, arguments);
                         if (!decision.allow)
@@ -820,7 +940,7 @@ public:
                         const nlohmann::json result_json = {
                             {"ok", false},
                             {"error", block_message}};
-                        history.push_back(detail::tool_result_message(call.id, result_json));
+                        history().push_back(detail::tool_result_message(call.id, result_json));
 
                         invocation.arguments = arguments;
                         invocation.result = result_json;
@@ -864,12 +984,13 @@ public:
                         catch (const std::exception &e)
                         {
                             success = false;
-                            tool_result = {{"ok", false}, {"error", e.what()}};
+                            const std::string safe_error = detail::sanitize_error_text(e.what());
+                            tool_result = {{"ok", false}, {"error", safe_error}};
 
                             Error error;
                             error.code = ErrorCode::ToolExecutionError;
                             error.message = "Tool '" + call.name + "' failed";
-                            error.detail = e.what();
+                            error.detail = safe_error;
                             error.tool_signature = call.name;
                             emit_error(error);
                         }
@@ -908,9 +1029,10 @@ public:
                           {"success", success},
                           {"terminal", terminal}});
 
-                    history.push_back(detail::tool_result_message(call.id, tool_result));
+                    history().push_back(detail::tool_result_message(call.id, tool_result));
 
-                    for (auto &hook : hooks_)
+                    const auto after_tool_hooks = hooks_;
+                    for (const auto &hook : after_tool_hooks)
                         hook->after_tool(user_id, invocation);
 
                     result.tool_calls.push_back(std::move(invocation));
@@ -953,11 +1075,12 @@ public:
             fail(error);
         }
 
-        detail::drop_incomplete_tool_turn(history);
+        history_cleanup.run();
 
         emit_done();
 
-        for (auto &hook : hooks_)
+        const auto after_agent_hooks = hooks_;
+        for (const auto &hook : after_agent_hooks)
         {
             try
             {
@@ -992,23 +1115,62 @@ public:
             http_options.read_timeout = *run_options.read_timeout;
 
         const int max_retries = std::max(0, options_.retry.max_retries);
-        auto backoff = options_.retry.initial_backoff;
+        auto backoff = std::min(options_.retry.initial_backoff, options_.retry.max_backoff);
+
+        auto sleep_cancellable = [&](std::chrono::milliseconds duration) -> bool
+        {
+            if (duration.count() <= 0)
+                return !is_cancelled(run_options);
+
+            const auto deadline = std::chrono::steady_clock::now() + duration;
+            for (;;)
+            {
+                if (is_cancelled(run_options))
+                    return false;
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline)
+                    return true;
+                const auto remaining = deadline - now;
+                const auto max_slice = std::chrono::milliseconds(20);
+                std::this_thread::sleep_for(remaining < max_slice ? remaining : max_slice);
+            }
+        };
 
         // A retry is only safe before anything reached the caller, otherwise the
         // stream would appear to repeat itself.
-        auto retry_now = [&](const Error &retry_error, bool emitted_any, int attempt)
+        auto retry_now = [&](const Error &retry_error, bool emitted_any, int attempt,
+                             bool &cancelled)
         {
+            cancelled = false;
             if (!retry_error.retryable || emitted_any || attempt >= max_retries)
                 return false;
 
             logf(LogLevel::Warning,
                  "stream failed (attempt {}/{}), retrying: {}",
-                 attempt + 1, max_retries + 1, retry_error.message);
+                 attempt + 1, max_retries + 1,
+                 detail::sanitize_error_text(retry_error.message));
 
-            std::this_thread::sleep_for(backoff);
-            const auto next = std::chrono::milliseconds(
-                static_cast<long long>(backoff.count() * options_.retry.backoff_multiplier));
-            backoff = next < options_.retry.max_backoff ? next : options_.retry.max_backoff;
+            if (!sleep_cancellable(backoff))
+            {
+                cancelled = true;
+                return false;
+            }
+
+            const double max_ms = static_cast<double>(options_.retry.max_backoff.count());
+            const double scaled_ms =
+                static_cast<double>(backoff.count()) * options_.retry.backoff_multiplier;
+            if (!std::isfinite(scaled_ms) || scaled_ms >= max_ms)
+            {
+                backoff = options_.retry.max_backoff;
+            }
+            else if (scaled_ms <= 0.0)
+            {
+                backoff = std::chrono::milliseconds(0);
+            }
+            else
+            {
+                backoff = std::chrono::milliseconds(static_cast<long long>(scaled_ms));
+            }
             return true;
         };
 
@@ -1070,17 +1232,22 @@ public:
             if (!ok)
             {
                 error = detail::map_transport_error(response);
-                if (retry_now(error, emitted_any, attempt))
+                bool cancelled_during_backoff = false;
+                if (retry_now(error, emitted_any, attempt, cancelled_during_backoff))
                     continue;
+                if (cancelled_during_backoff)
+                    error = detail::cancelled_error();
                 return false;
             }
 
             turn = decoder->finish();
             if (turn.error)
             {
-                if (retry_now(*turn.error, emitted_any, attempt))
+                bool cancelled_during_backoff = false;
+                if (retry_now(*turn.error, emitted_any, attempt, cancelled_during_backoff))
                     continue;
-                error = *turn.error;
+                error = cancelled_during_backoff ? detail::cancelled_error()
+                                                 : detail::sanitize_error(*turn.error);
                 return false;
             }
 

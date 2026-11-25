@@ -34,6 +34,52 @@ inline std::string ollama_endpoint(const std::string &base_url)
     return join_url(base, "api/chat");
 }
 
+inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &messages)
+{
+    nlohmann::json converted = nlohmann::json::array();
+    for (const auto &message : messages)
+    {
+        if (!message.is_object())
+        {
+            converted.push_back(message);
+            continue;
+        }
+
+        nlohmann::json copy = message;
+        if (json_string_or(copy, "role") == "assistant" &&
+            copy.contains("tool_calls") && copy["tool_calls"].is_array())
+        {
+            for (auto &tool_call : copy["tool_calls"])
+            {
+                if (!tool_call.is_object() ||
+                    !tool_call.contains("function") ||
+                    !tool_call["function"].is_object())
+                {
+                    continue;
+                }
+
+                auto &function = tool_call["function"];
+                if (function.contains("arguments") && function["arguments"].is_string())
+                {
+                    nlohmann::json parsed;
+                    std::string ignored;
+                    if (parse_json_object(function["arguments"].get<std::string>(),
+                                          parsed, ignored))
+                    {
+                        function["arguments"] = std::move(parsed);
+                    }
+                    else
+                    {
+                        function["arguments"] = nlohmann::json::object();
+                    }
+                }
+            }
+        }
+        converted.push_back(std::move(copy));
+    }
+    return converted;
+}
+
 class OllamaAdapter : public ProviderAdapter
 {
 public:
@@ -58,7 +104,7 @@ public:
 
         nlohmann::json body = nlohmann::json::object();
         body["model"] = model_;
-        body["messages"] = messages;
+        body["messages"] = ollama_messages(messages);
         body["stream"] = true;
 
         if (!tool_schemas.empty() || options.include_tools_when_empty)
@@ -157,7 +203,10 @@ private:
             return;
         }
 
-        if (chunk.contains("error"))
+        if (!chunk.is_object())
+            return;
+
+        if (chunk.contains("error") && !chunk["error"].is_null())
         {
             Error error;
             error.code = ErrorCode::InvalidResponse;
@@ -212,7 +261,7 @@ private:
                     if (call.name.empty())
                         continue;
 
-                    call.id = tool_call.value("id", std::string{});
+                    call.id = json_string_or(tool_call, "id");
                     if (call.id.empty())
                     {
                         call.id = "ollama_" + call.name + "_" +
@@ -224,7 +273,7 @@ private:
                         const auto &arguments = function["arguments"];
                         if (arguments.is_string())
                             call.arguments = arguments.get<std::string>();
-                        else if (arguments.is_object() || arguments.is_array())
+                        else if (!arguments.is_null())
                             call.arguments = arguments.dump();
                     }
                     if (call.arguments.empty())
@@ -235,16 +284,17 @@ private:
             }
         }
 
-        if (chunk.value("done", false))
+        if (json_bool_or(chunk, "done", false))
         {
-            if (chunk.contains("done_reason") && chunk["done_reason"].is_string())
-                turn_.finish_reason = chunk["done_reason"].get<std::string>();
+            const std::string done_reason = json_string_or(chunk, "done_reason");
+            if (!done_reason.empty())
+                turn_.finish_reason = done_reason;
             if (turn_.finish_reason.empty())
                 turn_.finish_reason = "stop";
 
             Usage usage;
-            usage.prompt_tokens = chunk.value("prompt_eval_count", 0);
-            usage.completion_tokens = chunk.value("eval_count", 0);
+            usage.prompt_tokens = json_int_or(chunk, "prompt_eval_count", 0);
+            usage.completion_tokens = json_int_or(chunk, "eval_count", 0);
             usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
             if (usage.total_tokens > 0)
                 turn_.usage = usage;

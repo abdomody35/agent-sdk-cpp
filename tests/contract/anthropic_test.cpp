@@ -189,4 +189,240 @@ TEST_SUITE("anthropic contract")
         CHECK(result.stop_reason == StopReason::TerminalTool);
         CHECK(server.request_count() == 1);
     }
+
+    TEST_CASE("unclosed tool_use block without content_block_stop finalizes safely")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               std::string body;
+                               body += anthropic_event(
+                                   "content_block_start",
+                                   {{"type", "content_block_start"},
+                                    {"index", 0},
+                                    {"content_block",
+                                     {{"type", "tool_use"},
+                                      {"id", "toolu_open"},
+                                      {"name", "write_file"},
+                                      {"input", nlohmann::json::object()}}}});
+                               body += anthropic_event(
+                                   "content_block_delta",
+                                   {{"type", "content_block_delta"},
+                                    {"index", 0},
+                                    {"delta",
+                                     {{"type", "input_json_delta"},
+                                      {"partial_json", R"({"path":"a.txt","content":"x"})"}}}});
+                               body += anthropic_event(
+                                   "message_delta",
+                                   {{"type", "message_delta"},
+                                    {"delta", {{"stop_reason", "tool_use"}}}});
+                               connection.write(http_response(200, body));
+                           });
+        server.start();
+
+        auto agent = make_anthropic_agent(server.base_url(), {terminal_write_tool()});
+        const AgentResult result = agent.run("user", "write");
+        CHECK(result.ok());
+        CHECK(result.stop_reason == StopReason::TerminalTool);
+        REQUIRE(result.tool_calls.size() == 1);
+        CHECK(result.tool_calls[0].id == "toolu_open");
+        CHECK(result.tool_calls[0].terminal);
+    }
+
+    TEST_CASE("malformed and non-object tool arguments never execute the tool")
+    {
+        for (const std::string &bad_payload : {std::string("{not json"), std::string("[1,2]")})
+        {
+            ScenarioServer server;
+            std::atomic<int> calls{0};
+            std::atomic<int> executions{0};
+            server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                               {
+                                   if (calls.fetch_add(1) == 0)
+                                   {
+                                       connection.write(http_response(
+                                           200, anthropic_tool_stream("echo", bad_payload)));
+                                       return;
+                                   }
+                                   connection.write(http_response(
+                                       200, anthropic_text_stream("recovered")));
+                               });
+            server.start();
+
+            auto tool = makeTool("echo", "Echo", make_schema({}),
+                                 [&](const nlohmann::json &args)
+                                 {
+                                     executions.fetch_add(1);
+                                     return args;
+                                 });
+            auto agent = make_anthropic_agent(server.base_url(), {tool});
+            std::vector<StreamChunk> chunks;
+            const AgentResult result = agent.runStream(
+                "user", "go", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+
+            CHECK(result.ok());
+            CHECK(executions.load() == 0);
+            REQUIRE(result.tool_calls.size() == 1);
+            CHECK_FALSE(result.tool_calls[0].success);
+            CHECK(has_error_before_done(chunks));
+        }
+
+        // Non-object base input on content_block_start must also be rejected.
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        std::atomic<int> executions{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   std::string body;
+                                   body += anthropic_event(
+                                       "content_block_start",
+                                       {{"type", "content_block_start"},
+                                        {"index", 0},
+                                        {"content_block",
+                                         {{"type", "tool_use"},
+                                          {"id", "toolu_bad"},
+                                          {"name", "echo"},
+                                          {"input", nlohmann::json::array({1, 2})}}}});
+                                   body += anthropic_event(
+                                       "content_block_stop",
+                                       {{"type", "content_block_stop"}, {"index", 0}});
+                                   body += anthropic_event(
+                                       "message_delta",
+                                       {{"type", "message_delta"},
+                                        {"delta", {{"stop_reason", "tool_use"}}}});
+                                   connection.write(http_response(200, body));
+                                   return;
+                               }
+                               connection.write(http_response(200, anthropic_text_stream("ok")));
+                           });
+        server.start();
+
+        auto tool = makeTool("echo", "Echo", make_schema({}),
+                             [&](const nlohmann::json &args)
+                             {
+                                 executions.fetch_add(1);
+                                 return args;
+                             });
+        auto agent = make_anthropic_agent(server.base_url(), {tool});
+        const AgentResult result = agent.run("user", "go");
+        CHECK(result.ok());
+        CHECK(executions.load() == 0);
+        REQUIRE(result.tool_calls.size() == 1);
+        CHECK_FALSE(result.tool_calls[0].success);
+    }
+
+    TEST_CASE("truncated 200 stream without stop_reason fails with InvalidResponse")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               std::string body = anthropic_event(
+                                   "content_block_delta",
+                                   {{"type", "content_block_delta"},
+                                    {"index", 0},
+                                    {"delta", {{"type", "text_delta"}, {"text", "partial"}}}});
+                               connection.write(http_response(200, body));
+                           });
+        server.start();
+
+        auto agent = make_anthropic_agent(server.base_url());
+        std::vector<StreamChunk> chunks;
+        const AgentResult result = agent.runStream(
+            "user", "hi", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+
+        CHECK_FALSE(result.ok());
+        REQUIRE(result.error.has_value());
+        CHECK(result.error->code == ErrorCode::InvalidResponse);
+        CHECK(has_error_before_done(chunks));
+    }
+
+    TEST_CASE("null wire fields and non-object payloads do not throw InternalError")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               std::string body;
+                               body += "data: [1,2]\n\n";
+                               body += anthropic_event(
+                                   "message_start",
+                                   {{"type", "message_start"},
+                                    {"message",
+                                     {{"id", nullptr},
+                                      {"model", nullptr},
+                                      {"usage", {{"input_tokens", nullptr}}}}}});
+                               body += anthropic_event(
+                                   "content_block_start",
+                                   {{"type", "content_block_start"},
+                                    {"index", nullptr},
+                                    {"content_block", {{"type", "text"}, {"text", "initial "}}}});
+                               body += anthropic_event(
+                                   "content_block_delta",
+                                   {{"type", "content_block_delta"},
+                                    {"index", nullptr},
+                                    {"delta", {{"type", "text_delta"}, {"text", "rest"}}}});
+                               body += anthropic_event(
+                                   "message_delta",
+                                   {{"type", "message_delta"},
+                                    {"delta", {{"stop_reason", "end_turn"}}},
+                                    {"usage", {{"output_tokens", 4}}}});
+                               connection.write(http_response(200, body));
+                           });
+        server.start();
+
+        auto agent = make_anthropic_agent(server.base_url());
+        const AgentResult result = agent.run("user", "hi");
+
+        CHECK(result.ok());
+        CHECK(result.text == "initial rest");
+        REQUIRE(result.usage.has_value());
+        CHECK(result.usage->completion_tokens == 4);
+    }
+
+    TEST_CASE("missing tool ids generate unique fallback IDs")
+    {
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   std::string body;
+                                   body += anthropic_event(
+                                       "content_block_start",
+                                       {{"type", "content_block_start"},
+                                        {"index", 0},
+                                        {"content_block",
+                                         {{"type", "tool_use"},
+                                          {"name", "echo"},
+                                          {"input", {{"text", "a"}}}}}});
+                                   body += anthropic_event(
+                                       "content_block_start",
+                                       {{"type", "content_block_start"},
+                                        {"index", 1},
+                                        {"content_block",
+                                         {{"type", "tool_use"},
+                                          {"name", "echo"},
+                                          {"input", {{"text", "b"}}}}}});
+                                   body += anthropic_event(
+                                       "message_delta",
+                                       {{"type", "message_delta"},
+                                        {"delta", {{"stop_reason", "tool_use"}}}});
+                                   connection.write(http_response(200, body));
+                                   return;
+                               }
+                               connection.write(http_response(200, anthropic_text_stream("done")));
+                           });
+        server.start();
+
+        auto agent = make_anthropic_agent(server.base_url(), {echo_tool()});
+        const AgentResult result = agent.run("user", "go");
+
+        CHECK(result.ok());
+        REQUIRE(result.tool_calls.size() == 2);
+        CHECK(result.tool_calls[0].id != result.tool_calls[1].id);
+        CHECK(result.tool_calls[0].id == "tool_call_0");
+        CHECK(result.tool_calls[1].id == "tool_call_1");
+    }
 }

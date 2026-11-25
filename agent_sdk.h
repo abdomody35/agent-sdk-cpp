@@ -8,4 +8,16 @@
  */
 #pragma once
 
+#if defined(__has_include)
+#if __has_include("agent_sdk/agent_sdk.hpp")
 #include "agent_sdk/agent_sdk.hpp"
+#elif __has_include("single_include/agent_sdk_standalone.hpp")
+#include "single_include/agent_sdk_standalone.hpp"
+#elif __has_include("single_include/agent_sdk.hpp")
+#include "single_include/agent_sdk.hpp"
+#else
+#include "agent_sdk/agent_sdk.hpp"
+#endif
+#else
+#include "agent_sdk/agent_sdk.hpp"
+#endif

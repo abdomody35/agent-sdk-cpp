@@ -10,6 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/options.hpp"
 
 namespace agent_sdk
@@ -37,7 +38,17 @@ inline void apply_extra_body(nlohmann::json &body,
                              const std::map<std::string, nlohmann::json> &extra)
 {
     for (const auto &entry : extra)
-        body[entry.first] = entry.second;
+    {
+        if (body.is_object() && body.contains(entry.first) &&
+            body[entry.first].is_object() && entry.second.is_object())
+        {
+            merge_into(body[entry.first], entry.second);
+        }
+        else
+        {
+            body[entry.first] = entry.second;
+        }
+    }
 }
 
 inline void apply_extra_headers(std::map<std::string, std::string> &headers,

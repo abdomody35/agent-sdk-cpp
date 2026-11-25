@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -60,21 +61,24 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             secrets.assign(secrets_.begin(), secrets_.end());
         }
+        std::sort(secrets.begin(), secrets.end(),
+                  [](const std::string &a, const std::string &b)
+                  { return a.size() > b.size(); });
 
         for (const auto &secret : secrets)
         {
             replace_all(text, secret, "[REDACTED]");
         }
 
+        static const std::regex header_value(
+            R"re(((?:x-api-key|authorization|api[_-]?key)"?\s*[:=]\s*"?(?:(?:bearer|basic|token|apikey)\s+)?)(?!\[REDACTED\](?:$|[\s",}\]\\]))([^\s",}\]\\]+))re",
+            std::regex_constants::icase);
+        text = std::regex_replace(text, header_value, "$1[REDACTED]");
+
         static const std::regex bearer(
             R"re(([Bb]earer\s+)([A-Za-z0-9._~+/=-]{8,}))re",
             std::regex_constants::icase);
         text = std::regex_replace(text, bearer, "$1[REDACTED]");
-
-        static const std::regex header_value(
-            R"re(((?:x-api-key|authorization|api[_-]?key)"?\s*[:=]\s*"?)([^\s",}\]\\]+))re",
-            std::regex_constants::icase);
-        text = std::regex_replace(text, header_value, "$1[REDACTED]");
 
         static const std::regex openai_style_key(R"re((sk-[A-Za-z0-9_-]{8,}))re");
         text = std::regex_replace(text, openai_style_key, "[REDACTED]");

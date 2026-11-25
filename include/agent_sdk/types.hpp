@@ -71,9 +71,10 @@ struct Usage
     {
         prompt_tokens += other.prompt_tokens;
         completion_tokens += other.completion_tokens;
-        total_tokens += other.total_tokens;
-        if (total_tokens == 0)
-            total_tokens = prompt_tokens + completion_tokens;
+        const int other_total = other.total_tokens != 0
+                                    ? other.total_tokens
+                                    : (other.prompt_tokens + other.completion_tokens);
+        total_tokens += other_total;
     }
 
     nlohmann::json to_json() const

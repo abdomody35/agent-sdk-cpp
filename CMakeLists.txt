@@ -25,9 +25,11 @@ add_library(agent_sdk::agent_sdk ALIAS agent_sdk)
 
 target_compile_features(agent_sdk INTERFACE cxx_std_17)
 target_include_directories(agent_sdk INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/agent_sdk/third_party>
 )
 target_link_libraries(agent_sdk INTERFACE Threads::Threads)
 
@@ -56,7 +58,7 @@ endfunction()
 # Tests
 # ---------------------------------------------------------------------------
 if(BUILD_TESTING)
-    add_executable(agent_sdk_tests
+    set(AGENT_SDK_TEST_SOURCES
         tests/main.cpp
         tests/unit/api_test.cpp
         tests/unit/detail_test.cpp
@@ -65,8 +67,11 @@ if(BUILD_TESTING)
         tests/contract/ollama_test.cpp
         tests/contract/openai_test.cpp
         tests/adversarial/robustness_test.cpp
-        tests/adversarial/https_test.cpp
     )
+    if(AGENT_SDK_ENABLE_HTTPS)
+        list(APPEND AGENT_SDK_TEST_SOURCES tests/adversarial/https_test.cpp)
+    endif()
+    add_executable(agent_sdk_tests ${AGENT_SDK_TEST_SOURCES})
     target_link_libraries(agent_sdk_tests PRIVATE agent_sdk::agent_sdk)
     target_compile_definitions(agent_sdk_tests PRIVATE
         AGENT_SDK_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/support/certs"
@@ -114,7 +119,90 @@ if(BUILD_TESTING)
         endif()
         agent_sdk_apply_warnings(agent_sdk_standalone_tests)
         add_test(NAME agent_sdk_standalone_tests COMMAND agent_sdk_standalone_tests)
+
+        # Standalone header in HTTP-only mode (no CPPHTTPLIB_OPENSSL_SUPPORT).
+        add_executable(agent_sdk_standalone_http_only_tests
+            tests/main.cpp
+            tests/standalone/standalone_test.cpp
+        )
+        target_include_directories(agent_sdk_standalone_http_only_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/single_include
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
+        )
+        target_compile_features(agent_sdk_standalone_http_only_tests PRIVATE cxx_std_17)
+        target_link_libraries(agent_sdk_standalone_http_only_tests PRIVATE Threads::Threads)
+        if(AGENT_SDK_ENABLE_LOGGING)
+            target_compile_definitions(agent_sdk_standalone_http_only_tests PRIVATE AGENT_SDK_ENABLE_LOGGING)
+        endif()
+        agent_sdk_apply_warnings(agent_sdk_standalone_http_only_tests)
+        add_test(NAME agent_sdk_standalone_http_only_tests COMMAND agent_sdk_standalone_http_only_tests)
+
+        # Root agent_sdk.h with only the repo root on the include path.
+        add_executable(agent_sdk_legacy_header_tests
+            tests/main.cpp
+            tests/standalone/legacy_header_test.cpp
+        )
+        target_include_directories(agent_sdk_legacy_header_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
+        )
+        target_compile_features(agent_sdk_legacy_header_tests PRIVATE cxx_std_17)
+        target_link_libraries(agent_sdk_legacy_header_tests PRIVATE Threads::Threads)
+        if(AGENT_SDK_ENABLE_HTTPS)
+            target_compile_definitions(agent_sdk_legacy_header_tests PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+            target_link_libraries(agent_sdk_legacy_header_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        endif()
+        if(AGENT_SDK_ENABLE_LOGGING)
+            target_compile_definitions(agent_sdk_legacy_header_tests PRIVATE AGENT_SDK_ENABLE_LOGGING)
+        endif()
+        agent_sdk_apply_warnings(agent_sdk_legacy_header_tests)
+        add_test(NAME agent_sdk_legacy_header_tests COMMAND agent_sdk_legacy_header_tests)
     endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/single_include/agent_sdk.hpp")
+        add_executable(agent_sdk_single_header_tests
+            tests/main.cpp
+            tests/standalone/single_header_test.cpp
+        )
+        target_include_directories(agent_sdk_single_header_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/single_include
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
+        )
+        target_compile_features(agent_sdk_single_header_tests PRIVATE cxx_std_17)
+        target_link_libraries(agent_sdk_single_header_tests PRIVATE Threads::Threads)
+        if(AGENT_SDK_ENABLE_HTTPS)
+            target_compile_definitions(agent_sdk_single_header_tests PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+            target_link_libraries(agent_sdk_single_header_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        endif()
+        if(AGENT_SDK_ENABLE_LOGGING)
+            target_compile_definitions(agent_sdk_single_header_tests PRIVATE AGENT_SDK_ENABLE_LOGGING)
+        endif()
+        agent_sdk_apply_warnings(agent_sdk_single_header_tests)
+        add_test(NAME agent_sdk_single_header_tests COMMAND agent_sdk_single_header_tests)
+    endif()
+
+    # Modular headers compiled in HTTP-only mode without OpenSSL.
+    add_executable(agent_sdk_http_only_tests
+        tests/main.cpp
+        tests/standalone/http_only_test.cpp
+    )
+    target_include_directories(agent_sdk_http_only_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
+    )
+    target_compile_features(agent_sdk_http_only_tests PRIVATE cxx_std_17)
+    target_link_libraries(agent_sdk_http_only_tests PRIVATE Threads::Threads)
+    if(AGENT_SDK_ENABLE_LOGGING)
+        target_compile_definitions(agent_sdk_http_only_tests PRIVATE AGENT_SDK_ENABLE_LOGGING)
+    endif()
+    agent_sdk_apply_warnings(agent_sdk_http_only_tests)
+    add_test(NAME agent_sdk_http_only_tests COMMAND agent_sdk_http_only_tests)
 
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
@@ -125,9 +213,18 @@ if(BUILD_TESTING)
     endif()
 
     if(AGENT_SDK_SANITIZE)
-        foreach(target agent_sdk_tests agent_sdk_odr_tests)
-            target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-            target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+        foreach(target
+            agent_sdk_tests
+            agent_sdk_odr_tests
+            agent_sdk_standalone_tests
+            agent_sdk_standalone_http_only_tests
+            agent_sdk_legacy_header_tests
+            agent_sdk_single_header_tests
+            agent_sdk_http_only_tests)
+            if(TARGET ${target})
+                target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+                target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+            endif()
         endforeach()
     endif()
 endif()
@@ -140,16 +237,17 @@ if(AGENT_SDK_BUILD_EXAMPLES)
         simple_chat
         tool_use
         streaming_chat
-        openrouter_example
         json_config
         terminal_tool
     )
+    if(AGENT_SDK_ENABLE_HTTPS)
+        list(APPEND AGENT_SDK_EXAMPLES openrouter_example)
+    endif()
 
     foreach(example ${AGENT_SDK_EXAMPLES})
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/${example}.cpp")
             add_executable(${example} "examples/${example}.cpp")
             target_link_libraries(${example} PRIVATE agent_sdk::agent_sdk)
-            target_include_directories(${example} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
             agent_sdk_apply_warnings(${example})
         endif()
     endforeach()
@@ -161,7 +259,7 @@ endif()
 install(TARGETS agent_sdk EXPORT agent-sdk-cpp-targets)
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES agent_sdk.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(DIRECTORY third_party/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+install(DIRECTORY third_party/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/agent_sdk/third_party
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
 )
 install(DIRECTORY single_include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}

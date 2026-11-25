@@ -90,13 +90,17 @@ inline void configure_client(httplib::Client &client, const HttpOptions &options
     configure_timeouts(client, options);
 }
 
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
 inline void configure_client(httplib::SSLClient &client, const HttpOptions &options)
 {
     configure_timeouts(client, options);
     client.enable_server_certificate_verification(options.verify_ssl);
     if (!options.ca_cert_path.empty())
         client.set_ca_cert_path(options.ca_cert_path);
-}inline HttpResponse make_transport_error(const std::string &message, bool timed_out = false)
+}
+#endif
+
+inline HttpResponse make_transport_error(const std::string &message, bool timed_out = false)
 {
     HttpResponse response;
     response.error = message;
@@ -111,7 +115,8 @@ inline bool looks_like_timeout(httplib::Error error,
                                std::chrono::milliseconds elapsed,
                                const HttpOptions &options)
 {
-    return error == httplib::Error::ConnectionTimeout ||
+    return error == httplib::Error::Timeout ||
+           error == httplib::Error::ConnectionTimeout ||
            (error == httplib::Error::Read && elapsed >= options.read_timeout);
 }
 
@@ -162,31 +167,52 @@ bool perform_stream(ClientT &client,
                     const std::function<bool(const char *, std::size_t)> &on_data,
                     HttpResponse &out)
 {
-    const auto started = std::chrono::steady_clock::now();
-    const auto headers = to_httplib_headers(request.headers);
-
+    int response_status = 0;
+    auto last_activity = std::chrono::steady_clock::now();
     std::string captured;
-    auto receiver = [&](const char *data, std::size_t size) -> bool
+
+    httplib::Request req;
+    req.method = request.method.empty() ? "POST" : request.method;
+    req.path = parsed.path;
+    req.headers = to_httplib_headers(request.headers);
+    if (!request.content_type.empty() && !req.has_header("Content-Type"))
+        req.set_header("Content-Type", request.content_type);
+    req.body = request.body;
+
+    req.response_handler = [&](const httplib::Response &res) -> bool
     {
+        response_status = res.status;
+        last_activity = std::chrono::steady_clock::now();
+        return true;
+    };
+
+    req.content_receiver = [&](const char *data,
+                               std::size_t size,
+                               std::size_t /*offset*/,
+                               std::size_t /*total_length*/) -> bool
+    {
+        last_activity = std::chrono::steady_clock::now();
         constexpr std::size_t kCaptureLimit = 64 * 1024;
         if (captured.size() < kCaptureLimit)
         {
             const std::size_t remaining = kCaptureLimit - captured.size();
             captured.append(data, std::min(size, remaining));
         }
-        return on_data(data, size);
+        if (response_status >= 200 && response_status < 300)
+            return on_data(data, size);
+        return true;
     };
 
-    auto result = client.Post(parsed.path, headers, request.body, request.content_type, receiver);
+    auto result = client.send(req);
 
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - started);
+    const auto idle_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - last_activity);
 
     out.body = std::move(captured);
     if (!result)
     {
         out.transport_ok = false;
-        const HttpResponse failure = transport_failure(result.error(), elapsed, options);
+        const HttpResponse failure = transport_failure(result.error(), idle_elapsed, options);
         out.error = failure.error;
         out.timed_out = failure.timed_out;
         return false;
@@ -325,13 +351,15 @@ public:
             },
             response);
 
-        lines.flush([&](const std::string &line)
-                    {
-                        if (!line.empty())
-                            on_chunk(line);
-                    });
-
-        if (!ok)
+        if (ok)
+        {
+            lines.flush([&](const std::string &line)
+                        {
+                            if (!line.empty())
+                                on_chunk(line);
+                        });
+        }
+        else
         {
             logf(LogLevel::Error, "streaming request to {} failed: {}", url, response.error);
         }

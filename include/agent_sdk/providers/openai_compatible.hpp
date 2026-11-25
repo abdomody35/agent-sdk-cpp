@@ -136,7 +136,10 @@ private:
             return;
         }
 
-        if (chunk.contains("error"))
+        if (!chunk.is_object())
+            return;
+
+        if (chunk.contains("error") && !chunk["error"].is_null())
         {
             set_error(chunk["error"]);
             return;
@@ -152,15 +155,17 @@ private:
         }
 
         const auto &choice = chunk["choices"][0];
+        if (!choice.is_object())
+            return;
 
         if (choice.contains("delta") && choice["delta"].is_object())
             handle_delta(choice["delta"]);
 
-        if (choice.contains("finish_reason") && !choice["finish_reason"].is_null() &&
-            choice["finish_reason"].is_string())
+        const std::string finish_reason = json_string_or(choice, "finish_reason");
+        if (!finish_reason.empty())
         {
-            turn_.finish_reason = choice["finish_reason"].get<std::string>();
-            if (turn_.finish_reason == "error")
+            turn_.finish_reason = finish_reason;
+            if (turn_.finish_reason == "error" && !turn_.error.has_value())
             {
                 Error error;
                 error.code = ErrorCode::InvalidResponse;
@@ -209,19 +214,28 @@ private:
         {
             for (const auto &tool_delta : delta["tool_calls"])
             {
-                const std::size_t index = tool_delta.value("index", std::size_t{0});
+                if (!tool_delta.is_object())
+                    continue;
+
+                const std::size_t index = json_size_or(tool_delta, "index", 0);
                 auto &accumulated = tools_[index];
 
-                if (tool_delta.contains("id") && tool_delta["id"].is_string())
-                    accumulated.id = tool_delta["id"].get<std::string>();
+                const std::string id = json_string_or(tool_delta, "id");
+                if (!id.empty())
+                    accumulated.id = id;
 
                 if (tool_delta.contains("function") && tool_delta["function"].is_object())
                 {
                     const auto &function = tool_delta["function"];
-                    if (function.contains("name") && function["name"].is_string())
-                        accumulated.name += function["name"].get<std::string>();
-                    if (function.contains("arguments") && function["arguments"].is_string())
-                        accumulated.arguments += function["arguments"].get<std::string>();
+                    accumulated.name += json_string_or(function, "name");
+                    if (function.contains("arguments"))
+                    {
+                        const auto &arguments = function["arguments"];
+                        if (arguments.is_string())
+                            accumulated.arguments += arguments.get<std::string>();
+                        else if (!arguments.is_null())
+                            accumulated.arguments += arguments.dump();
+                    }
                 }
             }
         }
@@ -230,9 +244,11 @@ private:
     void parse_usage(const nlohmann::json &usage)
     {
         Usage parsed;
-        parsed.prompt_tokens = usage.value("prompt_tokens", usage.value("input_tokens", 0));
-        parsed.completion_tokens = usage.value("completion_tokens", usage.value("output_tokens", 0));
-        parsed.total_tokens = usage.value("total_tokens", 0);
+        parsed.prompt_tokens = json_int_or(
+            usage, "prompt_tokens", json_int_or(usage, "input_tokens", 0));
+        parsed.completion_tokens = json_int_or(
+            usage, "completion_tokens", json_int_or(usage, "output_tokens", 0));
+        parsed.total_tokens = json_int_or(usage, "total_tokens", 0);
         if (parsed.total_tokens == 0)
             parsed.total_tokens = parsed.prompt_tokens + parsed.completion_tokens;
         turn_.usage = parsed;
@@ -248,12 +264,12 @@ private:
         }
         else if (error_value.is_object())
         {
-            error.message = error_value.value("message", "provider stream error");
+            error.message = json_string_or(error_value, "message", "provider stream error");
             if (error_value.contains("code"))
             {
                 if (error_value["code"].is_number_integer())
                 {
-                    error.http_status = error_value["code"].get<int>();
+                    error.http_status = json_int_or(error_value, "code", 0);
                     if (error.http_status == 429)
                     {
                         error.code = ErrorCode::RateLimited;

@@ -270,7 +270,7 @@ TEST_SUITE("adversarial streaming")
 
         CHECK(result.ok());
         CHECK(result.text == "closed");
-        CHECK(has_chunk(chunks, StreamChunk::DONE));
+        CHECK(has_single_terminal_done(chunks));
     }
 
     TEST_CASE("two tool calls where only the second is terminal stop the turn")
@@ -502,6 +502,135 @@ TEST_SUITE("adversarial streaming")
         CHECK(seen.load() < 20);
     }
 
+    TEST_CASE("non-2xx bodies matching provider shapes do not stream chunks or disable retries")
+    {
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   connection.write(http_response(
+                                       500, openai_text_stream("bogus error payload")));
+                                   return;
+                               }
+                               connection.write(http_response(200, openai_text_stream("real")));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.retry.max_retries = 1;
+        auto agent = make_openai_agent(server.base_url(), {}, options);
+
+        std::vector<StreamChunk> chunks;
+        const AgentResult result = agent.runStream(
+            "user", "hi", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+
+        CHECK(result.ok());
+        CHECK(result.text == "real");
+        CHECK(calls.load() == 2);
+        CHECK(chunk_text(chunks, StreamChunk::ASSISTANT_MESSAGE) == "real");
+        CHECK(has_single_terminal_done(chunks));
+
+        // HttpClient::postStream must also suppress error-body chunks on non-2xx.
+        ScenarioServer post_stream_server;
+        post_stream_server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                                       {
+                                           connection.write(http_response(
+                                               500, "bogus-line-1\nbogus-line-2", "text/plain"));
+                                       });
+        post_stream_server.start();
+
+        HttpClient client(fast_options(post_stream_server.base_url()).http);
+        std::vector<std::string> delivered;
+        const bool ok = client.postStream(
+            post_stream_server.base_url() + "/stream", nlohmann::json{{"x", 1}}, {},
+            [&](const std::string &line) { delivered.push_back(line); });
+        CHECK_FALSE(ok);
+        CHECK(delivered.empty());
+    }
+
+    TEST_CASE("mid-stream TCP reset after exceeding read_timeout is NetworkError not Timeout")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               const std::string body = openai_text_stream("longer");
+                               const std::string head =
+                                   "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                   "Content-Length: " +
+                                   std::to_string(body.size() + 500) +
+                                   "\r\nConnection: close\r\n\r\n";
+                               connection.write(head);
+                               for (int i = 0; i < 4; ++i)
+                               {
+                                   connection.write(sse({{"choices", {{{"index", 0},
+                                                                         {"delta", {{"content", "a"}}},
+                                                                         {"finish_reason", nullptr}}}}}));
+                                   std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                               }
+                               connection.reset();
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.http.read_timeout = std::chrono::milliseconds(80);
+        options.retry.max_retries = 0;
+        auto agent = make_openai_agent(server.base_url(), {}, options);
+
+        const AgentResult result = agent.run("user", "hi");
+        CHECK_FALSE(result.ok());
+        REQUIRE(result.error.has_value());
+        CHECK(result.error->code == ErrorCode::NetworkError);
+    }
+
+    TEST_CASE("cancellation during retry backoff aborts promptly as Cancelled")
+    {
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               calls.fetch_add(1);
+                               connection.write(http_response(
+                                   500, R"({"error":{"message":"retry me"}})",
+                                   "application/json"));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.retry.max_retries = 3;
+        options.retry.initial_backoff = std::chrono::milliseconds(400);
+        options.retry.max_backoff = std::chrono::milliseconds(400);
+        auto agent = make_openai_agent(server.base_url(), {}, options);
+
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        RunOptions run_options;
+        run_options.cancel_flag = cancel;
+
+        std::thread trigger([&]()
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                                cancel->store(true);
+                            });
+
+        const auto started = std::chrono::steady_clock::now();
+        std::vector<StreamChunk> chunks;
+        const AgentResult result = agent.runStream(
+            "user", "hi",
+            [&](const StreamChunk &chunk) { chunks.push_back(chunk); },
+            run_options);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        trigger.join();
+
+        CHECK_FALSE(result.ok());
+        CHECK(result.stop_reason == StopReason::Cancelled);
+        REQUIRE(result.error.has_value());
+        CHECK(result.error->code == ErrorCode::Cancelled);
+        CHECK(calls.load() == 1);
+        CHECK(elapsed < std::chrono::milliseconds(300));
+        CHECK(has_error_before_done(chunks));
+    }
+
     TEST_CASE("two agents running concurrently do not share stream state")
     {
         ScenarioServer server;
@@ -618,6 +747,7 @@ TEST_SUITE("adversarial tools and hooks")
         CHECK(result.tool_calls[0].result["error"].get<std::string>().find("unknown tool") !=
               std::string::npos);
         CHECK(has_chunk(chunks, StreamChunk::ERROR));
+        CHECK(has_single_terminal_done(chunks));
     }
 
     TEST_CASE("tool exceptions are captured and fed back to the model")
@@ -794,8 +924,140 @@ TEST_SUITE("adversarial tools and hooks")
         CHECK(result.error->code == ErrorCode::InternalError);
         CHECK(result.error->detail == "hook exploded");
         CHECK(server.request_count() == 0);
-        CHECK(has_chunk(chunks, StreamChunk::ERROR));
-        CHECK(has_chunk(chunks, StreamChunk::DONE));
+        CHECK(has_error_before_done(chunks));
+    }
+
+    TEST_CASE("re-entrant hooks mutating histories and hooks do not crash or corrupt state")
+    {
+        class ReEntrantHook : public AgentHook
+        {
+        public:
+            explicit ReEntrantHook(Agent *agent_ptr) : agent(agent_ptr) {}
+
+            void before_agent(const std::string &user_id, std::vector<nlohmann::json> &) override
+            {
+                agent->clearHistory(user_id);
+                agent->addHook(std::make_shared<RecordingHook>());
+            }
+
+            void before_model(const std::string &, nlohmann::json &,
+                              std::map<std::string, std::string> &) override
+            {
+                agent->addHook(std::make_shared<RecordingHook>());
+            }
+
+            ToolDecision before_tool(const std::string &, const ToolCall &,
+                                     nlohmann::json &) override
+            {
+                agent->clearAllHistories();
+                return ToolDecision::proceed();
+            }
+
+            void after_tool(const std::string &, const ToolInvocation &) override
+            {
+                agent->addHook(std::make_shared<RecordingHook>());
+            }
+
+            Agent *agent;
+        };
+
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   connection.write(http_response(
+                                       200,
+                                       openai_tool_stream("echo", R"({"text":"hi"})", "c1")));
+                                   return;
+                               }
+                               connection.write(http_response(200, openai_text_stream("done")));
+                           });
+        server.start();
+
+        auto agent = make_openai_agent(server.base_url(), {echo_tool()});
+        agent.addHook(std::make_shared<ReEntrantHook>(&agent));
+
+        const AgentResult result = agent.run("user", "go");
+        CHECK(result.ok());
+        CHECK(result.text == "done");
+    }
+
+    TEST_CASE("throwing stream callback during catch still repairs incomplete tool turn")
+    {
+        class ThrowAfterToolHook : public AgentHook
+        {
+        public:
+            void after_tool(const std::string &, const ToolInvocation &) override
+            {
+                throw std::runtime_error("after_tool failure");
+            }
+        };
+
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(
+                                   200,
+                                   openai_multi_tool_stream(
+                                       {{"echo", R"({"text":"one"})"},
+                                        {"echo", R"({"text":"two"})"}})));
+                           });
+        server.start();
+
+        auto agent = make_openai_agent(server.base_url(), {echo_tool()});
+        agent.addHook(std::make_shared<ThrowAfterToolHook>());
+
+        bool threw = false;
+        try
+        {
+            agent.runStream("user", "go",
+                            [&](const StreamChunk &chunk)
+                            {
+                                if (chunk.type == StreamChunk::ERROR)
+                                    throw std::runtime_error("callback exploded");
+                            });
+        }
+        catch (const std::runtime_error &)
+        {
+            threw = true;
+        }
+        CHECK(threw);
+
+        const auto history = agent.getHistory("user");
+        REQUIRE(history.is_array());
+        CHECK_FALSE(history.empty());
+        CHECK(history.back()["role"] == "user");
+        for (const auto &message : history)
+            CHECK(message.value("role", std::string{}) != "assistant");
+    }
+
+    TEST_CASE("after_model runs when max_total_tokens triggers UsageLimitReached")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(
+                                   200,
+                                   openai_text_stream(
+                                       "tick", "stop",
+                                       {{"prompt_tokens", 10},
+                                        {"completion_tokens", 10},
+                                        {"total_tokens", 20}})));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.usage_limits.max_total_tokens = 10;
+        auto agent = make_openai_agent(server.base_url(), {}, options);
+        auto hook = std::make_shared<RecordingHook>();
+        agent.addHook(hook);
+
+        const AgentResult result = agent.run("user", "hi");
+        CHECK_FALSE(result.ok());
+        CHECK(result.stop_reason == StopReason::UsageLimitReached);
+        CHECK(hook->after_model_calls == 1);
     }
 }
 
@@ -925,5 +1187,259 @@ TEST_SUITE("adversarial history and secrets")
         const AgentResult result = agent.run("user", "hi");
         CHECK(result.ok());
         CHECK(result.stop_reason == StopReason::StopCondition);
+    }
+
+    TEST_CASE("max_tool_calls budget enforces per-call limit and cleans partial batches")
+    {
+        // Budget of 1 allows 1 tool call + follow-up final answer.
+        {
+            ScenarioServer server;
+            std::atomic<int> calls{0};
+            server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                               {
+                                   if (calls.fetch_add(1) == 0)
+                                   {
+                                       connection.write(http_response(
+                                           200,
+                                           openai_tool_stream("echo", R"({"text":"one"})", "c1")));
+                                       return;
+                                   }
+                                   connection.write(http_response(200, openai_text_stream("done")));
+                               });
+            server.start();
+
+            AgentOptions options = fast_options(server.base_url() + "/v1");
+            options.usage_limits.max_tool_calls = 1;
+            auto agent = make_openai_agent(server.base_url(), {echo_tool()}, options);
+            const AgentResult result = agent.run("user", "go");
+            CHECK(result.ok());
+            CHECK(result.stop_reason == StopReason::Completed);
+            CHECK(result.tool_calls.size() == 1);
+        }
+
+        // Budget of 1 on a 3-tool batch stops after 1 execution and repairs history.
+        {
+            ScenarioServer server;
+            std::atomic<int> executions{0};
+            server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                               {
+                                   connection.write(http_response(
+                                       200,
+                                       openai_multi_tool_stream(
+                                           {{"echo", R"({"text":"1"})"},
+                                            {"echo", R"({"text":"2"})"},
+                                            {"echo", R"({"text":"3"})"}})));
+                               });
+            server.start();
+
+            auto counting = makeTool("echo", "Echo", make_schema({}),
+                                     [&](const nlohmann::json &args)
+                                     {
+                                         executions.fetch_add(1);
+                                         return args;
+                                     });
+            AgentOptions options = fast_options(server.base_url() + "/v1");
+            options.usage_limits.max_tool_calls = 1;
+            auto agent = make_openai_agent(server.base_url(), {counting}, options);
+
+            std::vector<StreamChunk> chunks;
+            const AgentResult result = agent.runStream(
+                "user", "go", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+
+            CHECK_FALSE(result.ok());
+            CHECK(result.stop_reason == StopReason::UsageLimitReached);
+            REQUIRE(result.error.has_value());
+            CHECK(result.error->code == ErrorCode::UsageLimitReached);
+            CHECK(executions.load() == 1);
+            CHECK(has_error_before_done(chunks));
+            CHECK(agent.getHistory("user").back()["role"] == "user");
+        }
+
+        // Budget of 0 allows text-only responses and blocks tool execution.
+        {
+            ScenarioServer server;
+            std::atomic<int> calls{0};
+            std::atomic<int> executions{0};
+            server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                               {
+                                   if (calls.fetch_add(1) == 0)
+                                   {
+                                       connection.write(http_response(200, openai_text_stream("text")));
+                                       return;
+                                   }
+                                   connection.write(http_response(
+                                       200,
+                                       openai_tool_stream("echo", R"({"text":"x"})", "c1")));
+                               });
+            server.start();
+
+            auto counting = makeTool("echo", "Echo", make_schema({}),
+                                     [&](const nlohmann::json &args)
+                                     {
+                                         executions.fetch_add(1);
+                                         return args;
+                                     });
+            AgentOptions options = fast_options(server.base_url() + "/v1");
+            options.usage_limits.max_tool_calls = 0;
+            auto agent = make_openai_agent(server.base_url(), {counting}, options);
+
+            const AgentResult text_only = agent.run("u1", "hi");
+            CHECK(text_only.ok());
+            CHECK(text_only.text == "text");
+
+            std::vector<StreamChunk> chunks;
+            const AgentResult blocked = agent.runStream(
+                "u2", "call", [&](const StreamChunk &chunk) { chunks.push_back(chunk); });
+            CHECK_FALSE(blocked.ok());
+            CHECK(blocked.stop_reason == StopReason::UsageLimitReached);
+            CHECK(executions.load() == 0);
+            CHECK(has_error_before_done(chunks));
+        }
+    }
+
+    TEST_CASE("RunOptions validation fails cleanly before mutating history or calling hooks")
+    {
+        class CountingHook : public AgentHook
+        {
+        public:
+            int before_agent_calls = 0;
+            void before_agent(const std::string &, std::vector<nlohmann::json> &) override
+            {
+                ++before_agent_calls;
+            }
+        };
+
+        ScenarioServer server;
+        server.start();
+
+        auto agent = make_openai_agent(server.base_url());
+        auto hook = std::make_shared<CountingHook>();
+        agent.addHook(hook);
+
+        for (const int bad_iter : {0, -2})
+        {
+            RunOptions run;
+            run.max_iterations = bad_iter;
+            std::vector<StreamChunk> chunks;
+            const AgentResult result = agent.runStream(
+                "user", "hi", [&](const StreamChunk &chunk) { chunks.push_back(chunk); }, run);
+            CHECK_FALSE(result.ok());
+            REQUIRE(result.error.has_value());
+            CHECK(result.error->code == ErrorCode::InvalidConfig);
+            CHECK(has_error_before_done(chunks));
+        }
+
+        RunOptions bad_timeout;
+        bad_timeout.read_timeout = std::chrono::milliseconds(0);
+        std::vector<StreamChunk> chunks;
+        const AgentResult timeout_result = agent.runStream(
+            "user", "hi",
+            [&](const StreamChunk &chunk) { chunks.push_back(chunk); }, bad_timeout);
+        CHECK_FALSE(timeout_result.ok());
+        REQUIRE(timeout_result.error.has_value());
+        CHECK(timeout_result.error->code == ErrorCode::InvalidConfig);
+        CHECK(has_error_before_done(chunks));
+
+        CHECK(agent.getHistory("user").empty());
+        CHECK(hook->before_agent_calls == 0);
+        CHECK(server.request_count() == 0);
+    }
+
+    TEST_CASE("RunOptions overrides extra_body, extra_headers, and read_timeout")
+    {
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   connection.write(http_response(200, openai_text_stream("ok")));
+                                   return;
+                               }
+                               connection.write(
+                                   "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                   "Connection: close\r\n\r\n");
+                               std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                           });
+        server.start();
+
+        AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.extra_body["override_me"] = "agent";
+        options.extra_headers["X-Override"] = "agent";
+        options.http.read_timeout = std::chrono::milliseconds(3000);
+        auto agent = make_openai_agent(server.base_url(), {}, options);
+
+        RunOptions first;
+        first.extra_body["override_me"] = "run";
+        first.extra_headers["X-Override"] = "run";
+        const AgentResult ok_res = agent.run("u1", "hi", first);
+        CHECK(ok_res.ok());
+        const auto req = server.request(0);
+        CHECK(nlohmann::json::parse(req.body)["override_me"] == "run");
+        CHECK(req.header("x-override") == "run");
+
+        RunOptions second;
+        second.read_timeout = std::chrono::milliseconds(60);
+        const AgentResult timed_out = agent.run("u2", "hi", second);
+        CHECK_FALSE(timed_out.ok());
+        REQUIRE(timed_out.error.has_value());
+        CHECK(timed_out.error->code == ErrorCode::Timeout);
+    }
+
+    TEST_CASE("HTTP-200 stream errors and throwing tools redact secrets and bound detail length")
+    {
+        const std::string huge_secret_text =
+            std::string("Authorization: Basic dXNlcjpwYXNz secret_token_abc ") +
+            std::string(5000, 'x');
+
+        ScenarioServer server;
+        std::atomic<int> calls{0};
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               if (calls.fetch_add(1) == 0)
+                               {
+                                   connection.write(http_response(
+                                       200,
+                                       sse({{"error",
+                                             {{"message", huge_secret_text},
+                                              {"code", "err"}}}}) +
+                                           sse_done()));
+                                   return;
+                               }
+                               if (calls.load() == 2)
+                               {
+                                   connection.write(http_response(
+                                       200, openai_tool_stream("boom", "{}", "c1")));
+                                   return;
+                               }
+                               connection.write(http_response(200, openai_text_stream("done")));
+                           });
+        server.start();
+
+        auto throwing = makeTool("boom", "Fails with secret", make_schema({}),
+                                 [&](const nlohmann::json &) -> nlohmann::json
+                                 { throw std::runtime_error(huge_secret_text); });
+        auto agent = make_openai_agent(server.base_url(), {throwing}, {}, "secret_token_abc");
+
+        std::vector<StreamChunk> err_chunks;
+        const AgentResult stream_err = agent.runStream(
+            "u1", "hi", [&](const StreamChunk &chunk) { err_chunks.push_back(chunk); });
+        CHECK_FALSE(stream_err.ok());
+        REQUIRE(stream_err.error.has_value());
+        CHECK(stream_err.error->message.find("secret_token_abc") == std::string::npos);
+        CHECK(stream_err.error->message.find("dXNlcjpwYXNz") == std::string::npos);
+        CHECK(stream_err.error->message.size() <= 4100);
+        CHECK(has_error_before_done(err_chunks));
+
+        std::vector<StreamChunk> tool_chunks;
+        const AgentResult tool_res = agent.runStream(
+            "u2", "hi", [&](const StreamChunk &chunk) { tool_chunks.push_back(chunk); });
+        CHECK(tool_res.ok());
+        REQUIRE(tool_res.tool_calls.size() == 1);
+        const std::string tool_err = tool_res.tool_calls[0].result["error"].get<std::string>();
+        CHECK(tool_err.find("secret_token_abc") == std::string::npos);
+        CHECK(tool_err.find("dXNlcjpwYXNz") == std::string::npos);
+        CHECK(tool_err.size() <= 4100);
+        CHECK(has_single_terminal_done(tool_chunks));
     }
 }

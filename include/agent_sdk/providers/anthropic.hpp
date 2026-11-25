@@ -76,18 +76,26 @@ inline nlohmann::json anthropic_tool_use_block(const nlohmann::json &tool_call)
         }
     }
 
+    std::string id = json_string_or(tool_call, "id");
+    if (id.empty())
+        id = "tool_call";
+
     return {
         {"type", "tool_use"},
-        {"id", tool_call.value("id", std::string{"tool_call"})},
-        {"name", function.value("name", std::string{})},
+        {"id", std::move(id)},
+        {"name", json_string_or(function, "name")},
         {"input", std::move(input)}};
 }
 
 inline nlohmann::json anthropic_tool_result_block(const nlohmann::json &message)
 {
+    std::string id = json_string_or(message, "tool_call_id");
+    if (id.empty())
+        id = "tool_call";
+
     return {
         {"type", "tool_result"},
-        {"tool_use_id", message.value("tool_call_id", std::string{"tool_call"})},
+        {"tool_use_id", std::move(id)},
         {"content", message_content_text(message)}};
 }
 
@@ -96,7 +104,7 @@ inline void append_anthropic_message(nlohmann::json &messages,
                                      nlohmann::json blocks)
 {
     if (messages.is_array() && !messages.empty() &&
-        messages.back().value("role", std::string{}) == role)
+        json_string_or(messages.back(), "role") == role)
     {
         auto &content = messages.back()["content"];
         if (content.is_string())
@@ -125,7 +133,7 @@ inline nlohmann::json anthropic_messages(const std::vector<nlohmann::json> &mess
         if (!message.is_object())
             continue;
 
-        const std::string role = message.value("role", std::string{});
+        const std::string role = json_string_or(message, "role");
         if (role == "system")
         {
             const std::string text = message_content_text(message);
@@ -197,9 +205,12 @@ inline nlohmann::json anthropic_tools(const nlohmann::json &tool_schemas)
         {
             const auto &function = schema["function"];
             nlohmann::json tool = {
-                {"name", function.value("name", std::string{})},
-                {"description", function.value("description", std::string{})},
-                {"input_schema", function.value("parameters", nlohmann::json{{"type", "object"}})}};
+                {"name", json_string_or(function, "name")},
+                {"description", json_string_or(function, "description")},
+                {"input_schema",
+                 function.contains("parameters") && !function["parameters"].is_null()
+                     ? function["parameters"]
+                     : nlohmann::json{{"type", "object"}}}};
             tools.push_back(std::move(tool));
         }
         else
@@ -317,9 +328,16 @@ public:
     ProviderTurn finish() override
     {
         parser_.flush();
-        for (auto &entry : tools_)
-            finalize_tool(entry.first);
-        tools_.clear();
+        while (!tools_.empty())
+            finalize_tool(tools_.begin()->first);
+        if (input_tokens_ > 0 || output_tokens_ > 0)
+        {
+            Usage usage;
+            usage.prompt_tokens = input_tokens_;
+            usage.completion_tokens = output_tokens_;
+            usage.total_tokens = input_tokens_ + output_tokens_;
+            turn_.usage = usage;
+        }
         return std::move(turn_);
     }
 
@@ -348,7 +366,10 @@ private:
             return;
         }
 
-        const std::string type = chunk.value("type", std::string{});
+        if (!chunk.is_object())
+            return;
+
+        const std::string type = json_string_or(chunk, "type");
 
         if (type == "error")
         {
@@ -356,8 +377,8 @@ private:
             error.code = ErrorCode::InvalidResponse;
             if (chunk.contains("error") && chunk["error"].is_object())
             {
-                error.message = chunk["error"].value("message", "Anthropic stream error");
-                error.detail = chunk["error"].value("type", std::string{});
+                error.message = json_string_or(chunk["error"], "message", "Anthropic stream error");
+                error.detail = json_string_or(chunk["error"], "type");
             }
             else
             {
@@ -373,7 +394,7 @@ private:
             {
                 const auto &message = chunk["message"];
                 if (message.contains("usage") && message["usage"].is_object())
-                    input_tokens_ = message["usage"].value("input_tokens", 0);
+                    input_tokens_ = json_int_or(message["usage"], "input_tokens", input_tokens_);
                 if (message.contains("model") && message["model"].is_string())
                     turn_.finish_reason.clear();
             }
@@ -382,29 +403,40 @@ private:
 
         if (type == "content_block_start")
         {
-            const std::size_t index = chunk.value("index", std::size_t{0});
+            const std::size_t index = json_size_or(chunk, "index", 0);
             if (!chunk.contains("content_block") || !chunk["content_block"].is_object())
                 return;
 
             const auto &block = chunk["content_block"];
-            const std::string block_type = block.value("type", std::string{});
+            const std::string block_type = json_string_or(block, "type");
 
             if (block_type == "tool_use")
             {
                 AccumulatedTool tool;
-                tool.id = block.value("id", std::string{"tool_call"});
-                tool.name = block.value("name", std::string{});
-                if (block.contains("input") && block["input"].is_object() &&
-                    !block["input"].empty())
+                tool.id = json_string_or(block, "id");
+                if (tool.id.empty())
+                    tool.id = "tool_call_" + std::to_string(index);
+                tool.name = json_string_or(block, "name");
+                if (block.contains("input") && !block["input"].is_null())
                 {
-                    tool.base_input = block["input"];
+                    if (!block["input"].is_object() || !block["input"].empty())
+                        tool.base_input = block["input"];
                 }
                 tools_[index] = std::move(tool);
             }
-            else if (block_type == "thinking" && block.contains("thinking") &&
-                     block["thinking"].is_string())
+            else if (block_type == "text")
             {
-                const std::string thinking = block["thinking"].get<std::string>();
+                const std::string text = json_string_or(block, "text");
+                if (!text.empty())
+                {
+                    turn_.text += text;
+                    if (callbacks_.on_text)
+                        callbacks_.on_text(text);
+                }
+            }
+            else if (block_type == "thinking")
+            {
+                const std::string thinking = json_string_or(block, "thinking");
                 if (!thinking.empty())
                 {
                     turn_.thinking += thinking;
@@ -417,17 +449,16 @@ private:
 
         if (type == "content_block_delta")
         {
-            const std::size_t index = chunk.value("index", std::size_t{0});
+            const std::size_t index = json_size_or(chunk, "index", 0);
             if (!chunk.contains("delta") || !chunk["delta"].is_object())
                 return;
 
             const auto &delta = chunk["delta"];
-            const std::string delta_type = delta.value("type", std::string{});
+            const std::string delta_type = json_string_or(delta, "type");
 
-            if (delta_type == "text_delta" && delta.contains("text") &&
-                delta["text"].is_string())
+            if (delta_type == "text_delta")
             {
-                const std::string text = delta["text"].get<std::string>();
+                const std::string text = json_string_or(delta, "text");
                 if (!text.empty())
                 {
                     turn_.text += text;
@@ -435,10 +466,9 @@ private:
                         callbacks_.on_text(text);
                 }
             }
-            else if (delta_type == "thinking_delta" && delta.contains("thinking") &&
-                     delta["thinking"].is_string())
+            else if (delta_type == "thinking_delta")
             {
-                const std::string thinking = delta["thinking"].get<std::string>();
+                const std::string thinking = json_string_or(delta, "thinking");
                 if (!thinking.empty())
                 {
                     turn_.thinking += thinking;
@@ -456,7 +486,7 @@ private:
 
         if (type == "content_block_stop")
         {
-            finalize_tool(chunk.value("index", std::size_t{0}));
+            finalize_tool(json_size_or(chunk, "index", 0));
             return;
         }
 
@@ -464,25 +494,17 @@ private:
         {
             if (chunk.contains("delta") && chunk["delta"].is_object())
             {
-                const auto &delta = chunk["delta"];
-                if (delta.contains("stop_reason") && delta["stop_reason"].is_string())
-                    turn_.finish_reason = delta["stop_reason"].get<std::string>();
+                const std::string stop_reason = json_string_or(chunk["delta"], "stop_reason");
+                if (!stop_reason.empty())
+                    turn_.finish_reason = stop_reason;
             }
             if (chunk.contains("usage") && chunk["usage"].is_object())
-                output_tokens_ = chunk["usage"].value("output_tokens", output_tokens_);
+                output_tokens_ = json_int_or(chunk["usage"], "output_tokens", output_tokens_);
             return;
         }
 
         if (type == "message_stop")
         {
-            if (input_tokens_ > 0 || output_tokens_ > 0)
-            {
-                Usage usage;
-                usage.prompt_tokens = input_tokens_;
-                usage.completion_tokens = output_tokens_;
-                usage.total_tokens = input_tokens_ + output_tokens_;
-                turn_.usage = usage;
-            }
             return;
         }
     }
@@ -493,28 +515,19 @@ private:
         if (it == tools_.end())
             return;
 
-        AccumulatedTool &tool = it->second;
+        AccumulatedTool tool = std::move(it->second);
+        tools_.erase(it);
         if (tool.name.empty())
-        {
-            tools_.erase(it);
             return;
-        }
-
-        nlohmann::json input = tool.base_input;
-        if (!tool.partial_json.empty())
-        {
-            std::string ignored;
-            nlohmann::json parsed;
-            if (parse_json_object(tool.partial_json, parsed, ignored))
-                input = std::move(parsed);
-        }
 
         ToolCall call;
-        call.id = tool.id;
-        call.name = tool.name;
-        call.arguments = input.dump();
+        call.id = std::move(tool.id);
+        call.name = std::move(tool.name);
+        if (!tool.partial_json.empty())
+            call.arguments = std::move(tool.partial_json);
+        else
+            call.arguments = tool.base_input.dump();
         turn_.tool_calls.push_back(std::move(call));
-        tools_.erase(it);
     }
 
     StreamCallbacks callbacks_;

@@ -6,6 +6,8 @@
 #pragma once
 
 #include <cctype>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -121,6 +123,85 @@ inline void merge_into(nlohmann::json &target, const nlohmann::json &overlay)
         return;
     }
     target = overlay;
+}
+
+inline std::string json_string_or(const nlohmann::json &object,
+                                  const char *key,
+                                  const std::string &fallback = {})
+{
+    if (!object.is_object())
+        return fallback;
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_string())
+        return fallback;
+    return it->get<std::string>();
+}
+
+inline int json_int_or(const nlohmann::json &object,
+                       const char *key,
+                       int fallback = 0)
+{
+    if (!object.is_object())
+        return fallback;
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_number_integer())
+        return fallback;
+
+    if (it->is_number_unsigned())
+    {
+        const auto value = it->get<std::uint64_t>();
+        if (value > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+            return fallback;
+        return static_cast<int>(value);
+    }
+
+    const auto value = it->get<std::int64_t>();
+    if (value < static_cast<std::int64_t>(std::numeric_limits<int>::min()) ||
+        value > static_cast<std::int64_t>(std::numeric_limits<int>::max()))
+    {
+        return fallback;
+    }
+    return static_cast<int>(value);
+}
+
+inline std::size_t json_size_or(const nlohmann::json &object,
+                                const char *key,
+                                std::size_t fallback = 0)
+{
+    if (!object.is_object())
+        return fallback;
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_number_integer())
+        return fallback;
+
+    if (it->is_number_unsigned())
+    {
+        const auto value = it->get<std::uint64_t>();
+        if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+            return fallback;
+        return static_cast<std::size_t>(value);
+    }
+
+    const auto value = it->get<std::int64_t>();
+    if (value < 0 ||
+        static_cast<std::uint64_t>(value) >
+            static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
+    {
+        return fallback;
+    }
+    return static_cast<std::size_t>(value);
+}
+
+inline bool json_bool_or(const nlohmann::json &object,
+                         const char *key,
+                         bool fallback = false)
+{
+    if (!object.is_object())
+        return fallback;
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_boolean())
+        return fallback;
+    return it->get<bool>();
 }
 
 } // namespace detail
