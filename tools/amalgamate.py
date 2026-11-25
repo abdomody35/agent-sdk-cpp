@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Amalgamate agent-sdk-cpp into single-file headers.
+
+Outputs:
+  single_include/agent_sdk.hpp             SDK code only; still requires
+                                           <nlohmann/json.hpp> and <httplib.h>.
+  single_include/agent_sdk_standalone.hpp  SDK code plus pinned copies of the
+                                           vendored dependencies.
+
+The script is deterministic and supports --check so CI can detect drift between
+the modular headers and the published single-file headers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+INCLUDE_DIR = ROOT / "include"
+UMBRELLA = INCLUDE_DIR / "agent_sdk" / "agent_sdk.hpp"
+OUTPUT_DIR = ROOT / "single_include"
+SDK_OUTPUT = OUTPUT_DIR / "agent_sdk.hpp"
+STANDALONE_OUTPUT = OUTPUT_DIR / "agent_sdk_standalone.hpp"
+
+# Pinned vendored dependencies, in the order they must appear.
+DEPENDENCIES = [
+    ("nlohmann/json.hpp", ROOT / "third_party" / "nlohmann" / "json.hpp"),
+    ("httplib.h", ROOT / "third_party" / "httplib.h"),
+]
+
+LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s+"(agent_sdk/[^"]+)"\s*$')
+SYSTEM_INCLUDE = re.compile(r"^\s*#\s*include\s*<([^>]+)>\s*$")
+PRAGMA_ONCE = re.compile(r"^\s*#\s*pragma\s+once\s*$")
+
+GENERATED_BANNER = """\
+/*
+ * agent-sdk-cpp - single-file distribution
+ * Copyright (c) 2025 Abdelrahman Mostafa <abdomody35@gmail.com>
+ * SPDX-License-Identifier: MIT
+ *
+ * GENERATED FILE - do not edit.
+ * Regenerate with: python3 tools/amalgamate.py
+ */
+"""
+
+
+@dataclass(frozen=True)
+class Header:
+    path: Path
+    name: str
+
+
+def resolve_local_includes(header: Header) -> list[Header]:
+    headers: list[Header] = []
+    for line in header.path.read_text(encoding="utf-8").splitlines():
+        match = LOCAL_INCLUDE.match(line)
+        if not match:
+            continue
+        relative = match.group(1)
+        path = INCLUDE_DIR / relative
+        if not path.exists():
+            raise SystemExit(f"{header.name}: unresolved local include {relative!r}")
+        headers.append(Header(path=path, name=relative))
+    return headers
+
+
+def collect_headers() -> list[Header]:
+    """Return the transitive include graph in dependency-first order."""
+
+    ordered: list[Header] = []
+    state: dict[Path, str] = {}
+
+    def visit(header: Header) -> None:
+        current = state.get(header.path)
+        if current == "visited":
+            return
+        if current == "visiting":
+            raise SystemExit(f"include cycle detected at {header.name}")
+
+        state[header.path] = "visiting"
+        for dependency in resolve_local_includes(header):
+            visit(dependency)
+        state[header.path] = "visited"
+        ordered.append(header)
+
+    visit(Header(path=UMBRELLA, name="agent_sdk/agent_sdk.hpp"))
+    return ordered
+
+
+def strip_local_includes(text: str) -> str:
+    kept: list[str] = []
+    for line in text.splitlines():
+        if PRAGMA_ONCE.match(line):
+            continue
+        if LOCAL_INCLUDE.match(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip("\n")
+
+
+def strip_license_blocks(text: str) -> str:
+    """Keep a single license banner at the top of the amalgamated file."""
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith("/*"):
+        return text
+
+    end = 0
+    while end < len(lines) and "*/" not in lines[end]:
+        end += 1
+    if end >= len(lines):
+        return text
+
+    closing = lines[end]
+    if closing.strip() != "*/":
+        return text
+
+    return "\n".join(lines[end + 1:]).lstrip("\n")
+
+
+def embed_dependencies() -> str:
+    chunks: list[str] = []
+    for expected_name, path in DEPENDENCIES:
+        if not path.exists():
+            raise SystemExit(f"missing vendored dependency: {path}")
+        body = path.read_text(encoding="utf-8")
+        chunks.append(
+            f"/* ---- begin vendored {expected_name} ---- */\n"
+            f"{body.rstrip()}\n"
+            f"/* ---- end vendored {expected_name} ---- */"
+        )
+    return "\n\n".join(chunks)
+
+
+def build_sdk_only(headers: list[Header]) -> str:
+    parts: list[str] = [GENERATED_BANNER.rstrip(), "#pragma once", ""]
+    parts.append("#ifndef AGENT_SDK_SINGLE_HEADER_HPP")
+    parts.append("#define AGENT_SDK_SINGLE_HEADER_HPP")
+    parts.append("")
+    parts.append("#ifndef AGENT_SDK_AMALGAMATED")
+    parts.append("#define AGENT_SDK_AMALGAMATED 1")
+    parts.append("#endif")
+    parts.append("")
+
+    for header in headers:
+        body = strip_license_blocks(strip_local_includes(header.path.read_text(encoding="utf-8")))
+        parts.append(f"// ---------------------------------------------------------------------------")
+        parts.append(f"// {header.name}")
+        parts.append(f"// ---------------------------------------------------------------------------")
+        parts.append(body)
+        parts.append("")
+
+    parts.append("#endif // AGENT_SDK_SINGLE_HEADER_HPP")
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def build_standalone(headers: list[Header]) -> str:
+    parts: list[str] = [GENERATED_BANNER.rstrip(), "#pragma once", ""]
+    parts.append("#ifndef AGENT_SDK_SINGLE_HEADER_STANDALONE_HPP")
+    parts.append("#define AGENT_SDK_SINGLE_HEADER_STANDALONE_HPP")
+    parts.append("")
+    parts.append("#ifndef AGENT_SDK_AMALGAMATED")
+    parts.append("#define AGENT_SDK_AMALGAMATED 1")
+    parts.append("#endif")
+    parts.append("#ifndef AGENT_SDK_STANDALONE")
+    parts.append("#define AGENT_SDK_STANDALONE 1")
+    parts.append("#endif")
+    parts.append("")
+    parts.append(
+        "/* This header embeds pinned, MIT-licensed copies of nlohmann/json\n"
+        " * and cpp-httplib. No external include path is required. */"
+    )
+    parts.append("")
+
+    embedded = False
+    for header in headers:
+        text = header.path.read_text(encoding="utf-8")
+        body_lines: list[str] = []
+        for line in strip_license_blocks(strip_local_includes(text)).splitlines():
+            match = SYSTEM_INCLUDE.match(line)
+            if match and match.group(1) in {name for name, _ in DEPENDENCIES}:
+                if not embedded:
+                    body_lines.append(embed_dependencies())
+                    embedded = True
+                # A dependency that appears again is already guarded in-place.
+                continue
+            body_lines.append(line)
+
+        parts.append(f"// ---------------------------------------------------------------------------")
+        parts.append(f"// {header.name}")
+        parts.append(f"// ---------------------------------------------------------------------------")
+        parts.append("\n".join(body_lines))
+        parts.append("")
+
+    if not embedded:
+        raise SystemExit("no dependency include was found to embed")
+
+    parts.append("#endif // AGENT_SDK_SINGLE_HEADER_STANDALONE_HPP")
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def write_or_check(path: Path, content: str, check: bool) -> bool:
+    if check:
+        if not path.exists():
+            print(f"missing generated header: {path.relative_to(ROOT)}", file=sys.stderr)
+            return False
+        existing = path.read_text(encoding="utf-8")
+        if existing != content:
+            print(f"out of date: {path.relative_to(ROOT)}", file=sys.stderr)
+            return False
+        return True
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    print(f"wrote {path.relative_to(ROOT)}")
+    return True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="verify the generated headers are current instead of writing them",
+    )
+    args = parser.parse_args()
+
+    headers = collect_headers()
+    sdk = build_sdk_only(headers)
+    standalone = build_standalone(headers)
+
+    ok = write_or_check(SDK_OUTPUT, sdk, args.check)
+    ok = write_or_check(STANDALONE_OUTPUT, standalone, args.check) and ok
+
+    if args.check and ok:
+        print("single-file headers are up to date")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
