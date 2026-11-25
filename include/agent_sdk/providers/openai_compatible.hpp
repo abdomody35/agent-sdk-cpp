@@ -1,0 +1,306 @@
+/*
+ * agent-sdk-cpp - A modern C++17 library for building tool-using LLM agents
+ * Copyright (c) 2025 Abdelrahman Mostafa <abdomody35@gmail.com>
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "agent_sdk/detail/json_utils.hpp"
+#include "agent_sdk/detail/provider_utils.hpp"
+#include "agent_sdk/detail/sse.hpp"
+#include "agent_sdk/detail/url.hpp"
+#include "agent_sdk/logging.hpp"
+#include "agent_sdk/provider.hpp"
+
+namespace agent_sdk
+{
+namespace detail
+{
+
+inline std::string openai_endpoint(const std::string &base_url)
+{
+    const std::string base = trim_trailing_slash(base_url);
+    if (base.size() >= 17 && base.compare(base.size() - 17, 17, "/chat/completions") == 0)
+        return base;
+    return join_url(base, "chat/completions");
+}
+
+class OpenAiCompatibleAdapter : public ProviderAdapter
+{
+public:
+    OpenAiCompatibleAdapter(LlmProvider kind,
+                            std::string model,
+                            std::string api_key,
+                            std::string base_url)
+        : kind_(kind),
+          model_(std::move(model)),
+          api_key_(std::move(api_key)),
+          base_url_(std::move(base_url))
+    {
+    }
+
+    LlmProvider kind() const override { return kind_; }
+
+    ProviderRequest build_request(const std::vector<nlohmann::json> &messages,
+                                  const nlohmann::json &tool_schemas,
+                                  const AgentOptions &options,
+                                  const RunOptions &run_options) const override
+    {
+        ProviderRequest request;
+        request.url = openai_endpoint(base_url_);
+
+        nlohmann::json body = nlohmann::json::object();
+        body["model"] = model_;
+        body["messages"] = messages;
+        body["stream"] = true;
+
+        if (!tool_schemas.empty() || options.include_tools_when_empty)
+            body["tools"] = tool_schemas;
+
+        apply_model_settings(body, options.model);
+        apply_extra_body(body, options.extra_body);
+        apply_extra_body(body, run_options.extra_body);
+
+        request.body = std::move(body);
+        request.headers["Content-Type"] = "application/json";
+        if (!api_key_.empty())
+            request.headers["Authorization"] = "Bearer " + api_key_;
+
+        apply_extra_headers(request.headers, options.extra_headers);
+        apply_extra_headers(request.headers, run_options.extra_headers);
+
+        return request;
+    }
+
+    std::unique_ptr<StreamDecoder> create_decoder(
+        const StreamCallbacks &callbacks) const override;
+
+private:
+    LlmProvider kind_;
+    std::string model_;
+    std::string api_key_;
+    std::string base_url_;
+};
+
+class OpenAiStreamDecoder : public StreamDecoder
+{
+public:
+    explicit OpenAiStreamDecoder(StreamCallbacks callbacks)
+        : callbacks_(std::move(callbacks)),
+          parser_([this](const std::string &payload) { handle_payload(payload); })
+    {
+    }
+
+    void feed(const char *data, std::size_t size) override
+    {
+        parser_.feed(data, size);
+    }
+
+    ProviderTurn finish() override
+    {
+        parser_.flush();
+        finalize_tools();
+        return std::move(turn_);
+    }
+
+private:
+    struct AccumulatedTool
+    {
+        std::string id;
+        std::string name;
+        std::string arguments;
+    };
+
+    void handle_payload(const std::string &payload)
+    {
+        if (payload == "[DONE]")
+            return;
+
+        nlohmann::json chunk;
+        try
+        {
+            chunk = nlohmann::json::parse(payload);
+        }
+        catch (const std::exception &e)
+        {
+            logf(LogLevel::Warning, "ignoring malformed stream chunk: {}", e.what());
+            return;
+        }
+
+        if (chunk.contains("error"))
+        {
+            set_error(chunk["error"]);
+            return;
+        }
+
+        if (chunk.contains("usage") && chunk["usage"].is_object())
+            parse_usage(chunk["usage"]);
+
+        if (!chunk.contains("choices") || !chunk["choices"].is_array() ||
+            chunk["choices"].empty())
+        {
+            return;
+        }
+
+        const auto &choice = chunk["choices"][0];
+
+        if (choice.contains("delta") && choice["delta"].is_object())
+            handle_delta(choice["delta"]);
+
+        if (choice.contains("finish_reason") && !choice["finish_reason"].is_null() &&
+            choice["finish_reason"].is_string())
+        {
+            turn_.finish_reason = choice["finish_reason"].get<std::string>();
+            if (turn_.finish_reason == "error")
+            {
+                Error error;
+                error.code = ErrorCode::InvalidResponse;
+                error.message = "provider returned finish_reason=error";
+                turn_.error = std::move(error);
+            }
+        }
+    }
+
+    void handle_delta(const nlohmann::json &delta)
+    {
+        if (delta.contains("content") && delta["content"].is_string())
+        {
+            const std::string text = delta["content"].get<std::string>();
+            if (!text.empty())
+            {
+                turn_.text += text;
+                if (callbacks_.on_text)
+                    callbacks_.on_text(text);
+            }
+        }
+
+        if (delta.contains("reasoning") && delta["reasoning"].is_string())
+        {
+            const std::string thinking = delta["reasoning"].get<std::string>();
+            if (!thinking.empty())
+            {
+                turn_.thinking += thinking;
+                if (callbacks_.on_thinking)
+                    callbacks_.on_thinking(thinking);
+            }
+        }
+
+        if (delta.contains("reasoning_content") && delta["reasoning_content"].is_string())
+        {
+            const std::string thinking = delta["reasoning_content"].get<std::string>();
+            if (!thinking.empty())
+            {
+                turn_.thinking += thinking;
+                if (callbacks_.on_thinking)
+                    callbacks_.on_thinking(thinking);
+            }
+        }
+
+        if (delta.contains("tool_calls") && delta["tool_calls"].is_array())
+        {
+            for (const auto &tool_delta : delta["tool_calls"])
+            {
+                const std::size_t index = tool_delta.value("index", std::size_t{0});
+                auto &accumulated = tools_[index];
+
+                if (tool_delta.contains("id") && tool_delta["id"].is_string())
+                    accumulated.id = tool_delta["id"].get<std::string>();
+
+                if (tool_delta.contains("function") && tool_delta["function"].is_object())
+                {
+                    const auto &function = tool_delta["function"];
+                    if (function.contains("name") && function["name"].is_string())
+                        accumulated.name += function["name"].get<std::string>();
+                    if (function.contains("arguments") && function["arguments"].is_string())
+                        accumulated.arguments += function["arguments"].get<std::string>();
+                }
+            }
+        }
+    }
+
+    void parse_usage(const nlohmann::json &usage)
+    {
+        Usage parsed;
+        parsed.prompt_tokens = usage.value("prompt_tokens", usage.value("input_tokens", 0));
+        parsed.completion_tokens = usage.value("completion_tokens", usage.value("output_tokens", 0));
+        parsed.total_tokens = usage.value("total_tokens", 0);
+        if (parsed.total_tokens == 0)
+            parsed.total_tokens = parsed.prompt_tokens + parsed.completion_tokens;
+        turn_.usage = parsed;
+    }
+
+    void set_error(const nlohmann::json &error_value)
+    {
+        Error error;
+        error.code = ErrorCode::InvalidResponse;
+        if (error_value.is_string())
+        {
+            error.message = error_value.get<std::string>();
+        }
+        else if (error_value.is_object())
+        {
+            error.message = error_value.value("message", "provider stream error");
+            if (error_value.contains("code"))
+            {
+                if (error_value["code"].is_number_integer())
+                {
+                    error.http_status = error_value["code"].get<int>();
+                    if (error.http_status == 429)
+                    {
+                        error.code = ErrorCode::RateLimited;
+                        error.retryable = true;
+                    }
+                }
+                else if (error_value["code"].is_string())
+                {
+                    error.detail = error_value["code"].get<std::string>();
+                }
+            }
+        }
+        else
+        {
+            error.message = "provider stream error";
+        }
+        turn_.error = std::move(error);
+    }
+
+    void finalize_tools()
+    {
+        for (auto &entry : tools_)
+        {
+            AccumulatedTool &tool = entry.second;
+            if (tool.name.empty())
+                continue;
+
+            ToolCall call;
+            call.id = tool.id.empty() ? "call_" + std::to_string(entry.first) : tool.id;
+            call.name = std::move(tool.name);
+            call.arguments = tool.arguments.empty() ? "{}" : std::move(tool.arguments);
+            turn_.tool_calls.push_back(std::move(call));
+        }
+        tools_.clear();
+    }
+
+    StreamCallbacks callbacks_;
+    SseParser parser_;
+    ProviderTurn turn_;
+    std::map<std::size_t, AccumulatedTool> tools_;
+};
+
+inline std::unique_ptr<StreamDecoder> OpenAiCompatibleAdapter::create_decoder(
+    const StreamCallbacks &callbacks) const
+{
+    return std::make_unique<OpenAiStreamDecoder>(callbacks);
+}
+
+} // namespace detail
+} // namespace agent_sdk

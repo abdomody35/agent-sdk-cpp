@@ -1,0 +1,267 @@
+/*
+ * agent-sdk-cpp - A modern C++17 library for building tool-using LLM agents
+ * Copyright (c) 2025 Abdelrahman Mostafa <abdomody35@gmail.com>
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "agent_sdk/detail/json_utils.hpp"
+#include "agent_sdk/detail/line_buffer.hpp"
+#include "agent_sdk/detail/provider_utils.hpp"
+#include "agent_sdk/detail/think_tag.hpp"
+#include "agent_sdk/detail/url.hpp"
+#include "agent_sdk/logging.hpp"
+#include "agent_sdk/provider.hpp"
+
+namespace agent_sdk
+{
+namespace detail
+{
+
+inline std::string ollama_endpoint(const std::string &base_url)
+{
+    const std::string base = trim_trailing_slash(base_url);
+    if (base.size() >= 9 && base.compare(base.size() - 9, 9, "/api/chat") == 0)
+        return base;
+    return join_url(base, "api/chat");
+}
+
+class OllamaAdapter : public ProviderAdapter
+{
+public:
+    OllamaAdapter(std::string model,
+                  std::string api_key,
+                  std::string base_url)
+        : model_(std::move(model)),
+          api_key_(std::move(api_key)),
+          base_url_(std::move(base_url))
+    {
+    }
+
+    LlmProvider kind() const override { return LlmProvider::OLLAMA; }
+
+    ProviderRequest build_request(const std::vector<nlohmann::json> &messages,
+                                  const nlohmann::json &tool_schemas,
+                                  const AgentOptions &options,
+                                  const RunOptions &run_options) const override
+    {
+        ProviderRequest request;
+        request.url = ollama_endpoint(base_url_);
+
+        nlohmann::json body = nlohmann::json::object();
+        body["model"] = model_;
+        body["messages"] = messages;
+        body["stream"] = true;
+
+        if (!tool_schemas.empty() || options.include_tools_when_empty)
+            body["tools"] = tool_schemas;
+
+        if (options.model.temperature)
+            body["options"]["temperature"] = *options.model.temperature;
+        if (options.model.top_p)
+            body["options"]["top_p"] = *options.model.top_p;
+        if (options.model.max_tokens)
+            body["options"]["num_predict"] = *options.model.max_tokens;
+        if (options.model.stop.size() > 0)
+            body["options"]["stop"] = options.model.stop;
+        if (options.model.enable_thinking)
+            body["think"] = *options.model.enable_thinking;
+
+        apply_extra_body(body, options.extra_body);
+        apply_extra_body(body, run_options.extra_body);
+
+        request.body = std::move(body);
+        request.headers["Content-Type"] = "application/json";
+        if (!api_key_.empty())
+            request.headers["Authorization"] = "Bearer " + api_key_;
+
+        apply_extra_headers(request.headers, options.extra_headers);
+        apply_extra_headers(request.headers, run_options.extra_headers);
+
+        return request;
+    }
+
+    std::unique_ptr<StreamDecoder> create_decoder(
+        const StreamCallbacks &callbacks) const override;
+
+private:
+    std::string model_;
+    std::string api_key_;
+    std::string base_url_;
+};
+
+class OllamaStreamDecoder : public StreamDecoder
+{
+public:
+    explicit OllamaStreamDecoder(StreamCallbacks callbacks)
+        : callbacks_(std::move(callbacks))
+    {
+    }
+
+    void feed(const char *data, std::size_t size) override
+    {
+        lines_.feed(data, size, [this](const std::string &line) { handle_line(line); });
+    }
+
+    ProviderTurn finish() override
+    {
+        lines_.flush([this](const std::string &line) { handle_line(line); });
+        splitter_.flush([this](const std::string &text, bool thinking)
+                        {
+                            emit_text(text, thinking);
+                        });
+        return std::move(turn_);
+    }
+
+private:
+    void emit_text(const std::string &text, bool thinking)
+    {
+        if (text.empty())
+            return;
+
+        if (thinking)
+        {
+            turn_.thinking += text;
+            if (callbacks_.on_thinking)
+                callbacks_.on_thinking(text);
+        }
+        else
+        {
+            turn_.text += text;
+            if (callbacks_.on_text)
+                callbacks_.on_text(text);
+        }
+    }
+
+    void handle_line(const std::string &line)
+    {
+        if (trim_copy(line).empty())
+            return;
+
+        nlohmann::json chunk;
+        try
+        {
+            chunk = nlohmann::json::parse(line);
+        }
+        catch (const std::exception &e)
+        {
+            logf(LogLevel::Warning, "ignoring malformed Ollama stream line: {}", e.what());
+            return;
+        }
+
+        if (chunk.contains("error"))
+        {
+            Error error;
+            error.code = ErrorCode::InvalidResponse;
+            if (chunk["error"].is_string())
+                error.message = chunk["error"].get<std::string>();
+            else
+                error.message = "Ollama stream error";
+            turn_.error = std::move(error);
+            return;
+        }
+
+        if (chunk.contains("message") && chunk["message"].is_object())
+        {
+            const auto &message = chunk["message"];
+
+            if (message.contains("content") && message["content"].is_string())
+            {
+                splitter_.feed(message["content"].get<std::string>(),
+                               [this](const std::string &text, bool thinking)
+                               {
+                                   emit_text(text, thinking);
+                               });
+            }
+
+            if (message.contains("thinking") && message["thinking"].is_string())
+            {
+                const std::string thinking = message["thinking"].get<std::string>();
+                if (!thinking.empty())
+                {
+                    turn_.thinking += thinking;
+                    if (callbacks_.on_thinking)
+                        callbacks_.on_thinking(thinking);
+                }
+            }
+
+            if (message.contains("tool_calls") && message["tool_calls"].is_array())
+            {
+                for (const auto &tool_call : message["tool_calls"])
+                {
+                    if (!tool_call.is_object() || !tool_call.contains("function"))
+                        continue;
+
+                    const auto &function = tool_call["function"];
+                    if (!function.is_object() || !function.contains("name") ||
+                        !function["name"].is_string())
+                    {
+                        continue;
+                    }
+
+                    ToolCall call;
+                    call.name = function["name"].get<std::string>();
+                    if (call.name.empty())
+                        continue;
+
+                    call.id = tool_call.value("id", std::string{});
+                    if (call.id.empty())
+                    {
+                        call.id = "ollama_" + call.name + "_" +
+                                  std::to_string(turn_.tool_calls.size());
+                    }
+
+                    if (function.contains("arguments"))
+                    {
+                        const auto &arguments = function["arguments"];
+                        if (arguments.is_string())
+                            call.arguments = arguments.get<std::string>();
+                        else if (arguments.is_object() || arguments.is_array())
+                            call.arguments = arguments.dump();
+                    }
+                    if (call.arguments.empty())
+                        call.arguments = "{}";
+
+                    turn_.tool_calls.push_back(std::move(call));
+                }
+            }
+        }
+
+        if (chunk.value("done", false))
+        {
+            if (chunk.contains("done_reason") && chunk["done_reason"].is_string())
+                turn_.finish_reason = chunk["done_reason"].get<std::string>();
+            if (turn_.finish_reason.empty())
+                turn_.finish_reason = "stop";
+
+            Usage usage;
+            usage.prompt_tokens = chunk.value("prompt_eval_count", 0);
+            usage.completion_tokens = chunk.value("eval_count", 0);
+            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+            if (usage.total_tokens > 0)
+                turn_.usage = usage;
+        }
+    }
+
+    StreamCallbacks callbacks_;
+    LineBuffer lines_;
+    ThinkTagSplitter splitter_;
+    ProviderTurn turn_;
+};
+
+inline std::unique_ptr<StreamDecoder> OllamaAdapter::create_decoder(
+    const StreamCallbacks &callbacks) const
+{
+    return std::make_unique<OllamaStreamDecoder>(callbacks);
+}
+
+} // namespace detail
+} // namespace agent_sdk

@@ -1,0 +1,51 @@
+/*
+ * agent-sdk-cpp - A modern C++17 library for building tool-using LLM agents
+ * Copyright (c) 2025 Abdelrahman Mostafa <abdomody35@gmail.com>
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <map>
+#include <string>
+
+#include <nlohmann/json.hpp>
+
+#include "agent_sdk/options.hpp"
+
+namespace agent_sdk
+{
+namespace detail
+{
+
+inline void apply_model_settings(nlohmann::json &body, const ModelSettings &settings)
+{
+    if (settings.temperature)
+        body["temperature"] = *settings.temperature;
+    if (settings.top_p)
+        body["top_p"] = *settings.top_p;
+    if (settings.max_tokens)
+        body["max_tokens"] = *settings.max_tokens;
+    if (!settings.stop.empty())
+        body["stop"] = settings.stop;
+    if (settings.tool_choice)
+        body["tool_choice"] = *settings.tool_choice;
+    if (settings.enable_thinking)
+        body["enable_thinking"] = *settings.enable_thinking;
+}
+
+inline void apply_extra_body(nlohmann::json &body,
+                             const std::map<std::string, nlohmann::json> &extra)
+{
+    for (const auto &entry : extra)
+        body[entry.first] = entry.second;
+}
+
+inline void apply_extra_headers(std::map<std::string, std::string> &headers,
+                                const std::map<std::string, std::string> &extra)
+{
+    for (const auto &entry : extra)
+        headers[entry.first] = entry.second;
+}
+
+} // namespace detail
+} // namespace agent_sdk

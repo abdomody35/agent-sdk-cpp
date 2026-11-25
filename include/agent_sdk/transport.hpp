@@ -1,0 +1,370 @@
+/*
+ * agent-sdk-cpp - A modern C++17 library for building tool-using LLM agents
+ * Copyright (c) 2025 Abdelrahman Mostafa <abdomody35@gmail.com>
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include "agent_sdk/detail/line_buffer.hpp"
+#include "agent_sdk/detail/url.hpp"
+#include "agent_sdk/logging.hpp"
+#include "agent_sdk/options.hpp"
+
+namespace agent_sdk
+{
+
+struct HttpRequest
+{
+    std::string method = "POST";
+    std::string url;
+    std::map<std::string, std::string> headers;
+    std::string body;
+    std::string content_type = "application/json";
+};
+
+struct HttpResponse
+{
+    int status = 0;
+    std::map<std::string, std::string> headers;
+    std::string body;
+    std::string error;
+    bool transport_ok = false;
+    bool timed_out = false;
+
+    bool ok() const { return transport_ok && status >= 200 && status < 300; }
+};
+
+class HttpTransport
+{
+public:
+    virtual ~HttpTransport() = default;
+
+    virtual HttpResponse send(const HttpRequest &request, const HttpOptions &options) = 0;
+
+    /// Stream the response body. Returns true only for a 2xx response.
+    virtual bool stream(const HttpRequest &request,
+                        const HttpOptions &options,
+                        const std::function<bool(const char *, std::size_t)> &on_data,
+                        HttpResponse &out) = 0;
+};
+
+namespace detail
+{
+
+inline httplib::Headers to_httplib_headers(const std::map<std::string, std::string> &headers)
+{
+    httplib::Headers result;
+    for (const auto &entry : headers)
+    {
+        result.emplace(entry.first, entry.second);
+    }
+    return result;
+}
+
+// `httplib::Client` and `httplib::SSLClient` expose the same timeout API, so the
+// shared part is configured once and TLS-specific settings stay in their overload.
+template <typename ClientT>
+inline void configure_timeouts(ClientT &client, const HttpOptions &options)
+{
+    client.set_connection_timeout(options.connect_timeout.count() / 1000,
+                                  (options.connect_timeout.count() % 1000) * 1000);
+    client.set_read_timeout(options.read_timeout.count() / 1000,
+                            (options.read_timeout.count() % 1000) * 1000);
+    client.set_write_timeout(options.write_timeout.count() / 1000,
+                             (options.write_timeout.count() % 1000) * 1000);
+    client.set_follow_location(options.follow_redirects);
+}
+
+inline void configure_client(httplib::Client &client, const HttpOptions &options)
+{
+    configure_timeouts(client, options);
+}
+
+inline void configure_client(httplib::SSLClient &client, const HttpOptions &options)
+{
+    configure_timeouts(client, options);
+    client.enable_server_certificate_verification(options.verify_ssl);
+    if (!options.ca_cert_path.empty())
+        client.set_ca_cert_path(options.ca_cert_path);
+}inline HttpResponse make_transport_error(const std::string &message, bool timed_out = false)
+{
+    HttpResponse response;
+    response.error = message;
+    response.transport_ok = false;
+    response.timed_out = timed_out;
+    return response;
+}
+
+/// A read that ran past the read timeout is reported as an HTTP read error by
+/// cpp-httplib; classify it as a timeout so callers can react to it.
+inline bool looks_like_timeout(httplib::Error error,
+                               std::chrono::milliseconds elapsed,
+                               const HttpOptions &options)
+{
+    return error == httplib::Error::ConnectionTimeout ||
+           (error == httplib::Error::Read && elapsed >= options.read_timeout);
+}
+
+inline HttpResponse transport_failure(httplib::Error error,
+                                      std::chrono::milliseconds elapsed,
+                                      const HttpOptions &options)
+{
+    return make_transport_error(httplib::to_string(error),
+                                looks_like_timeout(error, elapsed, options));
+}
+
+template <typename ClientT>
+HttpResponse perform_send(ClientT &client,
+                          const HttpRequest &request,
+                          const ParsedUrl &parsed,
+                          const HttpOptions &options)
+{
+    const auto started = std::chrono::steady_clock::now();
+    const auto headers = to_httplib_headers(request.headers);
+
+    auto result = request.method == "GET"
+                      ? client.Get(parsed.path, headers)
+                      : client.Post(parsed.path, headers, request.body, request.content_type);
+
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+
+    HttpResponse response;
+    if (!result)
+    {
+        response = transport_failure(result.error(), elapsed, options);
+        return response;
+    }
+
+    response.transport_ok = true;
+    response.status = result->status;
+    response.body = result->body;
+    for (const auto &header : result->headers)
+        response.headers[header.first] = header.second;
+    return response;
+}
+
+template <typename ClientT>
+bool perform_stream(ClientT &client,
+                    const HttpRequest &request,
+                    const ParsedUrl &parsed,
+                    const HttpOptions &options,
+                    const std::function<bool(const char *, std::size_t)> &on_data,
+                    HttpResponse &out)
+{
+    const auto started = std::chrono::steady_clock::now();
+    const auto headers = to_httplib_headers(request.headers);
+
+    std::string captured;
+    auto receiver = [&](const char *data, std::size_t size) -> bool
+    {
+        constexpr std::size_t kCaptureLimit = 64 * 1024;
+        if (captured.size() < kCaptureLimit)
+        {
+            const std::size_t remaining = kCaptureLimit - captured.size();
+            captured.append(data, std::min(size, remaining));
+        }
+        return on_data(data, size);
+    };
+
+    auto result = client.Post(parsed.path, headers, request.body, request.content_type, receiver);
+
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started);
+
+    out.body = std::move(captured);
+    if (!result)
+    {
+        out.transport_ok = false;
+        const HttpResponse failure = transport_failure(result.error(), elapsed, options);
+        out.error = failure.error;
+        out.timed_out = failure.timed_out;
+        return false;
+    }
+
+    out.transport_ok = true;
+    out.status = result->status;
+    for (const auto &header : result->headers)
+        out.headers[header.first] = header.second;
+    return out.ok();
+}
+
+} // namespace detail
+
+class HttplibTransport : public HttpTransport
+{
+public:
+    HttpResponse send(const HttpRequest &request, const HttpOptions &options) override
+    {
+        detail::ParsedUrl parsed;
+        std::string parse_error;
+        if (!detail::parse_url(request.url, parsed, &parse_error))
+        {
+            return detail::make_transport_error("invalid URL: " + parse_error);
+        }
+
+        if (parsed.secure)
+        {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+            httplib::SSLClient client(parsed.host, parsed.port_number);
+            detail::configure_client(client, options);
+            return detail::perform_send(client, request, parsed, options);
+#else
+            return detail::make_transport_error(
+                "HTTPS support is not compiled in; define CPPHTTPLIB_OPENSSL_SUPPORT");
+#endif
+        }
+
+        httplib::Client client(parsed.host, parsed.port_number);
+        detail::configure_client(client, options);
+        return detail::perform_send(client, request, parsed, options);
+    }
+
+    bool stream(const HttpRequest &request,
+                const HttpOptions &options,
+                const std::function<bool(const char *, std::size_t)> &on_data,
+                HttpResponse &out) override
+    {
+        out = HttpResponse{};
+
+        detail::ParsedUrl parsed;
+        std::string parse_error;
+        if (!detail::parse_url(request.url, parsed, &parse_error))
+        {
+            out.error = "invalid URL: " + parse_error;
+            return false;
+        }
+
+        if (parsed.secure)
+        {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+            httplib::SSLClient client(parsed.host, parsed.port_number);
+            detail::configure_client(client, options);
+            return detail::perform_stream(client, request, parsed, options, on_data, out);
+#else
+            out.error = "HTTPS support is not compiled in; define CPPHTTPLIB_OPENSSL_SUPPORT";
+            return false;
+#endif
+        }
+
+        httplib::Client client(parsed.host, parsed.port_number);
+        detail::configure_client(client, options);
+        return detail::perform_stream(client, request, parsed, options, on_data, out);
+    }
+};
+
+/**
+ * Backward-compatible convenience HTTP client.
+ *
+ * Prefer `HttpTransport` for new code: it exposes status codes, response
+ * headers and transport errors without losing detail.
+ */
+class HttpClient
+{
+public:
+    explicit HttpClient(HttpOptions options = HttpOptions{})
+        : options_(std::move(options)), transport_(std::make_unique<HttplibTransport>())
+    {
+    }
+
+    std::optional<nlohmann::json> get(const std::string &url,
+                                      const std::map<std::string, std::string> &headers = {})
+    {
+        HttpRequest request;
+        request.method = "GET";
+        request.url = url;
+        request.headers = headers;
+        return parse_json_response(transport_->send(request, options_));
+    }
+
+    std::optional<nlohmann::json> post(const std::string &url,
+                                       const nlohmann::json &body,
+                                       const std::map<std::string, std::string> &headers = {})
+    {
+        HttpRequest request;
+        request.method = "POST";
+        request.url = url;
+        request.headers = headers;
+        request.body = body.dump();
+        return parse_json_response(transport_->send(request, options_));
+    }
+
+    bool postStream(const std::string &url,
+                    const nlohmann::json &body,
+                    const std::map<std::string, std::string> &headers,
+                    std::function<void(const std::string &)> on_chunk)
+    {
+        HttpRequest request;
+        request.method = "POST";
+        request.url = url;
+        request.headers = headers;
+        request.body = body.dump();
+
+        detail::LineBuffer lines;
+        HttpResponse response;
+        const bool ok = transport_->stream(
+            request, options_,
+            [&](const char *data, std::size_t size)
+            {
+                lines.feed(data, size, [&](const std::string &line)
+                           {
+                               if (!line.empty())
+                                   on_chunk(line);
+                           });
+                return true;
+            },
+            response);
+
+        lines.flush([&](const std::string &line)
+                    {
+                        if (!line.empty())
+                            on_chunk(line);
+                    });
+
+        if (!ok)
+        {
+            logf(LogLevel::Error, "streaming request to {} failed: {}", url, response.error);
+        }
+        return ok;
+    }
+
+    std::string urlEncode(const std::string &value) const
+    {
+        return detail::url_encode(value);
+    }
+
+private:
+    std::optional<nlohmann::json> parse_json_response(const HttpResponse &response)
+    {
+        if (!response.ok())
+        {
+            logf(LogLevel::Error, "HTTP request failed (status {}): {}", response.status, response.error);
+            return std::nullopt;
+        }
+
+        try
+        {
+            return nlohmann::json::parse(response.body);
+        }
+        catch (const std::exception &e)
+        {
+            logf(LogLevel::Error, "failed to parse JSON response: {}", e.what());
+            return std::nullopt;
+        }
+    }
+
+    HttpOptions options_;
+    std::unique_ptr<HttpTransport> transport_;
+};
+
+} // namespace agent_sdk

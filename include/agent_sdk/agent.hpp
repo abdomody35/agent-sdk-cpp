@@ -1,0 +1,1358 @@
+/*
+ * agent-sdk-cpp - A modern C++17 library for building tool-using LLM agents
+ * Copyright (c) 2025 Abdelrahman Mostafa <abdomody35@gmail.com>
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "agent_sdk/detail/json_utils.hpp"
+#include "agent_sdk/detail/redaction.hpp"
+#include "agent_sdk/error.hpp"
+#include "agent_sdk/history.hpp"
+#include "agent_sdk/hooks.hpp"
+#include "agent_sdk/logging.hpp"
+#include "agent_sdk/options.hpp"
+#include "agent_sdk/provider.hpp"
+#include "agent_sdk/providers/factory.hpp"
+#include "agent_sdk/tool.hpp"
+#include "agent_sdk/transport.hpp"
+#include "agent_sdk/types.hpp"
+
+namespace agent_sdk
+{
+
+namespace detail
+{
+
+inline nlohmann::json error_to_json(const Error &error)
+{
+    nlohmann::json data = {
+        {"message", error.message},
+        {"code", to_string(error.code)}};
+
+    if (!error.detail.empty())
+        data["detail"] = error.detail;
+    if (error.http_status != 0)
+        data["http_status"] = error.http_status;
+    if (!error.tool_signature.empty())
+        data["tool_signature"] = error.tool_signature;
+    if (error.retryable)
+        data["retryable"] = true;
+
+    return data;
+}
+
+inline StopReason stop_reason_for(ErrorCode code)
+{
+    switch (code)
+    {
+    case ErrorCode::MaxIterationsReached:
+        return StopReason::MaxIterations;
+    case ErrorCode::LoopDetected:
+        return StopReason::LoopDetected;
+    case ErrorCode::UsageLimitReached:
+        return StopReason::UsageLimitReached;
+    case ErrorCode::Cancelled:
+        return StopReason::Cancelled;
+    default:
+        return StopReason::Error;
+    }
+}
+
+inline Error cancelled_error()
+{
+    Error error;
+    error.code = ErrorCode::Cancelled;
+    error.message = "Run cancelled";
+    return error;
+}
+
+inline std::string extract_error_detail(const std::string &body)
+{
+    if (body.empty())
+        return {};
+
+    try
+    {
+        const nlohmann::json parsed = nlohmann::json::parse(body);
+        if (parsed.is_object())
+        {
+            if (parsed.contains("error"))
+            {
+                const auto &error = parsed["error"];
+                if (error.is_string())
+                    return error.get<std::string>();
+                if (error.is_object() && error.contains("message") && error["message"].is_string())
+                    return error["message"].get<std::string>();
+            }
+            if (parsed.contains("message") && parsed["message"].is_string())
+                return parsed["message"].get<std::string>();
+            if (parsed.contains("detail") && parsed["detail"].is_string())
+                return parsed["detail"].get<std::string>();
+        }
+    }
+    catch (const std::exception &)
+    {
+        // Fall through to a bounded raw body.
+    }
+
+    constexpr std::size_t kLimit = 4096;
+    return body.size() <= kLimit ? body : body.substr(0, kLimit) + "...";
+}
+
+inline Error map_transport_error(const HttpResponse &response)
+{
+    Error error;
+
+    if (!response.transport_ok)
+    {
+        error.code = response.timed_out ? ErrorCode::Timeout : ErrorCode::NetworkError;
+        error.message = response.timed_out ? "Request timed out" : "Network error";
+        error.detail = response.error;
+        error.retryable = true;
+        return error;
+    }
+
+    error.http_status = response.status;
+    error.detail = redact_secrets(extract_error_detail(response.body));
+
+    if (response.status == 401 || response.status == 403)
+    {
+        error.code = ErrorCode::AuthError;
+        error.message = "Authentication failed";
+        error.retryable = false;
+    }
+    else if (response.status == 429)
+    {
+        error.code = ErrorCode::RateLimited;
+        error.message = "Rate limit exceeded";
+        error.retryable = true;
+    }
+    else if (response.status >= 500)
+    {
+        error.code = ErrorCode::ServerError;
+        error.message = "Server error";
+        error.retryable = true;
+    }
+    else
+    {
+        error.code = ErrorCode::HttpError;
+        error.message = "HTTP request failed";
+        error.retryable = false;
+    }
+
+    return error;
+}
+
+inline std::string tool_signature(const std::vector<ToolCall> &calls)
+{
+    std::string signature;
+    for (const auto &call : calls)
+    {
+        signature += call.name;
+        signature += ':';
+
+        nlohmann::json arguments;
+        std::string parse_error;
+        if (parse_json_object(call.arguments, arguments, parse_error))
+            signature += canonical_dump(arguments);
+        else
+            signature += call.arguments;
+
+        signature += '|';
+    }
+    return signature;
+}
+
+inline nlohmann::json assistant_tool_message(const std::string &text,
+                                             const std::vector<ToolCall> &calls,
+                                             bool ollama_wire_format)
+{
+    nlohmann::json message = {{"role", "assistant"}};
+    message["content"] = text.empty() ? nlohmann::json(nullptr) : nlohmann::json(text);
+
+    nlohmann::json tool_calls = nlohmann::json::array();
+    for (const auto &call : calls)
+    {
+        nlohmann::json entry = {
+            {"type", "function"},
+            {"function",
+             {{"name", call.name},
+              {"arguments", call.arguments.empty() ? "{}" : call.arguments}}}};
+
+        if (ollama_wire_format)
+        {
+            nlohmann::json parsed;
+            std::string parse_error;
+            if (parse_json_object(call.arguments, parsed, parse_error))
+                entry["function"]["arguments"] = std::move(parsed);
+            else
+                entry["function"]["arguments"] = nlohmann::json::object();
+        }
+
+        if (!call.id.empty())
+            entry["id"] = call.id;
+
+        tool_calls.push_back(std::move(entry));
+    }
+
+    message["tool_calls"] = std::move(tool_calls);
+    return message;
+}
+
+inline nlohmann::json tool_result_message(const std::string &tool_call_id,
+                                          const nlohmann::json &result)
+{
+    nlohmann::json message = {
+        {"role", "tool"},
+        {"content", json_to_string(result)}};
+    if (!tool_call_id.empty())
+        message["tool_call_id"] = tool_call_id;
+    return message;
+}
+
+inline LlmProvider parse_provider(const std::string &value)
+{
+    std::string normalized;
+    normalized.reserve(value.size());
+    for (const char c : value)
+    {
+        if (c == '-' || c == ' ')
+            normalized.push_back('_');
+        else
+            normalized.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+
+    if (normalized == "ollama")
+        return LlmProvider::OLLAMA;
+    if (normalized == "openrouter")
+        return LlmProvider::OPENROUTER;
+    if (normalized == "openai_compatible" || normalized == "openai" ||
+        normalized == "unsloth" || normalized == "vllm" || normalized == "llamacpp")
+    {
+        return LlmProvider::OPENAI_COMPATIBLE;
+    }
+    if (normalized == "anthropic" || normalized == "claude")
+        return LlmProvider::ANTHROPIC;
+
+    throw std::invalid_argument("unknown provider '" + value + "'");
+}
+
+inline AgentOptions options_from_json(const nlohmann::json &config)
+{
+    AgentOptions options;
+
+    if (config.contains("max_iterations"))
+        options.max_iterations = config["max_iterations"].get<int>();
+    if (config.contains("detect_repeated_tool_calls"))
+        options.loop_detection.enabled = config["detect_repeated_tool_calls"].get<bool>();
+    if (config.contains("max_repeated_tool_calls"))
+        options.loop_detection.max_repeats = config["max_repeated_tool_calls"].get<int>();
+
+    if (config.contains("connect_timeout_ms"))
+        options.http.connect_timeout = std::chrono::milliseconds(config["connect_timeout_ms"].get<long long>());
+    if (config.contains("read_timeout_ms"))
+        options.http.read_timeout = std::chrono::milliseconds(config["read_timeout_ms"].get<long long>());
+    if (config.contains("write_timeout_ms"))
+        options.http.write_timeout = std::chrono::milliseconds(config["write_timeout_ms"].get<long long>());
+    if (config.contains("verify_ssl"))
+        options.http.verify_ssl = config["verify_ssl"].get<bool>();
+    if (config.contains("ca_cert_path"))
+        options.http.ca_cert_path = config["ca_cert_path"].get<std::string>();
+    if (config.contains("follow_redirects"))
+        options.http.follow_redirects = config["follow_redirects"].get<bool>();
+
+    if (config.contains("max_history_messages"))
+        options.history.max_messages = config["max_history_messages"].get<std::size_t>();
+
+    if (config.contains("max_retries"))
+        options.retry.max_retries = config["max_retries"].get<int>();
+    if (config.contains("retry_initial_backoff_ms"))
+        options.retry.initial_backoff = std::chrono::milliseconds(config["retry_initial_backoff_ms"].get<long long>());
+    if (config.contains("retry_backoff_multiplier"))
+        options.retry.backoff_multiplier = config["retry_backoff_multiplier"].get<double>();
+    if (config.contains("retry_max_backoff_ms"))
+        options.retry.max_backoff = std::chrono::milliseconds(config["retry_max_backoff_ms"].get<long long>());
+
+    if (config.contains("max_total_tokens"))
+        options.usage_limits.max_total_tokens = config["max_total_tokens"].get<int>();
+    if (config.contains("max_tool_calls"))
+        options.usage_limits.max_tool_calls = config["max_tool_calls"].get<int>();
+
+    if (config.contains("temperature"))
+        options.model.temperature = config["temperature"].get<double>();
+    if (config.contains("top_p"))
+        options.model.top_p = config["top_p"].get<double>();
+    if (config.contains("max_tokens"))
+        options.model.max_tokens = config["max_tokens"].get<int>();
+    if (config.contains("stop"))
+        options.model.stop = config["stop"].get<std::vector<std::string>>();
+    if (config.contains("tool_choice"))
+        options.model.tool_choice = config["tool_choice"].get<std::string>();
+    if (config.contains("enable_thinking"))
+        options.model.enable_thinking = config["enable_thinking"].get<bool>();
+
+    if (config.contains("base_url"))
+        options.base_url = config["base_url"].get<std::string>();
+    if (config.contains("include_tools_when_empty"))
+        options.include_tools_when_empty = config["include_tools_when_empty"].get<bool>();
+
+    if (config.contains("extra_body"))
+    {
+        if (!config["extra_body"].is_object())
+            throw std::invalid_argument("'extra_body' must be a JSON object");
+        for (auto it = config["extra_body"].begin(); it != config["extra_body"].end(); ++it)
+            options.extra_body[it.key()] = it.value();
+    }
+
+    if (config.contains("extra_headers"))
+    {
+        if (!config["extra_headers"].is_object())
+            throw std::invalid_argument("'extra_headers' must be a JSON object");
+        for (auto it = config["extra_headers"].begin(); it != config["extra_headers"].end(); ++it)
+        {
+            if (!it.value().is_string())
+                throw std::invalid_argument("'extra_headers' values must be strings");
+            options.extra_headers[it.key()] = it.value().get<std::string>();
+        }
+    }
+
+    return options;
+}
+
+inline std::string env_api_key(LlmProvider provider)
+{
+    const char *name = nullptr;
+    switch (provider)
+    {
+    case LlmProvider::OPENROUTER:
+        name = "OPENROUTER_API_KEY";
+        break;
+    case LlmProvider::ANTHROPIC:
+        name = "ANTHROPIC_API_KEY";
+        break;
+    case LlmProvider::OPENAI_COMPATIBLE:
+        name = "OPENAI_API_KEY";
+        break;
+    case LlmProvider::OLLAMA:
+        return {};
+    }
+
+    const char *value = name ? std::getenv(name) : nullptr;
+    return value ? std::string(value) : std::string{};
+}
+
+} // namespace detail
+
+class Agent
+{
+public:
+    class Builder;
+
+    using LlmProvider = agent_sdk::LlmProvider;
+    using StreamChunk = agent_sdk::StreamChunk;
+    using StreamCallback = std::function<void(const StreamChunk &)>;
+
+    Agent(LlmProvider provider,
+          std::string model,
+          std::string system_prompt,
+          std::vector<std::shared_ptr<Tool>> tools,
+          std::string api_key = "");
+
+    Agent(LlmProvider provider,
+          std::string model,
+          std::string system_prompt,
+          std::vector<std::shared_ptr<Tool>> tools,
+          AgentOptions options,
+          std::string api_key = "");
+
+    Agent(const nlohmann::json &config, std::vector<std::shared_ptr<Tool>> tools);
+
+    ~Agent();
+
+    Agent(Agent &&) noexcept;
+    Agent &operator=(Agent &&) noexcept;
+    Agent(const Agent &) = delete;
+    Agent &operator=(const Agent &) = delete;
+
+    nlohmann::json processMessage(const std::string &user_id, const std::string &message);
+
+    void processMessageStream(const std::string &user_id,
+                              const std::string &message,
+                              StreamCallback callback);
+
+    AgentResult run(const std::string &user_id,
+                    const std::string &message,
+                    RunOptions run_options = RunOptions{});
+
+    AgentResult runStream(const std::string &user_id,
+                          const std::string &message,
+                          StreamCallback callback,
+                          RunOptions run_options = RunOptions{});
+
+    void clearHistory(const std::string &user_id);
+    void clearAllHistories();
+    nlohmann::json getHistory(const std::string &user_id) const;
+    void setHistory(const std::string &user_id, const nlohmann::json &messages);
+
+    void addHook(std::shared_ptr<AgentHook> hook);
+
+    /// Process-wide log sink. Equivalent to `agent_sdk::set_logger`.
+    static void setLogger(LogCallback callback)
+    {
+        agent_sdk::set_logger(std::move(callback));
+    }
+
+    /// Process-wide log threshold. Equivalent to `agent_sdk::set_log_level`.
+    static void setLogLevel(LogLevel level)
+    {
+        agent_sdk::set_log_level(level);
+    }
+
+    LlmProvider provider() const;
+    const AgentOptions &options() const;
+
+private:
+    class AgentImpl;
+    std::unique_ptr<AgentImpl> pImpl;
+};
+
+class Agent::Builder
+{
+public:
+    Builder &provider(LlmProvider provider)
+    {
+        provider_ = provider;
+        return *this;
+    }
+
+    Builder &model(std::string model)
+    {
+        model_ = std::move(model);
+        return *this;
+    }
+
+    Builder &systemPrompt(std::string system_prompt)
+    {
+        system_prompt_ = std::move(system_prompt);
+        return *this;
+    }
+
+    Builder &tools(std::vector<std::shared_ptr<Tool>> tools)
+    {
+        tools_ = std::move(tools);
+        return *this;
+    }
+
+    Builder &apiKey(std::string api_key)
+    {
+        api_key_ = std::move(api_key);
+        return *this;
+    }
+
+    Builder &options(AgentOptions options)
+    {
+        options_ = std::move(options);
+        return *this;
+    }
+
+    Builder &baseUrl(std::string base_url)
+    {
+        options_.base_url = std::move(base_url);
+        return *this;
+    }
+
+    Builder &maxIterations(int max_iterations)
+    {
+        options_.max_iterations = max_iterations;
+        return *this;
+    }
+
+    Agent build()
+    {
+        return Agent(provider_,
+                     std::move(model_),
+                     std::move(system_prompt_),
+                     std::move(tools_),
+                     std::move(options_),
+                     std::move(api_key_));
+    }
+
+private:
+    LlmProvider provider_ = LlmProvider::OLLAMA;
+    std::string model_;
+    std::string system_prompt_;
+    std::vector<std::shared_ptr<Tool>> tools_;
+    std::string api_key_;
+    AgentOptions options_;
+};
+
+class Agent::AgentImpl
+{
+    friend class Agent;
+
+public:
+    AgentImpl(LlmProvider provider,
+              std::string model,
+              std::string system_prompt,
+              std::vector<std::shared_ptr<Tool>> tools,
+              AgentOptions options,
+              std::string api_key)
+        : provider_(provider),
+          model_(std::move(model)),
+          system_prompt_(std::move(system_prompt)),
+          api_key_(std::move(api_key)),
+          options_(std::move(options))
+    {
+        if (model_.empty())
+            throw std::invalid_argument("model must not be empty");
+        if (options_.max_iterations < 1)
+            throw std::invalid_argument("max_iterations must be at least 1");
+        if (options_.loop_detection.max_repeats < 1)
+            throw std::invalid_argument("max_repeats must be at least 1");
+
+        if (provider == LlmProvider::ANTHROPIC && options_.model.enable_thinking &&
+            *options_.model.enable_thinking &&
+            options_.model.max_tokens.value_or(4096) <= 1024)
+        {
+            throw std::invalid_argument(
+                "max_tokens must be greater than 1024 when enable_thinking is enabled "
+                "for Anthropic");
+        }
+
+        tools_.add_all(tools);
+        tool_schemas_ = tools_.schemas();
+
+        if (!api_key_.empty())
+            detail::register_secret(api_key_);
+
+        adapter_ = detail::make_provider(provider_, model_, api_key_, options_.base_url);
+        transport_ = std::make_unique<HttplibTransport>();
+    }
+
+    AgentResult execute(const std::string &user_id,
+                        const std::string &message,
+                        const StreamCallback *callback,
+                        const RunOptions &run_options)
+    {
+        // Serialize runs of the same agent; hooks may re-enter history access.
+        std::lock_guard<std::recursive_mutex> run_lock(mutex_);
+
+        AgentResult result;
+        bool done_emitted = false;
+
+        auto emit = [&](StreamChunk::Type type, nlohmann::json data)
+        {
+            if (callback && *callback)
+                (*callback)(StreamChunk{type, std::move(data)});
+        };
+
+        auto emit_done = [&]()
+        {
+            if (!done_emitted)
+            {
+                done_emitted = true;
+                emit(StreamChunk::DONE, nlohmann::json::object());
+            }
+        };
+
+        auto emit_error = [&](const Error &error)
+        {
+            emit(StreamChunk::ERROR, detail::error_to_json(error));
+        };
+
+        auto fail = [&](const Error &error)
+        {
+            result.stop_reason = detail::stop_reason_for(error.code);
+            result.error = error;
+            emit_error(error);
+        };
+
+        auto &history = histories_[user_id];
+
+        try
+        {
+            if (history.empty() && !system_prompt_.empty())
+            {
+                history.push_back({{"role", "system"}, {"content", system_prompt_}});
+            }
+            history.push_back({{"role", "user"}, {"content", message}});
+
+            for (auto &hook : hooks_)
+                hook->before_agent(user_id, history);
+
+            const int max_iterations =
+                run_options.max_iterations >= 0 ? run_options.max_iterations
+                                                : options_.max_iterations;
+            if (max_iterations < 1)
+                throw std::invalid_argument("max_iterations must be at least 1");
+
+            const bool loop_detection = options_.loop_detection.enabled;
+            const int max_repeats = options_.loop_detection.max_repeats;
+
+            std::string last_signature;
+            int repeated_signature_count = 0;
+            int executed_tool_calls = 0;
+            int iteration = 0;
+            Usage aggregate_usage;
+            bool have_usage = false;
+            bool abort = false;
+
+            for (;;)
+            {
+                if (is_cancelled(run_options))
+                {
+                    fail(detail::cancelled_error());
+                    break;
+                }
+
+                if (iteration >= max_iterations)
+                {
+                    Error error;
+                    error.code = ErrorCode::MaxIterationsReached;
+                    error.message = "Agent reached maximum iterations.";
+                    error.detail = "max_iterations=" + std::to_string(max_iterations);
+                    fail(error);
+                    break;
+                }
+
+                if (options_.usage_limits.max_total_tokens && have_usage &&
+                    aggregate_usage.total_tokens >= *options_.usage_limits.max_total_tokens)
+                {
+                    Error error;
+                    error.code = ErrorCode::UsageLimitReached;
+                    error.message = "Token usage limit reached";
+                    error.detail = "total_tokens=" + std::to_string(aggregate_usage.total_tokens);
+                    fail(error);
+                    break;
+                }
+
+                if (options_.usage_limits.max_tool_calls &&
+                    executed_tool_calls >= *options_.usage_limits.max_tool_calls)
+                {
+                    Error error;
+                    error.code = ErrorCode::UsageLimitReached;
+                    error.message = "Tool call limit reached";
+                    error.detail = "tool_calls=" + std::to_string(executed_tool_calls);
+                    fail(error);
+                    break;
+                }
+
+                detail::trim_history(history, options_.history.max_messages);
+
+                ProviderRequest provider_request =
+                    adapter_->build_request(history, tool_schemas_, options_, run_options);
+
+                for (auto &hook : hooks_)
+                    hook->before_model(user_id, provider_request.body, provider_request.headers);
+
+                HttpRequest http_request;
+                http_request.method = "POST";
+                http_request.url = provider_request.url;
+                http_request.headers = provider_request.headers;
+                http_request.body = provider_request.body.dump();
+                http_request.content_type = "application/json";
+
+                ProviderTurn turn;
+                Error stream_error;
+                if (!stream_turn(http_request, run_options, callback, turn, stream_error))
+                {
+                    fail(stream_error);
+                    break;
+                }
+
+                ++iteration;
+                result.iterations = iteration;
+                result.text += turn.text;
+                result.thinking += turn.thinking;
+                if (!turn.finish_reason.empty())
+                    result.finish_reason = turn.finish_reason;
+
+                if (turn.usage)
+                {
+                    aggregate_usage.add(*turn.usage);
+                    have_usage = true;
+                    result.usage = aggregate_usage;
+                    emit(StreamChunk::USAGE, turn.usage->to_json());
+
+                    if (options_.usage_limits.max_total_tokens &&
+                        aggregate_usage.total_tokens >= *options_.usage_limits.max_total_tokens)
+                    {
+                        Error error;
+                        error.code = ErrorCode::UsageLimitReached;
+                        error.message = "Token usage limit reached";
+                        error.detail = "total_tokens=" + std::to_string(aggregate_usage.total_tokens);
+                        fail(error);
+                        break;
+                    }
+                }
+
+                for (auto &hook : hooks_)
+                {
+                    hook->after_model(user_id, turn.text, turn.thinking,
+                                      turn.tool_calls, turn.usage);
+                }
+
+                if (turn.tool_calls.empty())
+                {
+                    if (!turn.text.empty())
+                        history.push_back({{"role", "assistant"}, {"content", turn.text}});
+
+                    if (stop_condition_met(result, iteration, aggregate_usage, have_usage))
+                        result.stop_reason = StopReason::StopCondition;
+                    else
+                        result.stop_reason = StopReason::Completed;
+                    break;
+                }
+
+                const std::string signature = detail::tool_signature(turn.tool_calls);
+                if (loop_detection)
+                {
+                    if (signature == last_signature)
+                    {
+                        ++repeated_signature_count;
+                    }
+                    else
+                    {
+                        last_signature = signature;
+                        repeated_signature_count = 1;
+                    }
+
+                    if (repeated_signature_count >= max_repeats)
+                    {
+                        Error error;
+                        error.code = ErrorCode::LoopDetected;
+                        error.message = "Repeated tool call detected";
+                        error.detail = "The model issued the same tool call batch repeatedly.";
+                        error.tool_signature = signature;
+                        fail(error);
+                        break;
+                    }
+                }
+
+                history.push_back(detail::assistant_tool_message(
+                    turn.text, turn.tool_calls, provider_ == LlmProvider::OLLAMA));
+
+                bool terminal_success = false;
+
+                for (const auto &call : turn.tool_calls)
+                {
+                    if (is_cancelled(run_options))
+                    {
+                        fail(detail::cancelled_error());
+                        abort = true;
+                        break;
+                    }
+
+                    ToolInvocation invocation;
+                    invocation.id = call.id;
+                    invocation.name = call.name;
+
+                    nlohmann::json arguments;
+                    std::string parse_error;
+                    if (!detail::parse_json_object(call.arguments, arguments, parse_error))
+                    {
+                        Error error;
+                        error.code = ErrorCode::InvalidToolArguments;
+                        error.message = "Invalid tool arguments for '" + call.name + "'";
+                        error.detail = parse_error;
+                        error.tool_signature = call.name;
+                        emit_error(error);
+
+                        const nlohmann::json result_json = {
+                            {"ok", false},
+                            {"error", "invalid arguments: " + parse_error}};
+                        history.push_back(detail::tool_result_message(call.id, result_json));
+
+                        invocation.arguments = nlohmann::json::object();
+                        invocation.result = result_json;
+                        invocation.success = false;
+                        result.tool_calls.push_back(std::move(invocation));
+                        ++executed_tool_calls;
+                        continue;
+                    }
+
+                    invocation.arguments = arguments;
+
+                    std::string block_message;
+                    for (auto &hook : hooks_)
+                    {
+                        ToolDecision decision = hook->before_tool(user_id, call, arguments);
+                        if (!decision.allow)
+                        {
+                            block_message = decision.block_message.empty()
+                                                ? "Tool call blocked by hook"
+                                                : decision.block_message;
+                            break;
+                        }
+                        if (decision.arguments)
+                            arguments = *decision.arguments;
+                    }
+
+                    if (!block_message.empty())
+                    {
+                        Error error;
+                        error.code = ErrorCode::ToolExecutionError;
+                        error.message = "Tool call blocked: " + call.name;
+                        error.detail = block_message;
+                        error.tool_signature = call.name;
+                        emit_error(error);
+
+                        const nlohmann::json result_json = {
+                            {"ok", false},
+                            {"error", block_message}};
+                        history.push_back(detail::tool_result_message(call.id, result_json));
+
+                        invocation.arguments = arguments;
+                        invocation.result = result_json;
+                        invocation.success = false;
+                        result.tool_calls.push_back(std::move(invocation));
+                        ++executed_tool_calls;
+                        continue;
+                    }
+
+                    invocation.arguments = arguments;
+
+                    emit(StreamChunk::TOOL_CALL,
+                         {{"tool_name", call.name},
+                          {"arguments", arguments},
+                          {"tool_call_id", call.id}});
+
+                    const auto started = std::chrono::steady_clock::now();
+                    nlohmann::json tool_result;
+                    bool success = true;
+                    std::shared_ptr<Tool> tool = tools_.find(call.name);
+
+                    if (!tool)
+                    {
+                        success = false;
+                        tool_result = {
+                            {"ok", false},
+                            {"error", "unknown tool: " + call.name}};
+
+                        Error error;
+                        error.code = ErrorCode::UnknownTool;
+                        error.message = "Unknown tool: " + call.name;
+                        error.tool_signature = call.name;
+                        emit_error(error);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            tool_result = tool->execute(arguments);
+                        }
+                        catch (const std::exception &e)
+                        {
+                            success = false;
+                            tool_result = {{"ok", false}, {"error", e.what()}};
+
+                            Error error;
+                            error.code = ErrorCode::ToolExecutionError;
+                            error.message = "Tool '" + call.name + "' failed";
+                            error.detail = e.what();
+                            error.tool_signature = call.name;
+                            emit_error(error);
+                        }
+                        catch (...)
+                        {
+                            success = false;
+                            tool_result = {
+                                {"ok", false},
+                                {"error", "tool threw an unknown exception"}};
+
+                            Error error;
+                            error.code = ErrorCode::ToolExecutionError;
+                            error.message = "Tool '" + call.name + "' failed";
+                            error.detail = "unknown exception";
+                            error.tool_signature = call.name;
+                            emit_error(error);
+                        }
+                    }
+
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - started);
+
+                    invocation.duration_ms = elapsed.count();
+                    invocation.result = tool_result;
+                    invocation.success = success;
+
+                    bool terminal = false;
+                    if (success && tool)
+                        terminal = tool->isTerminalResult(tool_result);
+                    invocation.terminal = terminal;
+
+                    emit(StreamChunk::TOOL_RESULT,
+                         {{"tool_name", call.name},
+                          {"result", tool_result},
+                          {"tool_call_id", call.id},
+                          {"success", success},
+                          {"terminal", terminal}});
+
+                    history.push_back(detail::tool_result_message(call.id, tool_result));
+
+                    for (auto &hook : hooks_)
+                        hook->after_tool(user_id, invocation);
+
+                    result.tool_calls.push_back(std::move(invocation));
+                    ++executed_tool_calls;
+
+                    if (terminal)
+                        terminal_success = true;
+                }
+
+                if (abort)
+                    break;
+
+                if (terminal_success)
+                {
+                    result.stop_reason = StopReason::TerminalTool;
+                    break;
+                }
+
+                if (stop_condition_met(result, iteration, aggregate_usage, have_usage))
+                {
+                    result.stop_reason = StopReason::StopCondition;
+                    break;
+                }
+            }
+        }
+        catch (const std::exception &e)
+        {
+            Error error;
+            error.code = ErrorCode::InternalError;
+            error.message = "An internal error occurred.";
+            error.detail = e.what();
+            fail(error);
+        }
+        catch (...)
+        {
+            Error error;
+            error.code = ErrorCode::InternalError;
+            error.message = "An internal error occurred.";
+            error.detail = "unknown exception";
+            fail(error);
+        }
+
+        detail::drop_incomplete_tool_turn(history);
+
+        emit_done();
+
+        for (auto &hook : hooks_)
+        {
+            try
+            {
+                hook->after_agent(user_id, result);
+            }
+            catch (const std::exception &e)
+            {
+                logf(LogLevel::Warning, "after_agent hook threw: {}", e.what());
+            }
+            catch (...)
+            {
+                logf(LogLevel::Warning, "after_agent hook threw an unknown exception");
+            }
+        }
+
+        return result;
+    }
+
+    bool is_cancelled(const RunOptions &run_options) const
+    {
+        return run_options.cancel_flag && run_options.cancel_flag->load();
+    }
+
+    bool stream_turn(const HttpRequest &request,
+                     const RunOptions &run_options,
+                     const StreamCallback *callback,
+                     ProviderTurn &turn,
+                     Error &error)
+    {
+        HttpOptions http_options = options_.http;
+        if (run_options.read_timeout)
+            http_options.read_timeout = *run_options.read_timeout;
+
+        const int max_retries = std::max(0, options_.retry.max_retries);
+        auto backoff = options_.retry.initial_backoff;
+
+        // A retry is only safe before anything reached the caller, otherwise the
+        // stream would appear to repeat itself.
+        auto retry_now = [&](const Error &retry_error, bool emitted_any, int attempt)
+        {
+            if (!retry_error.retryable || emitted_any || attempt >= max_retries)
+                return false;
+
+            logf(LogLevel::Warning,
+                 "stream failed (attempt {}/{}), retrying: {}",
+                 attempt + 1, max_retries + 1, retry_error.message);
+
+            std::this_thread::sleep_for(backoff);
+            const auto next = std::chrono::milliseconds(
+                static_cast<long long>(backoff.count() * options_.retry.backoff_multiplier));
+            backoff = next < options_.retry.max_backoff ? next : options_.retry.max_backoff;
+            return true;
+        };
+
+        for (int attempt = 0;; ++attempt)
+        {
+            if (is_cancelled(run_options))
+            {
+                error = detail::cancelled_error();
+                return false;
+            }
+
+            bool emitted_any = false;
+            StreamCallbacks callbacks;
+            callbacks.on_text = [&](const std::string &text)
+            {
+                emitted_any = true;
+                if (callback && *callback)
+                {
+                    (*callback)(StreamChunk{
+                        StreamChunk::ASSISTANT_MESSAGE,
+                        {{"content", text}}});
+                }
+            };
+            callbacks.on_thinking = [&](const std::string &text)
+            {
+                emitted_any = true;
+                if (callback && *callback)
+                {
+                    (*callback)(StreamChunk{
+                        StreamChunk::THINKING,
+                        {{"content", text}}});
+                }
+            };
+
+            auto decoder = adapter_->create_decoder(callbacks);
+            HttpResponse response;
+            bool cancelled_during_stream = false;
+
+            const bool ok = transport_->stream(
+                request, http_options,
+                [&](const char *data, std::size_t size)
+                {
+                    if (is_cancelled(run_options))
+                    {
+                        cancelled_during_stream = true;
+                        return false;
+                    }
+                    decoder->feed(data, size);
+                    return true;
+                },
+                response);
+
+            if (cancelled_during_stream || is_cancelled(run_options))
+            {
+                error = detail::cancelled_error();
+                return false;
+            }
+
+            if (!ok)
+            {
+                error = detail::map_transport_error(response);
+                if (retry_now(error, emitted_any, attempt))
+                    continue;
+                return false;
+            }
+
+            turn = decoder->finish();
+            if (turn.error)
+            {
+                if (retry_now(*turn.error, emitted_any, attempt))
+                    continue;
+                error = *turn.error;
+                return false;
+            }
+
+            if (turn.text.empty() && turn.thinking.empty() && turn.tool_calls.empty() &&
+                !turn.usage.has_value() && turn.finish_reason.empty())
+            {
+                error.code = ErrorCode::InvalidResponse;
+                error.message = "Provider returned an empty stream";
+                error.detail =
+                    "no text, thinking, tool calls, usage or finish reason were received";
+                return false;
+            }
+
+            if (turn.finish_reason.empty())
+            {
+                error.code = ErrorCode::InvalidResponse;
+                error.message = "Provider stream ended before completion";
+                error.detail = "the response was truncated: no finish reason was received";
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    bool stop_condition_met(const AgentResult &result,
+                            int iteration,
+                            const Usage &aggregate_usage,
+                            bool have_usage) const
+    {
+        if (options_.stop_conditions.empty())
+            return false;
+
+        StopContext context;
+        context.iteration = iteration;
+        context.text = result.text;
+        context.tool_calls = result.tool_calls;
+        if (have_usage)
+            context.usage = aggregate_usage;
+
+        for (const auto &condition : options_.stop_conditions)
+        {
+            if (condition && condition(context))
+                return true;
+        }
+        return false;
+    }
+
+    LlmProvider provider() const { return provider_; }
+    const AgentOptions &options() const { return options_; }
+
+private:
+    LlmProvider provider_;
+    std::string model_;
+    std::string system_prompt_;
+    std::string api_key_;
+    AgentOptions options_;
+    std::unique_ptr<ProviderAdapter> adapter_;
+    std::unique_ptr<HttpTransport> transport_;
+    ToolRegistry tools_;
+    nlohmann::json tool_schemas_ = nlohmann::json::array();
+
+    std::map<std::string, std::vector<nlohmann::json>> histories_;
+    std::vector<std::shared_ptr<AgentHook>> hooks_;
+    mutable std::recursive_mutex mutex_;
+};
+
+inline Agent::Agent(LlmProvider provider,
+                    std::string model,
+                    std::string system_prompt,
+                    std::vector<std::shared_ptr<Tool>> tools,
+                    std::string api_key)
+    : pImpl(std::make_unique<AgentImpl>(provider,
+                                        std::move(model),
+                                        std::move(system_prompt),
+                                        std::move(tools),
+                                        AgentOptions{},
+                                        std::move(api_key)))
+{
+}
+
+inline Agent::Agent(LlmProvider provider,
+                    std::string model,
+                    std::string system_prompt,
+                    std::vector<std::shared_ptr<Tool>> tools,
+                    AgentOptions options,
+                    std::string api_key)
+    : pImpl(std::make_unique<AgentImpl>(provider,
+                                        std::move(model),
+                                        std::move(system_prompt),
+                                        std::move(tools),
+                                        std::move(options),
+                                        std::move(api_key)))
+{
+}
+
+inline Agent::Agent(const nlohmann::json &config, std::vector<std::shared_ptr<Tool>> tools)
+{
+    if (!config.is_object())
+        throw std::invalid_argument("agent config must be a JSON object");
+    if (!config.contains("model"))
+        throw std::invalid_argument("agent config is missing required key 'model'");
+
+    try
+    {
+        const std::string provider_name = config.value("provider", "OLLAMA");
+        const LlmProvider provider = detail::parse_provider(provider_name);
+
+        std::string api_key = config.value("api_key", std::string{});
+        if (api_key.empty())
+            api_key = detail::env_api_key(provider);
+
+        AgentOptions options = detail::options_from_json(config);
+
+        pImpl = std::make_unique<AgentImpl>(
+            provider,
+            config["model"].get<std::string>(),
+            config.value("system_prompt", std::string{}),
+            std::move(tools),
+            std::move(options),
+            std::move(api_key));
+    }
+    catch (const nlohmann::json::exception &e)
+    {
+        throw std::invalid_argument(std::string("invalid agent config: ") + e.what());
+    }
+}
+
+inline Agent::~Agent() = default;
+inline Agent::Agent(Agent &&) noexcept = default;
+inline Agent &Agent::operator=(Agent &&) noexcept = default;
+
+inline nlohmann::json Agent::processMessage(const std::string &user_id,
+                                            const std::string &message)
+{
+    nlohmann::json response = nlohmann::json::array();
+
+    processMessageStream(user_id, message, [&](const StreamChunk &chunk)
+                         {
+        nlohmann::json item;
+        switch (chunk.type) {
+            case StreamChunk::THINKING:
+                item = {{"type", "thinking"}, {"content", chunk.data.value("content", std::string{})}};
+                break;
+            case StreamChunk::TOOL_CALL:
+                item = {{"type", "tool_call"},
+                        {"tool_name", chunk.data.value("tool_name", std::string{})},
+                        {"arguments", chunk.data.value("arguments", nlohmann::json::object())}};
+                if (chunk.data.contains("tool_call_id"))
+                    item["tool_call_id"] = chunk.data["tool_call_id"];
+                break;
+            case StreamChunk::TOOL_RESULT:
+                item = {{"type", "tool_result"},
+                        {"tool_name", chunk.data.value("tool_name", std::string{})},
+                        {"result", chunk.data.value("result", nlohmann::json::object())}};
+                if (chunk.data.contains("tool_call_id"))
+                    item["tool_call_id"] = chunk.data["tool_call_id"];
+                if (chunk.data.contains("success"))
+                    item["success"] = chunk.data["success"];
+                if (chunk.data.contains("terminal"))
+                    item["terminal"] = chunk.data["terminal"];
+                break;
+            case StreamChunk::ASSISTANT_MESSAGE:
+                item = {{"type", "assistant"}, {"content", chunk.data.value("content", std::string{})}};
+                break;
+            case StreamChunk::ERROR:
+                item = {{"type", "error"}, {"message", chunk.data.value("message", std::string{})}};
+                if (chunk.data.contains("code"))
+                    item["code"] = chunk.data["code"];
+                if (chunk.data.contains("detail"))
+                    item["detail"] = chunk.data["detail"];
+                if (chunk.data.contains("http_status"))
+                    item["http_status"] = chunk.data["http_status"];
+                if (chunk.data.contains("tool_signature"))
+                    item["tool_signature"] = chunk.data["tool_signature"];
+                break;
+            case StreamChunk::USAGE:
+                item = {{"type", "usage"},
+                        {"prompt_tokens", chunk.data.value("prompt_tokens", 0)},
+                        {"completion_tokens", chunk.data.value("completion_tokens", 0)},
+                        {"total_tokens", chunk.data.value("total_tokens", 0)}};
+                break;
+            case StreamChunk::DONE:
+                item = {{"type", "done"}};
+                break;
+        }
+        response.push_back(std::move(item)); });
+
+    return response;
+}
+
+inline void Agent::processMessageStream(const std::string &user_id,
+                                        const std::string &message,
+                                        StreamCallback callback)
+{
+    pImpl->execute(user_id, message, &callback, RunOptions{});
+}
+
+inline AgentResult Agent::run(const std::string &user_id,
+                              const std::string &message,
+                              RunOptions run_options)
+{
+    return pImpl->execute(user_id, message, nullptr, run_options);
+}
+
+inline AgentResult Agent::runStream(const std::string &user_id,
+                                    const std::string &message,
+                                    StreamCallback callback,
+                                    RunOptions run_options)
+{
+    return pImpl->execute(user_id, message, &callback, run_options);
+}
+
+inline void Agent::clearHistory(const std::string &user_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    pImpl->histories_.erase(user_id);
+}
+
+inline void Agent::clearAllHistories()
+{
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    pImpl->histories_.clear();
+}
+
+inline nlohmann::json Agent::getHistory(const std::string &user_id) const
+{
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    nlohmann::json history = nlohmann::json::array();
+    const auto it = pImpl->histories_.find(user_id);
+    if (it != pImpl->histories_.end())
+    {
+        for (const auto &message : it->second)
+            history.push_back(message);
+    }
+    return history;
+}
+
+inline void Agent::setHistory(const std::string &user_id, const nlohmann::json &messages)
+{
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    if (!messages.is_array())
+        throw std::invalid_argument("history must be a JSON array");
+
+    std::vector<nlohmann::json> converted;
+    converted.reserve(messages.size());
+    for (const auto &message : messages)
+    {
+        if (!message.is_object())
+            throw std::invalid_argument("history entries must be JSON objects");
+        converted.push_back(message);
+    }
+
+    pImpl->histories_[user_id] = std::move(converted);
+}
+
+inline void Agent::addHook(std::shared_ptr<AgentHook> hook)
+{
+    if (!hook)
+        throw std::invalid_argument("hook must not be null");
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    pImpl->hooks_.push_back(std::move(hook));
+}
+
+inline LlmProvider Agent::provider() const
+{
+    return pImpl->provider();
+}
+
+inline const AgentOptions &Agent::options() const
+{
+    return pImpl->options();
+}
+
+} // namespace agent_sdk
