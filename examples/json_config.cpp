@@ -106,7 +106,7 @@ int main()
     {
         dynamic_config["provider"] = "OPENROUTER";
         dynamic_config["model"] = "anthropic/claude-3-haiku";
-        dynamic_config["api_key"] = std::getenv("OPENROUTER_API_KEY");
+        // OPENROUTER_API_KEY is read automatically when `api_key` is omitted.
     }
 
     agent_sdk::Agent agent3(dynamic_config, tools);
