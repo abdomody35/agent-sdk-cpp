@@ -101,8 +101,8 @@ Breaking any of these requires a test change and a CHANGELOG entry.
    it owns). Do not leak provider quirks into `agent.hpp`.
 3. Return typed `Error` values from decoders; never throw for wire errors.
 4. Emit text, thinking, tool calls, usage, and finish reason.
-5. Register the provider in `providers/factory.hpp` and document its default
-   base URL and auth variable.
+5. Register the provider in `providers/registry.hpp` and `providers/factory.hpp`
+   and document its default base URL and auth variable.
 6. Add contract tests to `tests/contract/` using the scenario server. Cover
    normal text, tool calls, terminal tools, usage, malformed chunks, and errors.
 7. Update `README.md`, `CHANGELOG.md`, and, if relevant, `examples/`.

@@ -1,9 +1,10 @@
 # agent-sdk-cpp
 
 A modern, header-only C++17 SDK for building tool-using LLM agents. It speaks
-OpenAI-compatible, Ollama, and Anthropic Messages APIs, streams responses,
-executes tools safely, and exposes structured results instead of stringly-typed
-errors.
+OpenAI Chat Completions & Responses, Anthropic Messages, Google Gemini,
+Azure OpenAI, AWS Bedrock Converse, Google Vertex AI, Cohere v2, Ollama, and
+popular OpenAI-compatible inference providers, streams responses, executes tools
+safely, and exposes structured results instead of stringly-typed errors.
 
 ```cpp
 #include "agent_sdk/agent_sdk.hpp"
@@ -30,9 +31,16 @@ if (!result.ok()) {
 ## Highlights
 
 - **Header-only C++17** with no build step for consumers.
-- **Three provider dialects**: Ollama native `/api/chat`, OpenAI-compatible
-  `/chat/completions` (OpenRouter, Unsloth, vLLM, llama.cpp, ...), and Anthropic
-  `/v1/messages`.
+- **Nine native wire dialects plus cloud/local presets**: OpenAI Chat
+  Completions, OpenAI Responses (`/v1/responses`), Anthropic `/v1/messages`,
+  Google Gemini `streamGenerateContent`, Azure OpenAI / AI Foundry, AWS Bedrock
+  `ConverseStream` (Bearer or built-in SigV4 + binary EventStream), Google
+  Vertex AI (Gemini & Claude), Cohere `/v2/chat`, Ollama `/api/chat`, and
+  presets for DeepSeek, Groq, xAI, Mistral, Together, Fireworks, Cerebras,
+  Perplexity, NVIDIA NIM, SambaNova, GitHub Models, Moonshot, DashScope,
+  OpenRouter, LM Studio, llama.cpp, and vLLM.
+- **Pluggable adapters and transports**: pass your own `ProviderAdapter` or
+  `HttpTransport` via `Agent::Builder::adapter` / `transport`.
 - **Terminal tools** end a turn after a successful side effect — no wasted
   follow-up request, no loop.
 - **Typed results and errors** (`AgentResult`, `Error`, `ErrorCode`,
@@ -108,15 +116,49 @@ The legacy root header `agent_sdk.h` still forwards to the new API.
 
 ## Providers
 
+### Native wire dialects
+
 | Provider | Default endpoint | Auth |
 | --- | --- | --- |
 | `LlmProvider::OLLAMA` | `http://localhost:11434/api/chat` | none |
-| `LlmProvider::OPENROUTER` | `https://openrouter.ai/api/v1/chat/completions` | `OPENROUTER_API_KEY` |
-| `LlmProvider::OPENAI_COMPATIBLE` | requires `base_url` (e.g. `http://127.0.0.1:8888/v1`) | `OPENAI_API_KEY` |
+| `LlmProvider::OPENAI` | `https://api.openai.com/v1/chat/completions` | `OPENAI_API_KEY` |
+| `LlmProvider::OPENAI_RESPONSES` | `https://api.openai.com/v1/responses` | `OPENAI_API_KEY` |
 | `LlmProvider::ANTHROPIC` | `https://api.anthropic.com/v1/messages` | `ANTHROPIC_API_KEY` |
+| `LlmProvider::GEMINI` | `https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` |
+| `LlmProvider::AZURE_OPENAI` | requires `base_url` (deployments or `/openai/v1`) | `AZURE_OPENAI_API_KEY` (`api-key`) |
+| `LlmProvider::BEDROCK` | `https://bedrock-runtime.{aws_region}.amazonaws.com/model/{model}/converse-stream` | `AWS_BEARER_TOKEN_BEDROCK` or AWS SigV4 (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) |
+| `LlmProvider::VERTEX_AI` | `https://{gcp_location}-aiplatform.googleapis.com/v1/projects/{gcp_project}/locations/{gcp_location}/publishers/...` | `GOOGLE_CLOUD_ACCESS_TOKEN` / `VERTEX_AI_ACCESS_TOKEN` |
+| `LlmProvider::COHERE` | `https://api.cohere.com/v2/chat` | `COHERE_API_KEY` |
+| `LlmProvider::CUSTOM` | user-supplied `ProviderAdapter` | custom |
+
+### OpenAI-compatible presets
+
+| Provider | Default base URL | Auth env var |
+| --- | --- | --- |
+| `LlmProvider::OPENROUTER` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `LlmProvider::OPENAI_COMPATIBLE` | requires `base_url` (e.g. `http://127.0.0.1:8888/v1`) | `OPENAI_API_KEY` |
+| `LlmProvider::DEEPSEEK` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` |
+| `LlmProvider::GROQ` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
+| `LlmProvider::XAI` | `https://api.x.ai/v1` | `XAI_API_KEY` / `GROK_API_KEY` |
+| `LlmProvider::MISTRAL` | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` |
+| `LlmProvider::TOGETHER` | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` / `TOGETHERAI_API_KEY` |
+| `LlmProvider::FIREWORKS` | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` |
+| `LlmProvider::CEREBRAS` | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` |
+| `LlmProvider::PERPLEXITY` | `https://api.perplexity.ai` | `PERPLEXITY_API_KEY` |
+| `LlmProvider::NVIDIA` | `https://integrate.api.nvidia.com/v1` | `NVIDIA_API_KEY` |
+| `LlmProvider::SAMBANOVA` | `https://api.sambanova.ai/v1` | `SAMBANOVA_API_KEY` |
+| `LlmProvider::GITHUB_MODELS` | `https://models.github.ai/inference` | `GITHUB_TOKEN` |
+| `LlmProvider::MOONSHOT` | `https://api.moonshot.ai/v1` | `MOONSHOT_API_KEY` |
+| `LlmProvider::DASHSCOPE` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` |
+| `LlmProvider::LM_STUDIO` | `http://localhost:1234/v1` | none |
+| `LlmProvider::LLAMA_CPP` | `http://localhost:8080/v1` | none |
+| `LlmProvider::VLLM` | `http://localhost:8000/v1` | none |
 
 Environment variables are read for the JSON-config constructor when `api_key`
 is omitted. Explicit keys take precedence and are registered for redaction.
+`CloudOptions` (`options.cloud`) configures `azure_api_version`, `aws_region`,
+`aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `gcp_project`,
+and `gcp_location` (JSON keys match those field names).
 
 ```cpp
 agent_sdk::Agent claude(
@@ -124,6 +166,19 @@ agent_sdk::Agent claude(
                    {"model", "claude-sonnet-4-5"},
                    {"system_prompt", "Be precise."}},
     {});
+```
+
+### Custom provider adapters and transports
+
+Implement `agent_sdk::ProviderAdapter` (and optionally `agent_sdk::HttpTransport`)
+and attach it with `Agent::Builder`:
+
+```cpp
+auto agent = agent_sdk::Agent::Builder()
+    .adapter(std::make_unique<MyProviderAdapter>())
+    .transport(std::make_unique<MyHttpTransport>())
+    .systemPrompt("Be precise.")
+    .build();
 ```
 
 ## Tools
@@ -203,6 +258,7 @@ struct AgentOptions {
     HistoryOptions history;                // max_messages (0 = unlimited)
     ModelSettings model;                   // temperature, top_p, max_tokens, stop, ...
     UsageLimits usage_limits;              // max_total_tokens, max_tool_calls
+    CloudOptions cloud;                    // azure_api_version, aws_region/keys, gcp_project/location
     std::map<std::string, nlohmann::json> extra_body;
     std::map<std::string, std::string> extra_headers;
     std::string base_url;
@@ -300,8 +356,9 @@ Equivalent helpers: `Agent::setLogger`, `Agent::setLogLevel`. Define
 `AGENT_SDK_ENABLE_LOGGING` to log to stderr by default.
 
 Every API key passed to an `Agent` is registered for exact-match redaction;
-`Bearer` tokens, `Authorization`/`x-api-key`/`api_key` values, and `sk-...`
-shapes are also scrubbed. Error bodies returned by providers are redacted before
+`Bearer` tokens, `Authorization`/`x-api-key`/`x-goog-api-key`/`x-amz-security-token`/`api_key`
+values, AWS SigV4 `Authorization` headers, `sk-...` keys, and `AIza...` Google
+keys are also scrubbed. Error bodies returned by providers are redacted before
 they reach `Error::detail`.
 
 ## Error handling
@@ -362,11 +419,13 @@ Or simply:
 ./scripts/verify.sh --asan     # sanitizer build when the runtime is available
 ```
 
-The suite covers unit tests (URLs, SSE, buffering, redaction, history), contract
-tests against a deterministic raw-socket scenario server (OpenAI-compatible,
-Ollama, Anthropic, HTTPS), adversarial tests (fragmentation, resets, timeouts,
-malformed payloads, hooks, concurrency, soak), an ODR check across translation
-units, and a standalone-header isolation test.
+The suite covers unit tests (URLs, SSE, buffering, crypto/SigV4, EventStream,
+redaction, history), contract tests against a deterministic raw-socket scenario
+server (OpenAI-compatible & presets, OpenAI Responses, Ollama, Anthropic,
+Gemini, Azure OpenAI, AWS Bedrock, Google Vertex AI, Cohere, custom adapters,
+HTTPS), adversarial tests (fragmentation, resets, timeouts, malformed payloads,
+hooks, concurrency, soak), an ODR check across translation units, and
+standalone/HTTP-only isolation tests.
 
 ## Project layout
 

@@ -9,6 +9,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Native provider adapters for OpenAI Responses (`OPENAI_RESPONSES`), Google
+  Gemini (`GEMINI`, including `thoughtSignature` round-tripping), Azure OpenAI /
+  Foundry (`AZURE_OPENAI`), AWS Bedrock ConverseStream (`BEDROCK`, with pure-C++17
+  AWS EventStream binary decoding, CRC-32 checks, and built-in SigV4 signing),
+  Google Vertex AI (`VERTEX_AI`, routing Gemini and Claude models), and Cohere
+  v2 Chat (`COHERE`).
+- First-class OpenAI-compatible presets (`OPENAI`, `DEEPSEEK`, `GROQ`, `XAI`,
+  `MISTRAL`, `TOGETHER`, `FIREWORKS`, `CEREBRAS`, `PERPLEXITY`, `NVIDIA`,
+  `SAMBANOVA`, `GITHUB_MODELS`, `MOONSHOT`, `DASHSCOPE`, `LM_STUDIO`,
+  `LLAMA_CPP`, `VLLM`), table-driven `providers/registry.hpp`, `to_string(LlmProvider)`,
+  cloud `stream_options.include_usage` support, Mistral 9-char tool-call ID
+  normalization, and OpenRouter `reasoning_details` fallback decoding.
+- Pluggable custom `ProviderAdapter` (`LlmProvider::CUSTOM`, `Agent` adapter
+  constructor, `Agent::Builder::adapter`) and custom `HttpTransport`
+  (`Agent::Builder::transport`), plus `CloudOptions` (`options.cloud` and JSON
+  config keys), `examples/custom_provider.cpp`, and contract/unit coverage for
+  all new providers and crypto/framing utilities.
 - Public `agent_sdk::to_string(LogLevel)` helper matching `ErrorCode` and
   `StopReason`.
 - CMake options `AGENT_SDK_BUILD_TESTS` and `AGENT_SDK_INSTALL` (defaulting to
@@ -25,6 +42,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- JSON `"provider": "openai"` now resolves to `LlmProvider::OPENAI`
+  (`https://api.openai.com/v1` with `stream_options.include_usage = true`)
+  rather than `LlmProvider::OPENAI_COMPATIBLE` (`include_stream_usage = false`).
+  Callers targeting strict local servers that reject `stream_options` should
+  use `"OPENAI_COMPATIBLE"` (or `"LM_STUDIO"`, `"LLAMA_CPP"`, `"VLLM"`).
 - `OllamaAdapter::build_request` now converts canonical string `tool_calls`
   arguments to JSON objects on the wire instead of storing Ollama-specific
   history in `Agent`.
