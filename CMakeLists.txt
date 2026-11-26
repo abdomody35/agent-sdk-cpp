@@ -71,8 +71,15 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
         tests/unit/detail_test.cpp
         tests/unit/legacy_names_test.cpp
         tests/contract/anthropic_test.cpp
+        tests/contract/azure_openai_test.cpp
+        tests/contract/bedrock_test.cpp
+        tests/contract/cohere_test.cpp
+        tests/contract/gemini_test.cpp
         tests/contract/ollama_test.cpp
+        tests/contract/openai_responses_test.cpp
         tests/contract/openai_test.cpp
+        tests/contract/providers_presets_and_custom_test.cpp
+        tests/contract/vertex_ai_test.cpp
         tests/adversarial/robustness_test.cpp
     )
     if(AGENT_SDK_ENABLE_HTTPS)

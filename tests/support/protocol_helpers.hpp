@@ -4,6 +4,8 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -263,6 +265,293 @@ inline std::string anthropic_tool_stream(const std::string &name,
     return body;
 }
 
+inline std::string gemini_text_stream(const std::string &text,
+                                      const std::string &finish_reason = "STOP",
+                                      int prompt_tokens = 10,
+                                      int candidates_tokens = 5,
+                                      int thoughts_tokens = 0)
+{
+    std::string body;
+    body += sse({{"candidates",
+                  {{{"content", {{"role", "model"}, {"parts", {{{"text", text}}}}}},
+                    {"index", 0}}}}});
+    nlohmann::json usage = {
+        {"promptTokenCount", prompt_tokens},
+        {"candidatesTokenCount", candidates_tokens},
+        {"totalTokenCount", prompt_tokens + candidates_tokens + thoughts_tokens}};
+    if (thoughts_tokens > 0)
+        usage["thoughtsTokenCount"] = thoughts_tokens;
+    body += sse({{"candidates",
+                  {{{"content", {{"role", "model"}, {"parts", {{{"text", ""}}}}}},
+                    {"finishReason", finish_reason},
+                    {"index", 0}}}},
+                 {"usageMetadata", std::move(usage)}});
+    return body;
+}
+
+inline std::string gemini_tool_stream(const std::string &name,
+                                      const nlohmann::json &args,
+                                      const std::string &id = "",
+                                      const std::string &finish_reason = "STOP")
+{
+    nlohmann::json fc = {{"name", name}, {"args", args}};
+    if (!id.empty())
+        fc["id"] = id;
+    return sse({{"candidates",
+                 {{{"content", {{"role", "model"}, {"parts", {{{"functionCall", std::move(fc)}}}}}},
+                   {"finishReason", finish_reason},
+                   {"index", 0}}}},
+                {"usageMetadata",
+                 {{"promptTokenCount", 9}, {"candidatesTokenCount", 4}, {"totalTokenCount", 13}}}});
+}
+
+inline std::string gemini_thinking_tool_stream(const std::string &thought_text,
+                                               const std::string &thought_sig,
+                                               const std::string &name,
+                                               const nlohmann::json &args,
+                                               const std::string &call_id,
+                                               const std::string &call_sig)
+{
+    nlohmann::json thought_part = {
+        {"thought", true},
+        {"text", thought_text},
+        {"thoughtSignature", thought_sig}};
+    nlohmann::json fc_part = {
+        {"functionCall", {{"name", name}, {"args", args}, {"id", call_id}}},
+        {"thoughtSignature", call_sig}};
+    return sse({{"candidates",
+                 {{{"content", {{"role", "model"}, {"parts", {std::move(thought_part), std::move(fc_part)}}}},
+                   {"finishReason", "STOP"},
+                   {"index", 0}}}}});
+}
+
+inline std::string responses_text_stream(const std::string &text,
+                                         const std::string &status = "completed",
+                                         int input_tokens = 10,
+                                         int output_tokens = 5)
+{
+    std::string body;
+    body += sse({{"type", "response.output_text.delta"},
+                 {"output_index", 0},
+                 {"delta", text}});
+    body += sse({{"type", "response.completed"},
+                 {"response",
+                  {{"id", "resp_test"},
+                   {"status", status},
+                   {"usage",
+                    {{"input_tokens", input_tokens},
+                     {"output_tokens", output_tokens},
+                     {"total_tokens", input_tokens + output_tokens}}}}}});
+    return body;
+}
+
+inline std::string responses_tool_stream(const std::string &name,
+                                         const std::string &arguments,
+                                         const std::string &call_id = "call_1",
+                                         const std::string &item_id = "fc_1",
+                                         std::size_t chunk_size = 4)
+{
+    std::string body;
+    body += sse({{"type", "response.output_item.added"},
+                 {"output_index", 0},
+                 {"item",
+                  {{"id", item_id},
+                   {"type", "function_call"},
+                   {"call_id", call_id},
+                   {"name", name},
+                   {"arguments", ""}}}});
+
+    for (std::size_t offset = 0; offset < arguments.size(); offset += chunk_size)
+    {
+        body += sse({{"type", "response.function_call_arguments.delta"},
+                     {"output_index", 0},
+                     {"item_id", item_id},
+                     {"delta", arguments.substr(offset, chunk_size)}});
+    }
+
+    body += sse({{"type", "response.function_call_arguments.done"},
+                 {"output_index", 0},
+                 {"item_id", item_id},
+                 {"arguments", arguments}});
+    body += sse({{"type", "response.output_item.done"},
+                 {"output_index", 0},
+                 {"item",
+                  {{"id", item_id},
+                   {"type", "function_call"},
+                   {"call_id", call_id},
+                   {"name", name},
+                   {"arguments", arguments}}}});
+    body += sse({{"type", "response.completed"},
+                 {"response",
+                  {{"id", "resp_test"},
+                   {"status", "completed"},
+                   {"usage", {{"input_tokens", 12}, {"output_tokens", 6}, {"total_tokens", 18}}}}}});
+    return body;
+}
+
+inline std::string cohere_text_stream(const std::string &text,
+                                      const std::string &finish_reason = "COMPLETE",
+                                      int input_tokens = 10,
+                                      int output_tokens = 5)
+{
+    std::string body;
+    body += sse({{"type", "content-delta"},
+                 {"index", 0},
+                 {"delta", {{"message", {{"content", {{"text", text}}}}}}}});
+    body += sse({{"type", "message-end"},
+                 {"delta",
+                  {{"finish_reason", finish_reason},
+                   {"usage",
+                    {{"tokens", {{"input_tokens", input_tokens}, {"output_tokens", output_tokens}}}}}}}});
+    return body;
+}
+
+inline std::string cohere_tool_stream(const std::string &name,
+                                      const std::string &arguments,
+                                      const std::string &id = "call_1",
+                                      const std::string &tool_plan = "",
+                                      std::size_t chunk_size = 4)
+{
+    std::string body;
+    if (!tool_plan.empty())
+    {
+        body += sse({{"type", "tool-plan-delta"},
+                     {"delta", {{"message", {{"tool_plan", tool_plan}}}}}});
+    }
+    body += sse({{"type", "tool-call-start"},
+                 {"index", 0},
+                 {"delta",
+                  {{"message",
+                    {{"tool_calls",
+                      {{"id", id},
+                       {"type", "function"},
+                       {"function", {{"name", name}, {"arguments", ""}}}}}}}}}});
+    for (std::size_t offset = 0; offset < arguments.size(); offset += chunk_size)
+    {
+        body += sse({{"type", "tool-call-delta"},
+                     {"index", 0},
+                     {"delta",
+                      {{"message",
+                        {{"tool_calls",
+                          {{"function", {{"arguments", arguments.substr(offset, chunk_size)}}}}}}}}}});
+    }
+    body += sse({{"type", "tool-call-end"}, {"index", 0}});
+    body += sse({{"type", "message-end"},
+                 {"delta",
+                  {{"finish_reason", "TOOL_CALL"},
+                   {"usage", {{"tokens", {{"input_tokens", 8}, {"output_tokens", 4}}}}}}}});
+    return body;
+}
+
+inline void append_be32(std::string &out, std::uint32_t value)
+{
+    out.push_back(static_cast<char>((value >> 24) & 0xFFu));
+    out.push_back(static_cast<char>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<char>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<char>(value & 0xFFu));
+}
+
+inline void append_be16(std::string &out, std::uint16_t value)
+{
+    out.push_back(static_cast<char>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<char>(value & 0xFFu));
+}
+
+inline std::string encode_aws_event_stream_frame(const std::map<std::string, std::string> &headers,
+                                                 const std::string &payload)
+{
+    std::string encoded_headers;
+    for (const auto &entry : headers)
+    {
+        encoded_headers.push_back(static_cast<char>(entry.first.size() & 0xFFu));
+        encoded_headers.append(entry.first);
+        encoded_headers.push_back(7); // string header value type
+        append_be16(encoded_headers, static_cast<std::uint16_t>(entry.second.size()));
+        encoded_headers.append(entry.second);
+    }
+
+    const std::uint32_t headers_length = static_cast<std::uint32_t>(encoded_headers.size());
+    const std::uint32_t total_length =
+        12u + headers_length + static_cast<std::uint32_t>(payload.size()) + 4u;
+
+    std::string frame;
+    frame.reserve(total_length);
+    append_be32(frame, total_length);
+    append_be32(frame, headers_length);
+    const std::uint32_t prelude_crc = agent_sdk::detail::crc32(frame.data(), 8);
+    append_be32(frame, prelude_crc);
+    frame.append(encoded_headers);
+    frame.append(payload);
+    const std::uint32_t message_crc = agent_sdk::detail::crc32(frame.data(), frame.size());
+    append_be32(frame, message_crc);
+    return frame;
+}
+
+inline std::string bedrock_event_frame(const std::string &event_type,
+                                       const nlohmann::json &payload)
+{
+    return encode_aws_event_stream_frame(
+        {{":content-type", "application/json"},
+         {":event-type", event_type},
+         {":message-type", "event"}},
+        payload.dump());
+}
+
+inline std::string bedrock_exception_frame(const std::string &exception_type,
+                                           const nlohmann::json &payload)
+{
+    return encode_aws_event_stream_frame(
+        {{":content-type", "application/json"},
+         {":exception-type", exception_type},
+         {":message-type", "exception"}},
+        payload.dump());
+}
+
+inline std::string bedrock_text_stream(const std::string &text,
+                                       const std::string &stop_reason = "end_turn",
+                                       int input_tokens = 10,
+                                       int output_tokens = 5)
+{
+    std::string body;
+    body += bedrock_event_frame(
+        "contentBlockDelta",
+        {{"contentBlockIndex", 0}, {"delta", {{"text", text}}}});
+    body += bedrock_event_frame("contentBlockStop", {{"contentBlockIndex", 0}});
+    body += bedrock_event_frame("messageStop", {{"stopReason", stop_reason}});
+    body += bedrock_event_frame(
+        "metadata",
+        {{"usage",
+          {{"inputTokens", input_tokens},
+           {"outputTokens", output_tokens},
+           {"totalTokens", input_tokens + output_tokens}}}});
+    return body;
+}
+
+inline std::string bedrock_tool_stream(const std::string &name,
+                                       const std::string &partial_json,
+                                       const std::string &tool_use_id = "tooluse_1",
+                                       std::size_t chunk_size = 5)
+{
+    std::string body;
+    body += bedrock_event_frame(
+        "contentBlockStart",
+        {{"contentBlockIndex", 0},
+         {"start", {{"toolUse", {{"toolUseId", tool_use_id}, {"name", name}}}}}});
+    for (std::size_t offset = 0; offset < partial_json.size(); offset += chunk_size)
+    {
+        body += bedrock_event_frame(
+            "contentBlockDelta",
+            {{"contentBlockIndex", 0},
+             {"delta", {{"toolUse", {{"input", partial_json.substr(offset, chunk_size)}}}}}});
+    }
+    body += bedrock_event_frame("contentBlockStop", {{"contentBlockIndex", 0}});
+    body += bedrock_event_frame("messageStop", {{"stopReason", "tool_use"}});
+    body += bedrock_event_frame(
+        "metadata",
+        {{"usage", {{"inputTokens", 9}, {"outputTokens", 4}, {"totalTokens", 13}}}});
+    return body;
+}
+
 inline std::shared_ptr<agent_sdk::Tool> echo_tool(bool terminal = false)
 {
     return agent_sdk::makeTool(
@@ -375,6 +664,117 @@ inline agent_sdk::Agent make_anthropic_agent(
                             std::move(tools),
                             std::move(options),
                             "test-anthropic-key");
+}
+
+inline agent_sdk::Agent make_gemini_agent(
+    const std::string &base_url,
+    std::vector<std::shared_ptr<agent_sdk::Tool>> tools = {},
+    agent_sdk::AgentOptions options = {})
+{
+    if (options.base_url.empty())
+        options = fast_options(base_url + "/v1beta");
+    else
+        options.base_url = base_url + "/v1beta";
+
+    return agent_sdk::Agent(agent_sdk::LlmProvider::GEMINI,
+                            "gemini-2.5-flash",
+                            "You are a deterministic test agent.",
+                            std::move(tools),
+                            std::move(options),
+                            "test-gemini-key");
+}
+
+inline agent_sdk::Agent make_responses_agent(
+    const std::string &base_url,
+    std::vector<std::shared_ptr<agent_sdk::Tool>> tools = {},
+    agent_sdk::AgentOptions options = {})
+{
+    if (options.base_url.empty())
+        options = fast_options(base_url + "/v1");
+    else
+        options.base_url = base_url + "/v1";
+
+    return agent_sdk::Agent(agent_sdk::LlmProvider::OPENAI_RESPONSES,
+                            "gpt-5-mini",
+                            "You are a deterministic test agent.",
+                            std::move(tools),
+                            std::move(options),
+                            "test-openai-key");
+}
+
+inline agent_sdk::Agent make_azure_agent(
+    const std::string &base_url,
+    std::vector<std::shared_ptr<agent_sdk::Tool>> tools = {},
+    agent_sdk::AgentOptions options = {},
+    std::string api_key = "test-azure-key")
+{
+    if (options.base_url.empty())
+        options = fast_options(base_url);
+    else
+        options.base_url = base_url;
+
+    return agent_sdk::Agent(agent_sdk::LlmProvider::AZURE_OPENAI,
+                            "gpt-4o-deployment",
+                            "You are a deterministic test agent.",
+                            std::move(tools),
+                            std::move(options),
+                            std::move(api_key));
+}
+
+inline agent_sdk::Agent make_bedrock_agent(
+    const std::string &base_url,
+    std::vector<std::shared_ptr<agent_sdk::Tool>> tools = {},
+    agent_sdk::AgentOptions options = {},
+    std::string api_key = "test-bedrock-key")
+{
+    if (options.base_url.empty())
+        options = fast_options(base_url);
+    else
+        options.base_url = base_url;
+
+    return agent_sdk::Agent(agent_sdk::LlmProvider::BEDROCK,
+                            "anthropic.claude-3-5-sonnet-20241022-v2:0",
+                            "You are a deterministic test agent.",
+                            std::move(tools),
+                            std::move(options),
+                            std::move(api_key));
+}
+
+inline agent_sdk::Agent make_vertex_agent(
+    const std::string &base_url,
+    std::string model = "gemini-2.5-flash",
+    std::vector<std::shared_ptr<agent_sdk::Tool>> tools = {},
+    agent_sdk::AgentOptions options = {})
+{
+    if (options.base_url.empty())
+        options = fast_options(base_url);
+    else
+        options.base_url = base_url;
+
+    return agent_sdk::Agent(agent_sdk::LlmProvider::VERTEX_AI,
+                            std::move(model),
+                            "You are a deterministic test agent.",
+                            std::move(tools),
+                            std::move(options),
+                            "test-vertex-token");
+}
+
+inline agent_sdk::Agent make_cohere_agent(
+    const std::string &base_url,
+    std::vector<std::shared_ptr<agent_sdk::Tool>> tools = {},
+    agent_sdk::AgentOptions options = {})
+{
+    if (options.base_url.empty())
+        options = fast_options(base_url + "/v2");
+    else
+        options.base_url = base_url + "/v2";
+
+    return agent_sdk::Agent(agent_sdk::LlmProvider::COHERE,
+                            "command-a-03-2025",
+                            "You are a deterministic test agent.",
+                            std::move(tools),
+                            std::move(options),
+                            "test-cohere-key");
 }
 
 inline std::vector<agent_sdk::StreamChunk> collect_stream(agent_sdk::Agent &agent,

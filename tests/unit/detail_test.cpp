@@ -7,6 +7,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "agent_sdk/detail/crypto.hpp"
+#include "agent_sdk/detail/event_stream.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/line_buffer.hpp"
 #include "agent_sdk/detail/redaction.hpp"
@@ -16,8 +18,14 @@
 #include "agent_sdk/history.hpp"
 #include "agent_sdk/logging.hpp"
 #include "agent_sdk/providers/anthropic.hpp"
+#include "agent_sdk/providers/azure_openai.hpp"
+#include "agent_sdk/providers/bedrock.hpp"
+#include "agent_sdk/providers/cohere.hpp"
+#include "agent_sdk/providers/gemini.hpp"
 #include "agent_sdk/providers/ollama.hpp"
 #include "agent_sdk/providers/openai_compatible.hpp"
+#include "agent_sdk/providers/openai_responses.hpp"
+#include "agent_sdk/providers/vertex_ai.hpp"
 
 using namespace agent_sdk;
 using namespace agent_sdk::detail;
@@ -103,6 +111,33 @@ TEST_SUITE("url")
               "https://proxy.example/v1/messages?api-version=1");
         CHECK(ollama_endpoint("https://ollama.example/?proxy=1") ==
               "https://ollama.example/api/chat?proxy=1");
+        CHECK(openai_responses_endpoint("https://api.openai.com/v1?x=1#frag") ==
+              "https://api.openai.com/v1/responses?x=1");
+        CHECK(gemini_endpoint("https://generativelanguage.googleapis.com/v1beta#frag", "models/gemini-2.5-flash") ==
+              "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+        CHECK(gemini_endpoint("https://generativelanguage.googleapis.com/v1beta?default=1", "gemini-2.5-flash") ==
+              "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?default=1&alt=sse");
+        CHECK(azure_openai_endpoint("https://res.openai.azure.com", "gpt-4o", "") ==
+              "https://res.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21");
+        CHECK(azure_openai_endpoint("https://res.openai.azure.com/openai/deployments/gpt-4o/chat/completions", "gpt-4o", "") ==
+              "https://res.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21");
+        CHECK(azure_openai_endpoint("https://res.openai.azure.com?x_api-version=1", "gpt-4o", "") ==
+              "https://res.openai.azure.com/openai/deployments/gpt-4o/chat/completions?x_api-version=1&api-version=2024-10-21");
+        CHECK(bedrock_endpoint("", "anthropic.claude-3:0", "eu-west-1") ==
+              "https://bedrock-runtime.eu-west-1.amazonaws.com/model/anthropic.claude-3%3A0/converse-stream");
+        CHECK(bedrock_endpoint("https://bedrock-runtime.eu-west-1.amazonaws.com/model/anthropic.claude-3:0/converse-stream", "anthropic.claude-3:0", "") ==
+              "https://bedrock-runtime.eu-west-1.amazonaws.com/model/anthropic.claude-3%3A0/converse-stream");
+        CHECK(infer_aws_region_from_url("https://bedrock-runtime.ap-southeast-1.amazonaws.com") ==
+              "ap-southeast-1");
+        CHECK(has_query_param("?default=1&alt=sse", "alt"));
+        CHECK_FALSE(has_query_param("?default=1", "alt"));
+        CHECK_FALSE(has_query_param("?x_api-version=1", "api-version"));
+        CHECK(cohere_endpoint("https://api.cohere.com/v2?q=1#f") ==
+              "https://api.cohere.com/v2/chat?q=1");
+        CHECK(vertex_ai_endpoint("", "gemini-2.5-pro", "p1", "europe-west1") ==
+              "https://europe-west1-aiplatform.googleapis.com/v1/projects/p1/locations/europe-west1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
+        CHECK(vertex_ai_endpoint("", "models/claude-sonnet-4-5", "p1", "us-east5") ==
+              "https://us-east5-aiplatform.googleapis.com/v1/projects/p1/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5:streamRawPredict");
     }
 }
 
@@ -282,6 +317,26 @@ TEST_SUITE("redaction")
         CHECK(redacted.find("_prod_123") == std::string::npos);
     }
 
+    TEST_CASE("google and aws headers and key shapes are redacted")
+    {
+        const std::string text =
+            "x-goog-api-key: AIzaSyDemoGoogleApiKey123456 "
+            "x-amz-security-token: temp-sts-token-987 "
+            "aws_secret_access_key=unregistered-secret-val "
+            "\"aws_session_token\": \"unregistered-sts-val\" "
+            "https://example.com/v1?key=url-secret-1&api_key=url-secret-2 "
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261126/us-east-1/bedrock/aws4_request, SignedHeaders=host, Signature=deadbeef123456";
+        const std::string redacted = redact_secrets(text);
+        CHECK(redacted.find("AIzaSyDemoGoogleApiKey123456") == std::string::npos);
+        CHECK(redacted.find("temp-sts-token-987") == std::string::npos);
+        CHECK(redacted.find("unregistered-secret-val") == std::string::npos);
+        CHECK(redacted.find("unregistered-sts-val") == std::string::npos);
+        CHECK(redacted.find("url-secret-1") == std::string::npos);
+        CHECK(redacted.find("url-secret-2") == std::string::npos);
+        CHECK(redacted.find("AKIAIOSFODNN7EXAMPLE") == std::string::npos);
+        CHECK(redacted.find("deadbeef123456") == std::string::npos);
+    }
+
     TEST_CASE("concurrent set_logger and logf do not race")
     {
         const auto previous_level = get_log_level();
@@ -456,5 +511,212 @@ TEST_SUITE("history")
         drop_incomplete_tool_turn(malformed_calls);
         REQUIRE(malformed_calls.size() == 1);
         CHECK(malformed_calls[0]["role"] == "user");
+    }
+}
+
+TEST_SUITE("crypto and aws sigv4")
+{
+    TEST_CASE("crc32, sha256, and hmac_sha256 match standard test vectors")
+    {
+        const char check_bytes[] = "123456789";
+        CHECK(crc32(check_bytes, 9) == 0xCBF43926u);
+
+        CHECK(sha256_hex("") ==
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        CHECK(sha256_hex("abc") ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        const auto mac = hmac_sha256(
+            std::string("key"), std::string("The quick brown fox jumps over the lazy dog"));
+        CHECK(hex_lower(mac.data(), mac.size()) ==
+              "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+    }
+
+    TEST_CASE("aws_uri_encode and SigV4 match exact reference vectors and canonicalize headers/paths")
+    {
+        CHECK(aws_uri_encode("a:b/c", true) == "a%3Ab%2Fc");
+        CHECK(aws_uri_encode("a:b/c", false) == "a%3Ab/c");
+        CHECK(normalize_rfc3986_path("/v1//a/../model/m") == "/v1/model/m");
+
+        std::map<std::string, std::string> headers1 = {{"Content-Type", "application/json"}};
+        sign_aws_sigv4(
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude%3A0/converse-stream?b=2&a=hello%20world",
+            headers1,
+            R"({"hello":"world"})",
+            "AKIDEXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "sess-tok",
+            "us-east-1",
+            "bedrock",
+            "20261126T120000Z");
+
+        CHECK(headers1["x-amz-date"] == "20261126T120000Z");
+        CHECK(headers1["x-amz-security-token"] == "sess-tok");
+        CHECK(headers1["x-amz-content-sha256"] == sha256_hex(R"({"hello":"world"})"));
+        CHECK(headers1["Authorization"] ==
+              "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261126/us-east-1/bedrock/aws4_request, "
+              "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, "
+              "Signature=192d45d3a6b9d0dc3ff9144dbfa84b6d601d70a1f1e8c8062f6380f1379f1732");
+
+        // Explicit Host header, case-variant Content-Type deduplication, and RFC 3986 path normalization.
+        std::map<std::string, std::string> headers2 = {
+            {"Host", "proxy.internal:8443"},
+            {"Content-Type", "text/plain"},
+            {"content-type", "application/json"}};
+        sign_aws_sigv4(
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/v1//a/../model/anthropic.claude%3A0/converse-stream",
+            headers2,
+            "{}",
+            "AKIDEXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            "",
+            "us-east-1",
+            "bedrock",
+            "20261126T120000Z");
+
+        CHECK(headers2.count("Content-Type") == 0);
+        CHECK(headers2["content-type"] == "application/json");
+        CHECK(headers2.count("Host") == 0);
+        CHECK(headers2["host"] == "proxy.internal:8443");
+        CHECK(headers2["Authorization"] ==
+              "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261126/us-east-1/bedrock/aws4_request, "
+              "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, "
+              "Signature=7f10e29ef37d850bcd1dbbd0a7e173394194cae0c702072f6dbe1e33f23f3b79");
+    }
+}
+
+TEST_SUITE("aws event stream")
+{
+    TEST_CASE("parses fragmented frames with typed headers")
+    {
+        auto append_be16 = [](std::string &s, std::uint16_t v)
+        {
+            s.push_back(static_cast<char>((v >> 8) & 0xFFu));
+            s.push_back(static_cast<char>(v & 0xFFu));
+        };
+        auto append_be32 = [](std::string &s, std::uint32_t v)
+        {
+            s.push_back(static_cast<char>((v >> 24) & 0xFFu));
+            s.push_back(static_cast<char>((v >> 16) & 0xFFu));
+            s.push_back(static_cast<char>((v >> 8) & 0xFFu));
+            s.push_back(static_cast<char>(v & 0xFFu));
+        };
+
+        std::string hdrs;
+        const std::string name = ":event-type";
+        const std::string val = "chunk";
+        hdrs.push_back(static_cast<char>(name.size()));
+        hdrs.append(name);
+        hdrs.push_back(7);
+        append_be16(hdrs, static_cast<std::uint16_t>(val.size()));
+        hdrs.append(val);
+        const std::string flag = "ok";
+        hdrs.push_back(static_cast<char>(flag.size()));
+        hdrs.append(flag);
+        hdrs.push_back(0); // bool_true
+
+        const std::string payload = R"({"x":1})";
+        const std::uint32_t hlen = static_cast<std::uint32_t>(hdrs.size());
+        const std::uint32_t tlen = 12u + hlen + static_cast<std::uint32_t>(payload.size()) + 4u;
+
+        std::string frame;
+        append_be32(frame, tlen);
+        append_be32(frame, hlen);
+        append_be32(frame, crc32(frame.data(), 8));
+        frame.append(hdrs);
+        frame.append(payload);
+        append_be32(frame, crc32(frame.data(), frame.size()));
+
+        std::vector<EventStreamFrame> frames;
+        std::vector<std::string> errors;
+        AwsEventStreamParser parser(
+            [&](const EventStreamFrame &f) { frames.push_back(f); },
+            [&](const std::string &e) { errors.push_back(e); });
+
+        for (std::size_t i = 0; i < frame.size(); i += 3)
+            parser.feed(frame.data() + i, std::min<std::size_t>(3, frame.size() - i));
+        parser.flush();
+
+        CHECK(errors.empty());
+        REQUIRE(frames.size() == 1);
+        CHECK(frames[0].headers[":event-type"] == "chunk");
+        CHECK(frames[0].headers["ok"] == "true");
+        CHECK(frames[0].payload == payload);
+    }
+
+    TEST_CASE("rejects bad CRCs, oversized lengths, and truncated frames")
+    {
+        auto append_be32 = [](std::string &s, std::uint32_t v)
+        {
+            s.push_back(static_cast<char>((v >> 24) & 0xFFu));
+            s.push_back(static_cast<char>((v >> 16) & 0xFFu));
+            s.push_back(static_cast<char>((v >> 8) & 0xFFu));
+            s.push_back(static_cast<char>(v & 0xFFu));
+        };
+
+        // Bad prelude CRC
+        {
+            std::string frame;
+            append_be32(frame, 16);
+            append_be32(frame, 0);
+            append_be32(frame, 0x12345678u);
+            append_be32(frame, 0);
+
+            std::vector<std::string> errors;
+            AwsEventStreamParser parser([](const EventStreamFrame &) {},
+                                        [&](const std::string &e) { errors.push_back(e); });
+            parser.feed(frame.data(), frame.size());
+            CHECK(parser.failed());
+            REQUIRE(errors.size() == 1);
+            CHECK(errors[0].find("prelude CRC") != std::string::npos);
+        }
+
+        // Bad message CRC
+        {
+            std::string frame;
+            append_be32(frame, 16);
+            append_be32(frame, 0);
+            append_be32(frame, crc32(frame.data(), 8));
+            append_be32(frame, 0xDEADBEEFu);
+
+            std::vector<std::string> errors;
+            AwsEventStreamParser parser([](const EventStreamFrame &) {},
+                                        [&](const std::string &e) { errors.push_back(e); });
+            parser.feed(frame.data(), frame.size());
+            CHECK(parser.failed());
+            REQUIRE(errors.size() == 1);
+            CHECK(errors[0].find("message CRC") != std::string::npos);
+        }
+
+        // Oversized length
+        {
+            std::string frame;
+            append_be32(frame, 64u * 1024u * 1024u);
+            append_be32(frame, 0);
+            append_be32(frame, 0);
+
+            std::vector<std::string> errors;
+            AwsEventStreamParser parser([](const EventStreamFrame &) {},
+                                        [&](const std::string &e) { errors.push_back(e); });
+            parser.feed(frame.data(), frame.size());
+            CHECK(parser.failed());
+            REQUIRE(errors.size() == 1);
+            CHECK(errors[0].find("length") != std::string::npos);
+        }
+
+        // Truncated frame
+        {
+            std::string partial = "12345";
+            std::vector<std::string> errors;
+            AwsEventStreamParser parser([](const EventStreamFrame &) {},
+                                        [&](const std::string &e) { errors.push_back(e); });
+            parser.feed(partial.data(), partial.size());
+            parser.flush();
+            CHECK(parser.failed());
+            REQUIRE(errors.size() == 1);
+            CHECK(errors[0].find("truncated") != std::string::npos);
+        }
     }
 }

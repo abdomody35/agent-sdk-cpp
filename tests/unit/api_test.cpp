@@ -483,4 +483,135 @@ TEST_SUITE("public API")
         CHECK(static_cast<int>(StreamChunk::DONE) == 5);
         CHECK(static_cast<int>(StreamChunk::USAGE) == 6);
     }
+
+    TEST_CASE("to_string(LlmProvider) and parse_provider cover all providers and aliases")
+    {
+        const std::vector<std::pair<LlmProvider, const char *>> expected = {
+            {LlmProvider::OLLAMA, "ollama"},
+            {LlmProvider::OPENROUTER, "openrouter"},
+            {LlmProvider::OPENAI_COMPATIBLE, "openai_compatible"},
+            {LlmProvider::ANTHROPIC, "anthropic"},
+            {LlmProvider::OPENAI, "openai"},
+            {LlmProvider::OPENAI_RESPONSES, "openai_responses"},
+            {LlmProvider::GEMINI, "gemini"},
+            {LlmProvider::AZURE_OPENAI, "azure_openai"},
+            {LlmProvider::BEDROCK, "bedrock"},
+            {LlmProvider::VERTEX_AI, "vertex_ai"},
+            {LlmProvider::COHERE, "cohere"},
+            {LlmProvider::DEEPSEEK, "deepseek"},
+            {LlmProvider::GROQ, "groq"},
+            {LlmProvider::XAI, "xai"},
+            {LlmProvider::MISTRAL, "mistral"},
+            {LlmProvider::TOGETHER, "together"},
+            {LlmProvider::FIREWORKS, "fireworks"},
+            {LlmProvider::CEREBRAS, "cerebras"},
+            {LlmProvider::PERPLEXITY, "perplexity"},
+            {LlmProvider::NVIDIA, "nvidia"},
+            {LlmProvider::SAMBANOVA, "sambanova"},
+            {LlmProvider::GITHUB_MODELS, "github_models"},
+            {LlmProvider::MOONSHOT, "moonshot"},
+            {LlmProvider::DASHSCOPE, "dashscope"},
+            {LlmProvider::LM_STUDIO, "lm_studio"},
+            {LlmProvider::LLAMA_CPP, "llama_cpp"},
+            {LlmProvider::VLLM, "vllm"},
+            {LlmProvider::CUSTOM, "custom"},
+        };
+
+        for (const auto &entry : expected)
+        {
+            CHECK(std::string(to_string(entry.first)) == entry.second);
+            if (entry.first != LlmProvider::CUSTOM)
+                CHECK(detail::parse_provider(entry.second) == entry.first);
+        }
+
+        CHECK(detail::parse_provider("claude") == LlmProvider::ANTHROPIC);
+        CHECK(detail::parse_provider("responses") == LlmProvider::OPENAI_RESPONSES);
+        CHECK(detail::parse_provider("google-gemini") == LlmProvider::GEMINI);
+        CHECK(detail::parse_provider("azure") == LlmProvider::AZURE_OPENAI);
+        CHECK(detail::parse_provider("aws.bedrock") == LlmProvider::BEDROCK);
+        CHECK(detail::parse_provider("google vertex") == LlmProvider::VERTEX_AI);
+        CHECK(detail::parse_provider("grok") == LlmProvider::XAI);
+        CHECK(detail::parse_provider("kimi") == LlmProvider::MOONSHOT);
+        CHECK(detail::parse_provider("qwen") == LlmProvider::DASHSCOPE);
+        CHECK(detail::parse_provider("lmstudio") == LlmProvider::LM_STUDIO);
+        CHECK(detail::parse_provider("llamacpp") == LlmProvider::LLAMA_CPP);
+        CHECK(detail::parse_provider("unsloth") == LlmProvider::OPENAI_COMPATIBLE);
+
+        CHECK_THROWS_AS(detail::parse_provider("custom"), std::invalid_argument);
+    }
+
+    TEST_CASE("cloud options JSON parsing and provider validation checks")
+    {
+        nlohmann::json bedrock_cfg = {
+            {"provider", "bedrock"},
+            {"model", "anthropic.claude-3-5-sonnet-20241022-v2:0"},
+            {"aws_region", "eu-central-1"},
+            {"aws_access_key_id", "AKIAEXAMPLE"},
+            {"aws_secret_access_key", "secret-val"},
+            {"aws_session_token", "sess-val"}};
+        Agent bedrock(bedrock_cfg, {});
+        CHECK(bedrock.provider() == LlmProvider::BEDROCK);
+        CHECK(bedrock.options().cloud.aws_region == "eu-central-1");
+        CHECK(bedrock.options().cloud.aws_access_key_id == "AKIAEXAMPLE");
+        CHECK(bedrock.options().cloud.aws_session_token == "sess-val");
+
+        nlohmann::json vertex_cfg = {
+            {"provider", "vertex_ai"},
+            {"model", "gemini-2.5-flash"},
+            {"gcp_project", "proj-123"},
+            {"gcp_location", "europe-west4"}};
+        Agent vertex(vertex_cfg, {});
+        CHECK(vertex.provider() == LlmProvider::VERTEX_AI);
+        CHECK(vertex.options().cloud.gcp_project == "proj-123");
+        CHECK(vertex.options().cloud.gcp_location == "europe-west4");
+
+        nlohmann::json azure_cfg = {
+            {"provider", "azure_openai"},
+            {"model", "gpt-4o"},
+            {"base_url", "https://res.openai.azure.com"},
+            {"azure_api_version", "2024-10-21"}};
+        Agent azure(azure_cfg, {});
+        CHECK(azure.options().cloud.azure_api_version == "2024-10-21");
+
+        CHECK_THROWS_AS(Agent(LlmProvider::CUSTOM, "m", "sys", {}), std::invalid_argument);
+        CHECK_THROWS_AS(Agent(std::unique_ptr<ProviderAdapter>{}, "sys", {}), std::invalid_argument);
+        CHECK_THROWS_AS(Agent(LlmProvider::AZURE_OPENAI, "m", "sys", {}), std::invalid_argument);
+        CHECK_THROWS_AS(Agent(LlmProvider::VERTEX_AI, "gemini-2.5-flash", "sys", {}), std::invalid_argument);
+
+        AgentOptions partial_aws;
+        partial_aws.cloud.aws_access_key_id = "only-key-id";
+        CHECK_THROWS_AS(
+            Agent(LlmProvider::BEDROCK, "m", "sys", {}, partial_aws),
+            std::invalid_argument);
+
+        AgentOptions small_vertex_claude;
+        small_vertex_claude.cloud.gcp_project = "proj";
+        small_vertex_claude.model.max_tokens = 1024;
+        small_vertex_claude.model.enable_thinking = true;
+        CHECK_THROWS_AS(
+            Agent(LlmProvider::VERTEX_AI, "claude-sonnet-4-5", "sys", {}, small_vertex_claude),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            Agent(LlmProvider::VERTEX_AI, "models/claude-sonnet-4-5", "sys", {}, small_vertex_claude),
+            std::invalid_argument);
+
+        AgentOptions small_bedrock_claude;
+        small_bedrock_claude.model.max_tokens = 1024;
+        small_bedrock_claude.model.enable_thinking = true;
+        CHECK_THROWS_AS(
+            Agent(LlmProvider::BEDROCK, "anthropic.claude-3-5-sonnet-20241022-v2:0", "sys", {},
+                  small_bedrock_claude),
+            std::invalid_argument);
+
+        AgentOptions failing_opts;
+        failing_opts.model.max_tokens = 0;
+        failing_opts.cloud.aws_secret_access_key = "early-registered-aws-secret-value";
+        CHECK_THROWS_AS(
+            Agent(LlmProvider::BEDROCK, "m", "sys", {}, failing_opts, "early-registered-api-key"),
+            std::invalid_argument);
+        const std::string scrubbed = detail::redact_secrets(
+            "key=early-registered-api-key sec=early-registered-aws-secret-value");
+        CHECK(scrubbed.find("early-registered-api-key") == std::string::npos);
+        CHECK(scrubbed.find("early-registered-aws-secret-value") == std::string::npos);
+    }
 }
