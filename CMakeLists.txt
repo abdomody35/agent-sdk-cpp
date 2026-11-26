@@ -253,6 +253,7 @@ if(AGENT_SDK_BUILD_EXAMPLES)
         streaming_chat
         json_config
         terminal_tool
+        custom_provider
     )
     if(AGENT_SDK_ENABLE_HTTPS)
         list(APPEND AGENT_SDK_EXAMPLES openrouter_example)
