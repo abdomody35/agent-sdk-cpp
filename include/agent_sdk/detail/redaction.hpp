@@ -56,6 +56,12 @@ public:
         secrets_.insert(secret);
     }
 
+    std::size_t size() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return secrets_.size();
+    }
+
     std::string redact(std::string text) const
     {
         std::vector<std::string> secrets;
@@ -72,10 +78,20 @@ public:
             replace_all(text, secret, "[REDACTED]");
         }
 
+        static const std::regex aws_sigv4(
+            R"re((AWS4-HMAC-SHA256\s+)(?!\[REDACTED\])([^\r\n"'}\\]+))re",
+            std::regex_constants::icase);
+        text = std::regex_replace(text, aws_sigv4, "$1[REDACTED]");
+
         static const std::regex header_value(
-            R"re(((?:x-api-key|authorization|api[_-]?key)(?:\\"|['"])?\s*[:=]\s*(?:\\"|['"])?(?:(?:bearer|basic|token|apikey)\s+)?)(?!\[REDACTED\](?:$|[\s"',}\]\\]))([^\s"',}\]\\]+))re",
+            R"re(((?:x-api-key|x-goog-api-key|x-amz-security-token|authorization|api[_-]?key|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?session[_-]?token|secret[_-]?access[_-]?key)(?:\\"|['"])?\s*[:=]\s*(?:\\"|['"])?(?:(?:bearer|basic|token|apikey)\s+)?)(?!\[REDACTED\](?:$|[\s"',}\]\\]))([^\s"',}\]\\]+))re",
             std::regex_constants::icase);
         text = std::regex_replace(text, header_value, "$1[REDACTED]");
+
+        static const std::regex query_secret(
+            R"re(([?&](?:key|api[_-]?key)=)(?!\[REDACTED\](?:$|[&\s"',}\]\\]))([^&\s"',}\]\\]+))re",
+            std::regex_constants::icase);
+        text = std::regex_replace(text, query_secret, "$1[REDACTED]");
 
         static const std::regex bearer(
             R"re(([Bb]earer\s+)([A-Za-z0-9._~+/=-]{8,}))re",
@@ -84,6 +100,9 @@ public:
 
         static const std::regex openai_style_key(R"re((sk-[A-Za-z0-9_-]{8,}))re");
         text = std::regex_replace(text, openai_style_key, "[REDACTED]");
+
+        static const std::regex google_api_key(R"re((AIza[0-9A-Za-z_-]{16,}))re");
+        text = std::regex_replace(text, google_api_key, "[REDACTED]");
 
         return text;
     }
@@ -123,6 +142,7 @@ inline void register_header_secrets(const std::map<std::string, std::string> &he
     {
         const std::string key = to_lower(entry.first);
         if (key != "authorization" && key != "x-api-key" &&
+            key != "x-goog-api-key" && key != "x-amz-security-token" &&
             key != "api-key" && key != "api_key")
         {
             continue;
@@ -132,23 +152,30 @@ inline void register_header_secrets(const std::map<std::string, std::string> &he
         if (value.empty())
             continue;
 
-        register_secret(value);
-
         std::size_t pos = 0;
         while (pos < value.size() && !std::isspace(static_cast<unsigned char>(value[pos])))
             ++pos;
-        if (pos < value.size())
+        const std::string scheme =
+            pos < value.size() ? to_lower(value.substr(0, pos)) : std::string{};
+        if (key == "authorization" && scheme == "aws4-hmac-sha256")
+            continue;
+
+        register_secret(value);
+
+        if (!scheme.empty() &&
+            (scheme == "bearer" || scheme == "basic" ||
+             scheme == "token" || scheme == "apikey"))
         {
-            const std::string scheme = to_lower(value.substr(0, pos));
-            if (scheme == "bearer" || scheme == "basic" ||
-                scheme == "token" || scheme == "apikey")
-            {
-                const std::string token = trim(value.substr(pos));
-                if (!token.empty())
-                    register_secret(token);
-            }
+            const std::string token = trim(value.substr(pos));
+            if (!token.empty())
+                register_secret(token);
         }
     }
+}
+
+inline std::size_t registered_secret_count()
+{
+    return SecretRegistry::instance().size();
 }
 
 inline std::string redact_secrets(const std::string &text)

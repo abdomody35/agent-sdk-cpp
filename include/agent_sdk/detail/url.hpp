@@ -235,5 +235,27 @@ inline void split_url_query(const std::string &url,
     query = clean.substr(question);
 }
 
+inline bool has_query_param(const std::string &query, const std::string &name)
+{
+    if (query.empty() || name.empty())
+        return false;
+
+    std::size_t pos = query.front() == '?' ? 1 : 0;
+    while (pos <= query.size())
+    {
+        const auto amp = query.find('&', pos);
+        const std::string token =
+            amp == std::string::npos ? query.substr(pos) : query.substr(pos, amp - pos);
+        const auto eq = token.find('=');
+        const std::string key = eq == std::string::npos ? token : token.substr(0, eq);
+        if (key == name)
+            return true;
+        if (amp == std::string::npos)
+            break;
+        pos = amp + 1;
+    }
+    return false;
+}
+
 } // namespace detail
 } // namespace agent_sdk

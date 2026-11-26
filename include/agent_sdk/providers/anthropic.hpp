@@ -39,18 +39,6 @@ inline std::string anthropic_endpoint(const std::string &base_url)
     return join_url(base, "v1/messages") + query;
 }
 
-inline std::string message_content_text(const nlohmann::json &message)
-{
-    if (!message.is_object() || !message.contains("content"))
-        return {};
-    const auto &content = message["content"];
-    if (content.is_string())
-        return content.get<std::string>();
-    if (content.is_null())
-        return {};
-    return safe_json_dump(content);
-}
-
 inline nlohmann::json anthropic_text_block(const std::string &text)
 {
     return {{"type", "text"}, {"text", text}};
@@ -160,7 +148,10 @@ inline nlohmann::json anthropic_messages(const std::vector<nlohmann::json> &mess
             {
                 for (const auto &block : message["thinking_blocks"])
                 {
-                    if (block.is_object())
+                    if (!block.is_object())
+                        continue;
+                    const std::string block_type = json_string_or(block, "type");
+                    if (block_type == "thinking" || block_type == "redacted_thinking")
                         blocks.push_back(block);
                 }
             }
@@ -242,6 +233,88 @@ inline nlohmann::json anthropic_tool_choice(const std::string &choice)
     return {{"type", "tool"}, {"name", choice}};
 }
 
+inline nlohmann::json anthropic_build_request_body(const std::string &model,
+                                                    const std::vector<nlohmann::json> &messages,
+                                                    const nlohmann::json &tool_schemas,
+                                                    const AgentOptions &options,
+                                                    const RunOptions &run_options,
+                                                    bool include_model = true)
+{
+    std::string system;
+    nlohmann::json converted = anthropic_messages(messages, system);
+
+    nlohmann::json body = nlohmann::json::object();
+    if (include_model)
+        body["model"] = model;
+    body["max_tokens"] = options.model.max_tokens.value_or(4096);
+    body["stream"] = true;
+    body["messages"] = std::move(converted);
+
+    if (!system.empty())
+        body["system"] = system;
+
+    if (!tool_schemas.empty() || options.include_tools_when_empty)
+        body["tools"] = anthropic_tools(tool_schemas);
+
+    if (options.model.temperature)
+        body["temperature"] = *options.model.temperature;
+    if (options.model.top_p)
+        body["top_p"] = *options.model.top_p;
+    if (!options.model.stop.empty())
+        body["stop_sequences"] = options.model.stop;
+    if (options.model.tool_choice)
+        body["tool_choice"] = anthropic_tool_choice(*options.model.tool_choice);
+
+    auto has_thinking_field = [](const std::map<std::string, nlohmann::json> &extra,
+                                 const char *field) -> bool
+    {
+        const auto it = extra.find("thinking");
+        return it != extra.end() && it->second.is_object() &&
+               it->second.contains(field);
+    };
+    const bool options_explicit_budget = has_thinking_field(options.extra_body, "budget_tokens");
+    const bool run_explicit_budget = has_thinking_field(run_options.extra_body, "budget_tokens");
+    const bool run_overrides_type = has_thinking_field(run_options.extra_body, "type");
+    const bool explicit_budget =
+        run_explicit_budget || (options_explicit_budget && !run_overrides_type);
+
+    if (options.model.enable_thinking && *options.model.enable_thinking)
+    {
+        const int max_tokens = options.model.max_tokens.value_or(4096);
+        body["thinking"] = {
+            {"type", "enabled"},
+            {"budget_tokens", std::max(1024, max_tokens / 2)}};
+    }
+
+    apply_extra_body(body, options.extra_body);
+    apply_extra_body(body, run_options.extra_body);
+
+    if (body.contains("thinking") && body["thinking"].is_object())
+    {
+        const std::string thinking_type = json_string_or(body["thinking"], "type");
+        if (thinking_type == "enabled")
+        {
+            if (options.model.enable_thinking && *options.model.enable_thinking &&
+                !explicit_budget)
+            {
+                const int effective_max_tokens = json_int_or(body, "max_tokens", 4096);
+                if (effective_max_tokens > 1024)
+                {
+                    body["thinking"]["budget_tokens"] = std::min(
+                        std::max(1024, effective_max_tokens / 2),
+                        effective_max_tokens - 1);
+                }
+            }
+        }
+        else if (!explicit_budget)
+        {
+            body["thinking"].erase("budget_tokens");
+        }
+    }
+
+    return body;
+}
+
 class AnthropicAdapter : public ProviderAdapter
 {
 public:
@@ -263,79 +336,8 @@ public:
     {
         ProviderRequest request;
         request.url = anthropic_endpoint(base_url_);
-
-        std::string system;
-        nlohmann::json converted = anthropic_messages(messages, system);
-
-        nlohmann::json body = nlohmann::json::object();
-        body["model"] = model_;
-        body["max_tokens"] = options.model.max_tokens.value_or(4096);
-        body["stream"] = true;
-        body["messages"] = std::move(converted);
-
-        if (!system.empty())
-            body["system"] = system;
-
-        if (!tool_schemas.empty() || options.include_tools_when_empty)
-            body["tools"] = anthropic_tools(tool_schemas);
-
-        if (options.model.temperature)
-            body["temperature"] = *options.model.temperature;
-        if (options.model.top_p)
-            body["top_p"] = *options.model.top_p;
-        if (!options.model.stop.empty())
-            body["stop_sequences"] = options.model.stop;
-        if (options.model.tool_choice)
-            body["tool_choice"] = anthropic_tool_choice(*options.model.tool_choice);
-
-        auto has_thinking_field = [](const std::map<std::string, nlohmann::json> &extra,
-                                     const char *field) -> bool
-        {
-            const auto it = extra.find("thinking");
-            return it != extra.end() && it->second.is_object() &&
-                   it->second.contains(field);
-        };
-        const bool options_explicit_budget = has_thinking_field(options.extra_body, "budget_tokens");
-        const bool run_explicit_budget = has_thinking_field(run_options.extra_body, "budget_tokens");
-        const bool run_overrides_type = has_thinking_field(run_options.extra_body, "type");
-        const bool explicit_budget =
-            run_explicit_budget || (options_explicit_budget && !run_overrides_type);
-
-        if (options.model.enable_thinking && *options.model.enable_thinking)
-        {
-            const int max_tokens = options.model.max_tokens.value_or(4096);
-            body["thinking"] = {
-                {"type", "enabled"},
-                {"budget_tokens", std::max(1024, max_tokens / 2)}};
-        }
-
-        apply_extra_body(body, options.extra_body);
-        apply_extra_body(body, run_options.extra_body);
-
-        if (body.contains("thinking") && body["thinking"].is_object())
-        {
-            const std::string thinking_type = json_string_or(body["thinking"], "type");
-            if (thinking_type == "enabled")
-            {
-                if (options.model.enable_thinking && *options.model.enable_thinking &&
-                    !explicit_budget)
-                {
-                    const int effective_max_tokens = json_int_or(body, "max_tokens", 4096);
-                    if (effective_max_tokens > 1024)
-                    {
-                        body["thinking"]["budget_tokens"] = std::min(
-                            std::max(1024, effective_max_tokens / 2),
-                            effective_max_tokens - 1);
-                    }
-                }
-            }
-            else if (!explicit_budget)
-            {
-                body["thinking"].erase("budget_tokens");
-            }
-        }
-
-        request.body = std::move(body);
+        request.body = anthropic_build_request_body(
+            model_, messages, tool_schemas, options, run_options, true);
         request.headers["Content-Type"] = "application/json";
         request.headers["anthropic-version"] = "2023-06-01";
         if (!api_key_.empty())

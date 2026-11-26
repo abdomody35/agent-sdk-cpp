@@ -69,6 +69,21 @@ struct ModelSettings
     std::optional<bool> enable_thinking;
 };
 
+struct CloudOptions
+{
+    /// Azure OpenAI API version query parameter (default `"2024-10-21"`).
+    std::string azure_api_version;
+    /// AWS region for Bedrock endpoints and SigV4 signing (default `"us-east-1"`).
+    std::string aws_region;
+    /// Optional AWS SigV4 credentials for Bedrock (`BEDROCK`).
+    std::string aws_access_key_id;
+    std::string aws_secret_access_key;
+    std::string aws_session_token;
+    /// Google Cloud project and location for Vertex AI (`VERTEX_AI`).
+    std::string gcp_project;
+    std::string gcp_location;
+};
+
 struct AgentOptions
 {
     int max_iterations = 10;
@@ -78,6 +93,7 @@ struct AgentOptions
     HistoryOptions history;
     ModelSettings model;
     UsageLimits usage_limits;
+    CloudOptions cloud;
 
     /// Provider-specific request fields merged into every request body.
     std::map<std::string, nlohmann::json> extra_body;

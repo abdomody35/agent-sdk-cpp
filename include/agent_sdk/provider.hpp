@@ -15,6 +15,7 @@
 #include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/options.hpp"
+#include "agent_sdk/transport.hpp"
 #include "agent_sdk/types.hpp"
 
 namespace agent_sdk
@@ -66,6 +67,14 @@ public:
         const nlohmann::json &tool_schemas,
         const AgentOptions &options,
         const RunOptions &run_options) const = 0;
+
+    /// Optional post-serialization hook invoked after `before_model` hooks
+    /// (for example to compute AWS SigV4 signatures over the final body).
+    virtual void finalize_http_request(HttpRequest & /*request*/,
+                                       const AgentOptions & /*options*/,
+                                       const RunOptions & /*run_options*/) const
+    {
+    }
 
     virtual std::unique_ptr<StreamDecoder> create_decoder(
         const StreamCallbacks &callbacks) const = 0;

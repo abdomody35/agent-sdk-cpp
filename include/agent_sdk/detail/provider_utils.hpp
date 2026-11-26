@@ -58,5 +58,17 @@ inline void apply_extra_headers(std::map<std::string, std::string> &headers,
         headers[entry.first] = entry.second;
 }
 
+inline std::string message_content_text(const nlohmann::json &message)
+{
+    if (!message.is_object() || !message.contains("content"))
+        return {};
+    const auto &content = message["content"];
+    if (content.is_string())
+        return content.get<std::string>();
+    if (content.is_null())
+        return {};
+    return safe_json_dump(content);
+}
+
 } // namespace detail
 } // namespace agent_sdk

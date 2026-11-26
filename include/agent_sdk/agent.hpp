@@ -247,33 +247,6 @@ inline nlohmann::json tool_result_message(const std::string &tool_call_id,
     return message;
 }
 
-inline LlmProvider parse_provider(const std::string &value)
-{
-    std::string normalized;
-    normalized.reserve(value.size());
-    for (const char c : value)
-    {
-        if (c == '-' || c == ' ')
-            normalized.push_back('_');
-        else
-            normalized.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
-
-    if (normalized == "ollama")
-        return LlmProvider::OLLAMA;
-    if (normalized == "openrouter")
-        return LlmProvider::OPENROUTER;
-    if (normalized == "openai_compatible" || normalized == "openai" ||
-        normalized == "unsloth" || normalized == "vllm" || normalized == "llamacpp")
-    {
-        return LlmProvider::OPENAI_COMPATIBLE;
-    }
-    if (normalized == "anthropic" || normalized == "claude")
-        return LlmProvider::ANTHROPIC;
-
-    throw std::invalid_argument("unknown provider '" + value + "'");
-}
-
 inline AgentOptions options_from_json(const nlohmann::json &config)
 {
     AgentOptions options;
@@ -348,6 +321,21 @@ inline AgentOptions options_from_json(const nlohmann::json &config)
     if (config.contains("include_tools_when_empty"))
         options.include_tools_when_empty = config["include_tools_when_empty"].get<bool>();
 
+    if (config.contains("azure_api_version"))
+        options.cloud.azure_api_version = config["azure_api_version"].get<std::string>();
+    if (config.contains("aws_region"))
+        options.cloud.aws_region = config["aws_region"].get<std::string>();
+    if (config.contains("aws_access_key_id"))
+        options.cloud.aws_access_key_id = config["aws_access_key_id"].get<std::string>();
+    if (config.contains("aws_secret_access_key"))
+        options.cloud.aws_secret_access_key = config["aws_secret_access_key"].get<std::string>();
+    if (config.contains("aws_session_token"))
+        options.cloud.aws_session_token = config["aws_session_token"].get<std::string>();
+    if (config.contains("gcp_project"))
+        options.cloud.gcp_project = config["gcp_project"].get<std::string>();
+    if (config.contains("gcp_location"))
+        options.cloud.gcp_location = config["gcp_location"].get<std::string>();
+
     if (config.contains("extra_body"))
     {
         if (!config["extra_body"].is_object())
@@ -369,28 +357,6 @@ inline AgentOptions options_from_json(const nlohmann::json &config)
     }
 
     return options;
-}
-
-inline std::string env_api_key(LlmProvider provider)
-{
-    const char *name = nullptr;
-    switch (provider)
-    {
-    case LlmProvider::OPENROUTER:
-        name = "OPENROUTER_API_KEY";
-        break;
-    case LlmProvider::ANTHROPIC:
-        name = "ANTHROPIC_API_KEY";
-        break;
-    case LlmProvider::OPENAI_COMPATIBLE:
-        name = "OPENAI_API_KEY";
-        break;
-    case LlmProvider::OLLAMA:
-        return {};
-    }
-
-    const char *value = name ? std::getenv(name) : nullptr;
-    return value ? std::string(value) : std::string{};
 }
 
 } // namespace detail
@@ -415,7 +381,15 @@ public:
           std::string system_prompt,
           std::vector<std::shared_ptr<Tool>> tools,
           AgentOptions options,
-          std::string api_key = "");
+          std::string api_key = "",
+          std::unique_ptr<HttpTransport> transport = nullptr);
+
+    Agent(std::unique_ptr<ProviderAdapter> adapter,
+          std::string system_prompt,
+          std::vector<std::shared_ptr<Tool>> tools,
+          AgentOptions options = AgentOptions{},
+          std::string api_key = "",
+          std::unique_ptr<HttpTransport> transport = nullptr);
 
     Agent(const nlohmann::json &config, std::vector<std::shared_ptr<Tool>> tools);
 
@@ -519,14 +493,36 @@ public:
         return *this;
     }
 
+    Builder &adapter(std::unique_ptr<ProviderAdapter> adapter)
+    {
+        adapter_ = std::move(adapter);
+        return *this;
+    }
+
+    Builder &transport(std::unique_ptr<HttpTransport> transport)
+    {
+        transport_ = std::move(transport);
+        return *this;
+    }
+
     Agent build()
     {
+        if (adapter_)
+        {
+            return Agent(std::move(adapter_),
+                         std::move(system_prompt_),
+                         std::move(tools_),
+                         std::move(options_),
+                         std::move(api_key_),
+                         std::move(transport_));
+        }
         return Agent(provider_,
                      std::move(model_),
                      std::move(system_prompt_),
                      std::move(tools_),
                      std::move(options_),
-                     std::move(api_key_));
+                     std::move(api_key_),
+                     std::move(transport_));
     }
 
 private:
@@ -536,6 +532,8 @@ private:
     std::vector<std::shared_ptr<Tool>> tools_;
     std::string api_key_;
     AgentOptions options_;
+    std::unique_ptr<ProviderAdapter> adapter_;
+    std::unique_ptr<HttpTransport> transport_;
 };
 
 class Agent::AgentImpl
@@ -548,14 +546,24 @@ public:
               std::string system_prompt,
               std::vector<std::shared_ptr<Tool>> tools,
               AgentOptions options,
-              std::string api_key)
-        : provider_(provider),
+              std::string api_key,
+              std::unique_ptr<ProviderAdapter> custom_adapter = nullptr,
+              std::unique_ptr<HttpTransport> custom_transport = nullptr)
+        : provider_(custom_adapter ? custom_adapter->kind() : provider),
           model_(std::move(model)),
           system_prompt_(std::move(system_prompt)),
           api_key_(std::move(api_key)),
           options_(std::move(options))
     {
-        if (model_.empty())
+        if (!api_key_.empty())
+            detail::register_secret(api_key_);
+        if (!options_.cloud.aws_secret_access_key.empty())
+            detail::register_secret(options_.cloud.aws_secret_access_key);
+        if (!options_.cloud.aws_session_token.empty())
+            detail::register_secret(options_.cloud.aws_session_token);
+        detail::register_header_secrets(options_.extra_headers);
+
+        if (!custom_adapter && model_.empty())
             throw std::invalid_argument("model must not be empty");
         if (options_.max_iterations < 1)
             throw std::invalid_argument("max_iterations must be at least 1");
@@ -607,24 +615,41 @@ public:
         if (options_.model.top_p && !std::isfinite(*options_.model.top_p))
             throw std::invalid_argument("top_p must be finite");
 
-        if (provider == LlmProvider::ANTHROPIC && options_.model.enable_thinking &&
-            *options_.model.enable_thinking &&
-            options_.model.max_tokens.value_or(4096) <= 1024)
+        if (!custom_adapter)
         {
-            throw std::invalid_argument(
-                "max_tokens must be greater than 1024 when enable_thinking is enabled "
-                "for Anthropic");
+            const bool is_anthropic_thinking =
+                (provider_ == LlmProvider::ANTHROPIC) ||
+                (provider_ == LlmProvider::VERTEX_AI &&
+                 detail::vertex_is_claude_model(model_, options_.base_url)) ||
+                (provider_ == LlmProvider::BEDROCK &&
+                 detail::bedrock_is_claude_model(model_));
+            if (is_anthropic_thinking && options_.model.enable_thinking &&
+                *options_.model.enable_thinking &&
+                options_.model.max_tokens.value_or(4096) <= 1024)
+            {
+                throw std::invalid_argument(
+                    "max_tokens must be greater than 1024 when enable_thinking is enabled "
+                    "for Anthropic/Vertex/Bedrock Claude");
+            }
+
+            if (provider_ == LlmProvider::BEDROCK &&
+                options_.cloud.aws_access_key_id.empty() !=
+                    options_.cloud.aws_secret_access_key.empty())
+            {
+                throw std::invalid_argument(
+                    "BEDROCK SigV4 authentication requires both aws_access_key_id and aws_secret_access_key");
+            }
         }
 
         tools_.add_all(tools);
         tool_schemas_ = tools_.schemas();
 
-        if (!api_key_.empty())
-            detail::register_secret(api_key_);
-        detail::register_header_secrets(options_.extra_headers);
-
-        adapter_ = detail::make_provider(provider_, model_, api_key_, options_.base_url);
-        transport_ = std::make_unique<HttplibTransport>();
+        adapter_ = custom_adapter
+                       ? std::move(custom_adapter)
+                       : detail::make_provider(provider_, model_, api_key_, options_);
+        transport_ = custom_transport
+                         ? std::move(custom_transport)
+                         : std::make_unique<HttplibTransport>();
     }
 
     AgentResult execute(const std::string &user_id,
@@ -817,6 +842,8 @@ public:
                 http_request.headers = provider_request.headers;
                 http_request.body = detail::safe_json_dump(provider_request.body);
                 http_request.content_type = "application/json";
+                adapter_->finalize_http_request(http_request, options_, run_options);
+                detail::register_header_secrets(http_request.headers);
 
                 ProviderTurn turn;
                 Error stream_error;
@@ -1283,6 +1310,12 @@ public:
             };
 
             auto decoder = adapter_->create_decoder(callbacks);
+            if (!decoder)
+            {
+                error.code = ErrorCode::InternalError;
+                error.message = "ProviderAdapter returned a null stream decoder";
+                return false;
+            }
             HttpResponse response;
             bool cancelled_during_stream = false;
 
@@ -1412,14 +1445,37 @@ inline Agent::Agent(LlmProvider provider,
                     std::string system_prompt,
                     std::vector<std::shared_ptr<Tool>> tools,
                     AgentOptions options,
-                    std::string api_key)
+                    std::string api_key,
+                    std::unique_ptr<HttpTransport> transport)
     : pImpl(std::make_unique<AgentImpl>(provider,
                                         std::move(model),
                                         std::move(system_prompt),
                                         std::move(tools),
                                         std::move(options),
-                                        std::move(api_key)))
+                                        std::move(api_key),
+                                        nullptr,
+                                        std::move(transport)))
 {
+}
+
+inline Agent::Agent(std::unique_ptr<ProviderAdapter> adapter,
+                    std::string system_prompt,
+                    std::vector<std::shared_ptr<Tool>> tools,
+                    AgentOptions options,
+                    std::string api_key,
+                    std::unique_ptr<HttpTransport> transport)
+{
+    if (!adapter)
+        throw std::invalid_argument("adapter must not be null");
+    const LlmProvider kind = adapter->kind();
+    pImpl = std::make_unique<AgentImpl>(kind,
+                                        std::string{},
+                                        std::move(system_prompt),
+                                        std::move(tools),
+                                        std::move(options),
+                                        std::move(api_key),
+                                        std::move(adapter),
+                                        std::move(transport));
 }
 
 inline Agent::Agent(const nlohmann::json &config, std::vector<std::shared_ptr<Tool>> tools)
@@ -1439,6 +1495,27 @@ inline Agent::Agent(const nlohmann::json &config, std::vector<std::shared_ptr<To
             api_key = detail::env_api_key(provider);
 
         AgentOptions options = detail::options_from_json(config);
+
+        if (provider == LlmProvider::BEDROCK)
+        {
+            if (options.cloud.aws_region.empty())
+                options.cloud.aws_region = detail::read_env_or("AWS_REGION", "AWS_DEFAULT_REGION");
+            if (api_key.empty() && options.cloud.aws_access_key_id.empty() &&
+                options.cloud.aws_secret_access_key.empty())
+            {
+                options.cloud.aws_access_key_id = detail::read_env_or("AWS_ACCESS_KEY_ID");
+                options.cloud.aws_secret_access_key = detail::read_env_or("AWS_SECRET_ACCESS_KEY");
+                if (options.cloud.aws_session_token.empty())
+                    options.cloud.aws_session_token = detail::read_env_or("AWS_SESSION_TOKEN");
+            }
+        }
+        else if (provider == LlmProvider::VERTEX_AI)
+        {
+            if (options.cloud.gcp_project.empty())
+                options.cloud.gcp_project = detail::read_env_or("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT");
+            if (options.cloud.gcp_location.empty())
+                options.cloud.gcp_location = detail::read_env_or("GOOGLE_CLOUD_LOCATION", "VERTEX_AI_LOCATION");
+        }
 
         pImpl = std::make_unique<AgentImpl>(
             provider,

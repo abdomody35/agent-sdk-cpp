@@ -6,8 +6,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,17 +40,125 @@ inline std::string openai_endpoint(const std::string &base_url)
     return join_url(base, "chat/completions") + query;
 }
 
+struct OpenAiAdapterOptions
+{
+    bool include_stream_usage = false;
+    bool normalize_mistral_tool_ids = false;
+};
+
+inline bool is_valid_mistral_tool_id(const std::string &id)
+{
+    if (id.size() != 9)
+        return false;
+    for (const char ch : id)
+    {
+        if (!std::isalnum(static_cast<unsigned char>(ch)))
+            return false;
+    }
+    return true;
+}
+
+inline std::string encode_mistral_tool_id(std::uint64_t hash)
+{
+    static constexpr char kAlphabet[] =
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    constexpr std::uint64_t kBase = 62ULL;
+    std::string out(9, '0');
+    for (std::size_t i = 9; i > 0; --i)
+    {
+        out[i - 1] = kAlphabet[hash % kBase];
+        hash /= kBase;
+    }
+    return out;
+}
+
+inline std::map<std::string, std::string> build_mistral_tool_id_map(
+    const std::vector<nlohmann::json> &messages)
+{
+    std::map<std::string, std::string> mapping;
+    std::set<std::string> used;
+
+    auto record_valid = [&](const std::string &id)
+    {
+        if (is_valid_mistral_tool_id(id))
+        {
+            mapping[id] = id;
+            used.insert(id);
+        }
+    };
+
+    for (const auto &message : messages)
+    {
+        if (!message.is_object())
+            continue;
+        if (message.contains("tool_calls") && message["tool_calls"].is_array())
+        {
+            for (const auto &call : message["tool_calls"])
+            {
+                if (call.is_object())
+                    record_valid(json_string_or(call, "id"));
+            }
+        }
+        const std::string tool_call_id = json_string_or(message, "tool_call_id");
+        if (!tool_call_id.empty())
+            record_valid(tool_call_id);
+    }
+
+    auto map_id = [&](const std::string &id)
+    {
+        if (id.empty() || mapping.find(id) != mapping.end())
+            return;
+
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const char ch : id)
+        {
+            hash ^= static_cast<unsigned char>(ch);
+            hash *= 1099511628211ULL;
+        }
+
+        std::string candidate = encode_mistral_tool_id(hash);
+        while (used.count(candidate) > 0)
+        {
+            ++hash;
+            candidate = encode_mistral_tool_id(hash);
+        }
+        used.insert(candidate);
+        mapping[id] = std::move(candidate);
+    };
+
+    for (const auto &message : messages)
+    {
+        if (!message.is_object())
+            continue;
+        if (message.contains("tool_calls") && message["tool_calls"].is_array())
+        {
+            for (const auto &call : message["tool_calls"])
+            {
+                if (call.is_object())
+                    map_id(json_string_or(call, "id"));
+            }
+        }
+        const std::string tool_call_id = json_string_or(message, "tool_call_id");
+        if (!tool_call_id.empty())
+            map_id(tool_call_id);
+    }
+
+    return mapping;
+}
+
 class OpenAiCompatibleAdapter : public ProviderAdapter
 {
 public:
     OpenAiCompatibleAdapter(LlmProvider kind,
                             std::string model,
                             std::string api_key,
-                            std::string base_url)
+                            std::string base_url,
+                            OpenAiAdapterOptions adapter_options = {})
         : kind_(kind),
           model_(std::move(model)),
           api_key_(std::move(api_key)),
-          base_url_(std::move(base_url))
+          base_url_(std::move(base_url)),
+          adapter_options_(adapter_options)
     {
     }
 
@@ -61,13 +172,38 @@ public:
         ProviderRequest request;
         request.url = openai_endpoint(base_url_);
 
+        std::map<std::string, std::string> mistral_ids;
+        if (adapter_options_.normalize_mistral_tool_ids)
+            mistral_ids = build_mistral_tool_id_map(messages);
+
         nlohmann::json sanitized_messages = nlohmann::json::array();
         for (const auto &message : messages)
         {
-            if (message.is_object() && message.contains("thinking_blocks"))
+            if (message.is_object() &&
+                (message.contains("thinking_blocks") ||
+                 adapter_options_.normalize_mistral_tool_ids))
             {
                 nlohmann::json copy = message;
                 copy.erase("thinking_blocks");
+                if (adapter_options_.normalize_mistral_tool_ids)
+                {
+                    if (copy.contains("tool_calls") && copy["tool_calls"].is_array())
+                    {
+                        for (auto &call : copy["tool_calls"])
+                        {
+                            if (!call.is_object())
+                                continue;
+                            const std::string id = json_string_or(call, "id");
+                            const auto it = mistral_ids.find(id);
+                            if (it != mistral_ids.end())
+                                call["id"] = it->second;
+                        }
+                    }
+                    const std::string tool_call_id = json_string_or(copy, "tool_call_id");
+                    const auto it = mistral_ids.find(tool_call_id);
+                    if (it != mistral_ids.end())
+                        copy["tool_call_id"] = it->second;
+                }
                 sanitized_messages.push_back(std::move(copy));
             }
             else
@@ -80,6 +216,8 @@ public:
         body["model"] = model_;
         body["messages"] = std::move(sanitized_messages);
         body["stream"] = true;
+        if (adapter_options_.include_stream_usage)
+            body["stream_options"] = {{"include_usage", true}};
 
         if (!tool_schemas.empty() || options.include_tools_when_empty)
             body["tools"] = tool_schemas;
@@ -107,6 +245,7 @@ private:
     std::string model_;
     std::string api_key_;
     std::string base_url_;
+    OpenAiAdapterOptions adapter_options_;
 };
 
 class OpenAiStreamDecoder : public StreamDecoder
@@ -206,11 +345,13 @@ private:
             }
         }
 
+        bool emitted_reasoning = false;
         if (delta.contains("reasoning") && delta["reasoning"].is_string())
         {
             const std::string thinking = delta["reasoning"].get<std::string>();
             if (!thinking.empty())
             {
+                emitted_reasoning = true;
                 turn_.thinking += thinking;
                 if (callbacks_.on_thinking)
                     callbacks_.on_thinking(thinking);
@@ -222,9 +363,29 @@ private:
             const std::string thinking = delta["reasoning_content"].get<std::string>();
             if (!thinking.empty())
             {
+                emitted_reasoning = true;
                 turn_.thinking += thinking;
                 if (callbacks_.on_thinking)
                     callbacks_.on_thinking(thinking);
+            }
+        }
+
+        if (!emitted_reasoning && delta.contains("reasoning_details") &&
+            delta["reasoning_details"].is_array())
+        {
+            for (const auto &item : delta["reasoning_details"])
+            {
+                if (!item.is_object())
+                    continue;
+                std::string thinking = json_string_or(item, "text");
+                if (thinking.empty())
+                    thinking = json_string_or(item, "summary");
+                if (!thinking.empty())
+                {
+                    turn_.thinking += thinking;
+                    if (callbacks_.on_thinking)
+                        callbacks_.on_thinking(thinking);
+                }
             }
         }
 
