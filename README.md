@@ -53,9 +53,14 @@ if (!result.ok()) {
   Google Gemini Live with audio streaming (`PCM16`, `g711_ulaw`, `g711_alaw`),
   video/image frame streaming, automatic tool execution, bounded queues, and
   pluggable `WebSocketTransport` (`httplib::ws::WebSocketClient`).
+- **OpenTelemetry Tracing & Evals**: native OTLP/HTTP JSON exporter
+  (`telemetry/otel.hpp`) emitting GenAI semantic attributes and `traceparent`
+  headers (`Agent::Builder::tracer`), plus `eval::EvalSuite` (`eval/eval.hpp`)
+  with built-in accuracy/tool-trajectory/JSON/budget metrics and LLM judges.
 - **Compile-time feature toggles**: everything is included in the header by
   default, or opt out via `AGENT_SDK_CORE_ONLY` / `AGENT_SDK_NO_MULTIMODAL` /
-  `AGENT_SDK_NO_MCP` / `AGENT_SDK_NO_MEMORY` / `AGENT_SDK_NO_REALTIME`.
+  `AGENT_SDK_NO_MCP` / `AGENT_SDK_NO_MEMORY` / `AGENT_SDK_NO_REALTIME` /
+  `AGENT_SDK_NO_TELEMETRY` / `AGENT_SDK_NO_EVALS`.
 - **Terminal tools** end a turn after a successful side effect — no wasted
   follow-up request, no loop.
 - **Typed results and errors** (`AgentResult`, `Error`, `ErrorCode`,
@@ -447,9 +452,12 @@ disable optional modules at compile time:
 - `AGENT_SDK_NO_MCP` — disables `mcp::McpClient`, `mcp::McpServer`, and MCP transports
 - `AGENT_SDK_NO_MEMORY` — disables `memory::MemoryManager`, embeddings, vector stores, and `ContextCompactor`
 - `AGENT_SDK_NO_REALTIME` — disables `realtime::RealtimeSession`, OpenAI Realtime / Gemini Live codecs, and WebSocket transports
+- `AGENT_SDK_NO_TELEMETRY` — disables `telemetry::Tracer`, spans, and `OtlpHttpSpanExporter`
+- `AGENT_SDK_NO_EVALS` — disables `eval::EvalSuite`, built-in metrics, and LLM judges
 - `AGENT_SDK_CORE_ONLY` — disables all optional modules unless selectively
   re-enabled with `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
-  `AGENT_SDK_ENABLE_MEMORY`, or `AGENT_SDK_ENABLE_REALTIME`
+  `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`,
+  `AGENT_SDK_ENABLE_TELEMETRY`, or `AGENT_SDK_ENABLE_EVALS`
 
 ## Memory, Embeddings & Context Compaction
 
@@ -501,6 +509,26 @@ session.send_text("What is on screen?");
 
 Disable via `AGENT_SDK_NO_REALTIME` (or selective `AGENT_SDK_CORE_ONLY` + `AGENT_SDK_ENABLE_REALTIME`).
 
+## OpenTelemetry Tracing & Agent Evals (`telemetry/`, `eval/`)
+
+```cpp
+auto exporter = std::make_shared<agent_sdk::telemetry::OtlpHttpSpanExporter>();
+auto tracer = std::make_shared<agent_sdk::telemetry::Tracer>(exporter);
+
+agent_sdk::Agent agent = agent_sdk::Agent::Builder()
+    .provider(agent_sdk::LlmProvider::OPENAI)
+    .model("gpt-4o")
+    .tracer(tracer)
+    .build();
+
+agent_sdk::eval::EvalSuite suite("regression");
+suite.add_metric(std::make_shared<agent_sdk::eval::ContainsMetric>());
+suite.add_metric(std::make_shared<agent_sdk::eval::ToolTrajectoryMetric>());
+auto report = suite.run(agent);
+```
+
+Disable via `AGENT_SDK_NO_TELEMETRY` / `AGENT_SDK_NO_EVALS`.
+
 Intentional hardening changes in 1.0:
 
 - Streaming requires a completion marker; truncated streams are errors.
@@ -546,6 +574,8 @@ include/agent_sdk/        modular public headers
   mcp/                    MCP protocol, client, server, and transports
   memory/                 embeddings, vector/file stores, context compaction
   realtime/               bidirectional OpenAI Realtime & Gemini Live WebSocket sessions
+  telemetry/              OpenTelemetry spans & OTLP/HTTP JSON exporter
+  eval/                   evaluation suites, deterministic metrics & LLM judges
   providers/              wire-format adapters
 third_party/              pinned nlohmann/json and cpp-httplib
 tests/                    unit, contract, adversarial, ODR, standalone

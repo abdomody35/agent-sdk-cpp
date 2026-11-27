@@ -40,6 +40,7 @@
 #include "agent_sdk/options.hpp"
 #include "agent_sdk/provider.hpp"
 #include "agent_sdk/providers/factory.hpp"
+#include "agent_sdk/telemetry/otel.hpp"
 #include "agent_sdk/tool.hpp"
 #include "agent_sdk/transport.hpp"
 #include "agent_sdk/types.hpp"
@@ -472,6 +473,7 @@ public:
     }
 
     LlmProvider provider() const;
+    const std::string &model() const;
     const AgentOptions &options() const;
 
 private:
@@ -572,6 +574,18 @@ public:
     }
 #endif
 
+#if AGENT_SDK_HAS_TELEMETRY
+    Builder &tracer(std::shared_ptr<telemetry::Tracer> tracer,
+                    std::string system_name = {})
+    {
+        if (!tracer)
+            throw std::invalid_argument("tracer must not be null");
+        tracer_ = std::move(tracer);
+        tracer_system_ = std::move(system_name);
+        return *this;
+    }
+#endif
+
     Agent build()
     {
         std::vector<std::shared_ptr<Tool>> all_tools = std::move(tools_);
@@ -607,6 +621,16 @@ public:
                         std::move(api_key_),
                         std::move(transport_));
 
+#if AGENT_SDK_HAS_TELEMETRY
+        if (tracer_)
+        {
+            const std::string sys = tracer_system_.empty()
+                                        ? std::string(to_string(built.provider()))
+                                        : tracer_system_;
+            // Register telemetry before memory so invoke_agent wraps memory recall latency and errors.
+            built.addHook(tracer_->make_hook(sys, built.model()));
+        }
+#endif
 #if AGENT_SDK_HAS_MEMORY
         if (compaction_options_.has_value())
             built.setCompaction(std::move(*compaction_options_));
@@ -629,6 +653,10 @@ private:
     std::shared_ptr<memory::MemoryManager> memory_manager_;
     bool register_memory_tools_ = false;
     std::optional<memory::CompactionOptions> compaction_options_;
+#endif
+#if AGENT_SDK_HAS_TELEMETRY
+    std::shared_ptr<telemetry::Tracer> tracer_;
+    std::string tracer_system_;
 #endif
     LlmProvider provider_ = LlmProvider::OLLAMA;
     std::string model_;
@@ -874,6 +902,9 @@ public:
             return histories_[user_id];
         };
 
+        std::vector<std::shared_ptr<AgentHook>> entered_before_agent_hooks;
+        bool all_before_agent_completed = false;
+
         try
         {
             if (history().empty() && !system_prompt_.empty())
@@ -883,8 +914,13 @@ public:
             history().push_back({{"role", "user"}, {"content", user_content}});
 
             const auto before_agent_hooks = hooks_;
+            entered_before_agent_hooks.reserve(before_agent_hooks.size());
             for (const auto &hook : before_agent_hooks)
+            {
+                entered_before_agent_hooks.push_back(hook);
                 hook->before_agent(user_id, history());
+            }
+            all_before_agent_completed = true;
 
             const int max_iterations =
                 run_options.max_iterations >= 0 ? run_options.max_iterations
@@ -1290,7 +1326,8 @@ public:
 
         emit_done();
 
-        const auto after_agent_hooks = hooks_;
+        const auto after_agent_hooks =
+            all_before_agent_completed ? hooks_ : entered_before_agent_hooks;
         for (const auto &hook : after_agent_hooks)
         {
             try
@@ -1515,6 +1552,7 @@ public:
     }
 
     LlmProvider provider() const { return provider_; }
+    const std::string &model() const { return model_; }
     const AgentOptions &options() const { return options_; }
 
 private:
@@ -1887,6 +1925,11 @@ inline void Agent::addHook(std::shared_ptr<AgentHook> hook)
 inline LlmProvider Agent::provider() const
 {
     return pImpl->provider();
+}
+
+inline const std::string &Agent::model() const
+{
+    return pImpl->model();
 }
 
 inline const AgentOptions &Agent::options() const

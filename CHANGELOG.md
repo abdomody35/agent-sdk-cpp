@@ -11,10 +11,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Compile-time feature toggles in `include/agent_sdk/config.hpp`
   (`AGENT_SDK_CORE_ONLY`, `AGENT_SDK_NO_MULTIMODAL`, `AGENT_SDK_NO_MCP`,
-  `AGENT_SDK_NO_MEMORY`, `AGENT_SDK_NO_REALTIME`,
-  `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
-  `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`) honored across both
+  `AGENT_SDK_NO_MEMORY`, `AGENT_SDK_NO_REALTIME`, `AGENT_SDK_NO_TELEMETRY`,
+  `AGENT_SDK_NO_EVALS`, `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
+  `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`,
+  `AGENT_SDK_ENABLE_TELEMETRY`, `AGENT_SDK_ENABLE_EVALS`) honored across both
   modular headers and amalgamated root single headers.
+- Built-in OpenTelemetry GenAI tracing & evaluation suite (`include/agent_sdk/telemetry/otel.hpp`,
+  `include/agent_sdk/eval/eval.hpp`): RAII spans with 128-bit/64-bit IDs,
+  W3C `traceparent` header propagation, privacy-by-default attribute redaction/bounds,
+  async/sync `OtlpHttpSpanExporter`, `Agent::Builder::tracer`, `EvalSuite` with
+  `ExactMatchMetric`, `ContainsMetric`, `ToolTrajectoryMetric`, `JsonValidMetric`,
+  `LatencyBudgetMetric`, `TokenBudgetMetric`, `FunctionMetric`,
+  `make_llm_judge_metric`, JSON/Markdown reports, and `examples/telemetry_and_evals.cpp`.
 - Bidirectional Realtime Audio/Video WebSocket pipelines
   (`include/agent_sdk/realtime/`): `RealtimeProvider` (`OpenAiRealtime` &
   `GeminiLive`), `HttplibWebSocketTransport` (`ws://`/`wss://` via vendored

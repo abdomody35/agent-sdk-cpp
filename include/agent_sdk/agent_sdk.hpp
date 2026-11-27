@@ -15,9 +15,11 @@
 #include "agent_sdk/config.hpp"
 #include "agent_sdk/version.hpp"
 #include "agent_sdk/agent.hpp"
+#include "agent_sdk/eval/eval.hpp"
 #include "agent_sdk/mcp/server.hpp"
 #include "agent_sdk/memory/memory.hpp"
 #include "agent_sdk/realtime/realtime.hpp"
+#include "agent_sdk/telemetry/otel.hpp"
 
 #endif // AGENT_SDK_INCLUDED
 

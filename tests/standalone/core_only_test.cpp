@@ -22,6 +22,14 @@
 #error "AGENT_SDK_CORE_ONLY must disable AGENT_SDK_HAS_REALTIME"
 #endif
 
+#if AGENT_SDK_HAS_TELEMETRY != 0
+#error "AGENT_SDK_CORE_ONLY must disable AGENT_SDK_HAS_TELEMETRY"
+#endif
+
+#if AGENT_SDK_HAS_EVALS != 0
+#error "AGENT_SDK_CORE_ONLY must disable AGENT_SDK_HAS_EVALS"
+#endif
+
 using namespace agent_sdk;
 using namespace agent_sdk_test;
 

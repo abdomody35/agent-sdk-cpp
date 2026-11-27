@@ -53,3 +53,23 @@
 #define AGENT_SDK_HAS_REALTIME 1
 #endif
 #endif
+
+#ifndef AGENT_SDK_HAS_TELEMETRY
+#if defined(AGENT_SDK_NO_TELEMETRY)
+#define AGENT_SDK_HAS_TELEMETRY 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_TELEMETRY)
+#define AGENT_SDK_HAS_TELEMETRY 0
+#else
+#define AGENT_SDK_HAS_TELEMETRY 1
+#endif
+#endif
+
+#ifndef AGENT_SDK_HAS_EVALS
+#if defined(AGENT_SDK_NO_EVALS)
+#define AGENT_SDK_HAS_EVALS 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_EVALS)
+#define AGENT_SDK_HAS_EVALS 0
+#else
+#define AGENT_SDK_HAS_EVALS 1
+#endif
+#endif

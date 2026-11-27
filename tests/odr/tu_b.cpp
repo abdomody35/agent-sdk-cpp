@@ -29,10 +29,20 @@ int odr_translation_unit_b()
     agent_sdk::realtime::RealtimeSession rt_session(rt_opts, {tool});
     const auto rt_turn = agent_sdk::realtime::detail_realtime::encode_text_turn(rt_opts, "odr", true);
 
+    auto exporter = std::make_shared<agent_sdk::telemetry::InMemorySpanExporter>();
+    agent_sdk::telemetry::Tracer tracer(exporter);
+    {
+        auto span = tracer.start_span("odr_b");
+        span.set_status(agent_sdk::telemetry::SpanStatusCode::Ok);
+    }
+    agent_sdk::eval::EvalSuite suite("odr_b_suite");
+    suite.add_metric(std::make_shared<agent_sdk::eval::ExactMatchMetric>());
+
     const bool extra_ok =
         bedrock.provider() == agent_sdk::LlmProvider::BEDROCK &&
         encoded_parts.size() == 1 && client->connect().ok && hits.empty() &&
-        !rt_session.is_connected() && rt_turn.size() == 1;
+        !rt_session.is_connected() && rt_turn.size() == 1 &&
+        exporter->spans().size() == 1 && suite.metrics().size() == 1;
     return static_cast<int>(history.size()) +
            (agent.provider() == agent_sdk::LlmProvider::OLLAMA ? 1 : 0) +
            (extra_ok ? 0 : 100);

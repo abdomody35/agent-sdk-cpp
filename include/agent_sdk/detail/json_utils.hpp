@@ -31,6 +31,87 @@ inline std::string trim_copy(const std::string &value)
     return value.substr(begin, end - begin);
 }
 
+inline std::string sanitize_utf8(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    const std::size_t n = s.size();
+    std::size_t i = 0;
+    while (i < n)
+    {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80U)
+        {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+        }
+        else if (b0 >= 0xC2U && b0 <= 0xDFU)
+        {
+            if (i + 1 < n && (static_cast<unsigned char>(s[i + 1]) & 0xC0U) == 0x80U)
+            {
+                out.push_back(s[i]);
+                out.push_back(s[i + 1]);
+                i += 2;
+            }
+            else
+            {
+                out += "\xEF\xBF\xBD";
+                ++i;
+            }
+        }
+        else if (b0 >= 0xE0U && b0 <= 0xEFU)
+        {
+            if (i + 2 < n)
+            {
+                const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+                const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+                const bool valid_b1 = (b1 & 0xC0U) == 0x80U &&
+                                      !(b0 == 0xE0U && b1 < 0xA0U) &&
+                                      !(b0 == 0xEDU && b1 >= 0xA0U);
+                if (valid_b1 && (b2 & 0xC0U) == 0x80U)
+                {
+                    out.push_back(s[i]);
+                    out.push_back(s[i + 1]);
+                    out.push_back(s[i + 2]);
+                    i += 3;
+                    continue;
+                }
+            }
+            out += "\xEF\xBF\xBD";
+            ++i;
+        }
+        else if (b0 >= 0xF0U && b0 <= 0xF4U)
+        {
+            if (i + 3 < n)
+            {
+                const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+                const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+                const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+                const bool valid_b1 = (b1 & 0xC0U) == 0x80U &&
+                                      !(b0 == 0xF0U && b1 < 0x90U) &&
+                                      !(b0 == 0xF4U && b1 > 0x8FU);
+                if (valid_b1 && (b2 & 0xC0U) == 0x80U && (b3 & 0xC0U) == 0x80U)
+                {
+                    out.push_back(s[i]);
+                    out.push_back(s[i + 1]);
+                    out.push_back(s[i + 2]);
+                    out.push_back(s[i + 3]);
+                    i += 4;
+                    continue;
+                }
+            }
+            out += "\xEF\xBF\xBD";
+            ++i;
+        }
+        else
+        {
+            out += "\xEF\xBF\xBD";
+            ++i;
+        }
+    }
+    return out;
+}
+
 inline std::string utf8_truncate_prefix(const std::string &s, std::size_t max_bytes)
 {
     if (s.size() <= max_bytes)
@@ -42,12 +123,29 @@ inline std::string utf8_truncate_prefix(const std::string &s, std::size_t max_by
     while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0U) == 0x80U)
         --cut;
 
-    if (cut == max_bytes && cut > 0)
+    if (cut > 0)
     {
-        // Guard against a stray leading byte right before max_bytes without continuation bytes.
-        const unsigned char last = static_cast<unsigned char>(s[cut - 1]);
-        if ((last & 0xC0U) == 0xC0U)
-            --cut;
+        // Step back to the lead byte of the codepoint ending at `cut` and verify its full length fits.
+        std::size_t last_start = cut - 1;
+        int continuations = 0;
+        while (last_start > 0 && continuations < 3 &&
+               (static_cast<unsigned char>(s[last_start]) & 0xC0U) == 0x80U)
+        {
+            --last_start;
+            ++continuations;
+        }
+        const unsigned char lead = static_cast<unsigned char>(s[last_start]);
+        std::size_t expected_len = 0;
+        if (lead < 0x80U)
+            expected_len = 1;
+        else if (lead >= 0xC2U && lead <= 0xDFU)
+            expected_len = 2;
+        else if (lead >= 0xE0U && lead <= 0xEFU)
+            expected_len = 3;
+        else if (lead >= 0xF0U && lead <= 0xF4U)
+            expected_len = 4;
+        if (expected_len == 0 || last_start + expected_len > cut)
+            cut = last_start;
     }
     return s.substr(0, cut);
 }

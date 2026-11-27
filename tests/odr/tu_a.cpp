@@ -29,12 +29,22 @@ int odr_translation_unit_a()
     agent_sdk::realtime::RealtimeSession rt_session(rt_opts, {tool});
     const auto rt_init = agent_sdk::realtime::detail_realtime::encode_session_init(rt_opts, {tool});
 
+    auto exporter = std::make_shared<agent_sdk::telemetry::InMemorySpanExporter>();
+    agent_sdk::telemetry::Tracer tracer(exporter);
+    {
+        auto span = tracer.start_span("odr_a");
+        span.set_attribute("tu", "a");
+    }
+    agent_sdk::eval::EvalSuite suite("odr_a_suite");
+    suite.add_metric(std::make_shared<agent_sdk::eval::ContainsMetric>());
+
     const bool extra_ok =
         gemini.provider() == agent_sdk::LlmProvider::GEMINI &&
         std::string(agent_sdk::to_string(agent_sdk::LlmProvider::OPENAI)) == "openai" &&
         encoded_parts.size() == 1 && client != nullptr &&
         !compactor.options().summary_prefix.empty() &&
-        !rt_session.is_connected() && rt_init.is_object();
+        !rt_session.is_connected() && rt_init.is_object() &&
+        exporter->spans().size() == 1 && suite.metrics().size() == 1;
     return agent.options().max_iterations +
            static_cast<int>(tool->isTerminal() ? 1 : 0) +
            (extra_ok ? 0 : 100);
