@@ -95,6 +95,7 @@ TEST_SUITE("ollama contract")
                                    if (role == "tool")
                                    {
                                        saw_tool_result = true;
+                                       CHECK(message.value("tool_name", std::string{}) == "echo");
                                        CHECK(message["content"].get<std::string>().find("ping") !=
                                              std::string::npos);
                                    }

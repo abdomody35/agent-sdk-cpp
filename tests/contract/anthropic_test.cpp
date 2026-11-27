@@ -667,4 +667,44 @@ TEST_SUITE("anthropic contract")
                   nlohmann::json{{"type", "adaptive"}, {"budget_tokens", 1234}});
         }
     }
+
+    TEST_CASE("message_start usage sums input_tokens and prompt cache tokens")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               std::string body;
+                               body += anthropic_event(
+                                   "message_start",
+                                   {{"type", "message_start"},
+                                    {"message",
+                                     {{"id", "msg_cache"},
+                                      {"model", "claude-sonnet-4-5"},
+                                      {"usage",
+                                       {{"input_tokens", 10},
+                                        {"cache_creation_input_tokens", 5},
+                                        {"cache_read_input_tokens", 20}}}}}});
+                               body += anthropic_event(
+                                   "content_block_start",
+                                   {{"type", "content_block_start"},
+                                    {"index", 0},
+                                    {"content_block", {{"type", "text"}, {"text", "cached"}}}});
+                               body += anthropic_event(
+                                   "message_delta",
+                                   {{"type", "message_delta"},
+                                    {"delta", {{"stop_reason", "end_turn"}}},
+                                    {"usage", {{"output_tokens", 6}}}});
+                               connection.write(http_response(200, body));
+                           });
+        server.start();
+
+        auto agent = make_anthropic_agent(server.base_url());
+        const AgentResult result = agent.run("user", "hi");
+        CHECK(result.ok());
+        CHECK(result.text == "cached");
+        REQUIRE(result.usage.has_value());
+        CHECK(result.usage->prompt_tokens == 35);
+        CHECK(result.usage->completion_tokens == 6);
+        CHECK(result.usage->total_tokens == 41);
+    }
 }

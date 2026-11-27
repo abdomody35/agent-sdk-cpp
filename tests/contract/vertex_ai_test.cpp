@@ -86,7 +86,7 @@ TEST_SUITE("vertex-ai contract")
         const auto request = server.request(0);
         CHECK(request.target ==
               "/v1/projects/my-project/locations/us-east5/publishers/anthropic/models/"
-              "claude-sonnet-4-5%4020250929:streamRawPredict");
+              "claude-sonnet-4-5@20250929:streamRawPredict");
         CHECK(request.header("authorization") == "Bearer test-vertex-token");
 
         const auto body = nlohmann::json::parse(request.body);
@@ -146,6 +146,6 @@ TEST_SUITE("vertex-ai contract")
         const auto request = server.request(0);
         CHECK(request.target ==
               "/v1/projects/my-project/locations/us-east5/publishers/anthropic/models/"
-              "claude-sonnet-4-5%4020250929:streamRawPredict");
+              "claude-sonnet-4-5@20250929:streamRawPredict");
     }
 }

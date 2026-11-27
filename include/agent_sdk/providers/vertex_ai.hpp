@@ -47,8 +47,10 @@ inline std::string vertex_ai_endpoint(const std::string &base_url,
     const std::string clean_model = strip_models_prefix(model);
     const std::string suffix =
         is_claude
-            ? ("publishers/anthropic/models/" + url_encode(clean_model) + ":streamRawPredict")
-            : ("publishers/google/models/" + url_encode(clean_model) + ":streamGenerateContent");
+            ? ("publishers/anthropic/models/" + url_encode_path_segment(clean_model) +
+               ":streamRawPredict")
+            : ("publishers/google/models/" + url_encode_path_segment(clean_model) +
+               ":streamGenerateContent");
 
     auto ensure_alt_sse = [&](std::string &query)
     {

@@ -99,6 +99,9 @@ TEST_SUITE("url")
     {
         CHECK(url_encode("a b/c?d") == "a%20b%2Fc%3Fd");
         CHECK(url_encode("safe-_.~AZaz09") == "safe-_.~AZaz09");
+        CHECK(url_encode_path_segment("claude-sonnet-4-5@20250929") ==
+              "claude-sonnet-4-5@20250929");
+        CHECK(url_encode_path_segment("a/b c") == "a%2Fb%20c");
     }
 
     TEST_CASE("provider endpoints preserve query strings and strip fragments")

@@ -105,10 +105,16 @@ TEST_SUITE("azure-openai contract")
         }
 
         {
-            auto agent = make_azure_agent(server.base_url(), {terminal_write_tool()});
+            AgentOptions options = fast_options(server.base_url());
+            options.model.tool_choice = "write_file";
+            auto agent = make_azure_agent(server.base_url(), {terminal_write_tool()}, options);
             const AgentResult ok = agent.run("user", "write");
             CHECK(ok.ok());
             CHECK(ok.stop_reason == StopReason::TerminalTool);
+
+            const auto body = nlohmann::json::parse(server.request(1).body);
+            CHECK(body["tool_choice"] ==
+                  nlohmann::json{{"type", "function"}, {"function", {{"name", "write_file"}}}});
         }
     }
 }

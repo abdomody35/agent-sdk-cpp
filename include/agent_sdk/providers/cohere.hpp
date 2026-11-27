@@ -7,6 +7,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -105,13 +106,13 @@ inline nlohmann::json cohere_messages(const std::vector<nlohmann::json> &message
     return converted;
 }
 
-inline std::string cohere_tool_choice(const std::string &choice)
+inline std::optional<std::string> cohere_tool_choice(const std::string &choice)
 {
-    if (choice == "required" || choice == "any")
-        return "REQUIRED";
     if (choice == "none")
-        return "NONE";
-    return "AUTO";
+        return std::string("NONE");
+    if (choice == "auto" || choice.empty())
+        return std::nullopt;
+    return std::string("REQUIRED");
 }
 
 class CohereAdapter : public ProviderAdapter
@@ -153,7 +154,13 @@ public:
         if (!options.model.stop.empty())
             body["stop_sequences"] = options.model.stop;
         if (options.model.tool_choice)
-            body["tool_choice"] = cohere_tool_choice(*options.model.tool_choice);
+        {
+            if (const auto mapped = cohere_tool_choice(*options.model.tool_choice))
+            {
+                if (*mapped != "REQUIRED" || body.contains("tools"))
+                    body["tool_choice"] = *mapped;
+            }
+        }
         if (options.model.enable_thinking)
         {
             body["thinking"] = {

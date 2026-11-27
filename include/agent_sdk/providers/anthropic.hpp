@@ -443,7 +443,14 @@ private:
             {
                 const auto &message = chunk["message"];
                 if (message.contains("usage") && message["usage"].is_object())
-                    input_tokens_ = json_token_count_or(message["usage"], "input_tokens", input_tokens_);
+                {
+                    const auto &u = message["usage"];
+                    const int base_input = json_token_count_or(u, "input_tokens", 0);
+                    const int cache_create = json_token_count_or(u, "cache_creation_input_tokens", 0);
+                    const int cache_read = json_token_count_or(u, "cache_read_input_tokens", 0);
+                    input_tokens_ = saturating_add_int(
+                        base_input, saturating_add_int(cache_create, cache_read));
+                }
                 if (message.contains("model") && message["model"].is_string())
                     turn_.finish_reason.clear();
             }

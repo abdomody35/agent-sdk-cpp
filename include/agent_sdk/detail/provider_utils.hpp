@@ -18,6 +18,15 @@ namespace agent_sdk
 namespace detail
 {
 
+inline nlohmann::json openai_tool_choice(const std::string &choice)
+{
+    if (choice == "auto" || choice == "none")
+        return nlohmann::json(choice);
+    if (choice == "required" || choice == "any")
+        return nlohmann::json("required");
+    return {{"type", "function"}, {"function", {{"name", choice}}}};
+}
+
 inline void apply_model_settings(nlohmann::json &body, const ModelSettings &settings)
 {
     if (settings.temperature)
@@ -28,8 +37,8 @@ inline void apply_model_settings(nlohmann::json &body, const ModelSettings &sett
         body["max_tokens"] = *settings.max_tokens;
     if (!settings.stop.empty())
         body["stop"] = settings.stop;
-    if (settings.tool_choice)
-        body["tool_choice"] = *settings.tool_choice;
+    if (settings.tool_choice && !settings.tool_choice->empty())
+        body["tool_choice"] = openai_tool_choice(*settings.tool_choice);
     if (settings.enable_thinking)
         body["enable_thinking"] = *settings.enable_thinking;
 }

@@ -86,16 +86,23 @@ inline nlohmann::json gemini_tools(const nlohmann::json &tool_schemas)
             if (schema.contains("function") && schema["function"].is_object())
             {
                 const auto &function = schema["function"];
-                nlohmann::json params =
-                    function.contains("parameters") && function["parameters"].is_object()
-                        ? function["parameters"]
-                        : nlohmann::json{{"type", "object"}};
-                if (!params.contains("type"))
-                    params["type"] = "object";
-                declarations.push_back({
+                nlohmann::json decl = {
                     {"name", json_string_or(function, "name")},
-                    {"description", json_string_or(function, "description")},
-                    {"parameters", std::move(params)}});
+                    {"description", json_string_or(function, "description")}};
+                if (function.contains("parameters") && function["parameters"].is_object())
+                {
+                    nlohmann::json params = function["parameters"];
+                    if (!params.contains("type"))
+                        params["type"] = "object";
+                    const bool is_object_schema =
+                        to_lower_ascii(json_string_or(params, "type")) == "object";
+                    const bool empty_properties =
+                        !params.contains("properties") ||
+                        (params["properties"].is_object() && params["properties"].empty());
+                    if (!is_object_schema || !empty_properties)
+                        decl["parameters"] = std::move(params);
+                }
+                declarations.push_back(std::move(decl));
             }
             else
             {

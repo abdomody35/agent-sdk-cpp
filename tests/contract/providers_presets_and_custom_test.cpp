@@ -123,10 +123,10 @@ TEST_SUITE("provider presets and custom adapters")
             {LlmProvider::GROQ, "https://api.groq.com/openai/v1", true},
             {LlmProvider::XAI, "https://api.x.ai/v1", true},
             {LlmProvider::MISTRAL, "https://api.mistral.ai/v1", false},
-            {LlmProvider::TOGETHER, "https://api.together.xyz/v1", true},
+            {LlmProvider::TOGETHER, "https://api.together.ai/v1", true},
             {LlmProvider::FIREWORKS, "https://api.fireworks.ai/inference/v1", true},
             {LlmProvider::CEREBRAS, "https://api.cerebras.ai/v1", true},
-            {LlmProvider::PERPLEXITY, "https://api.perplexity.ai", false},
+            {LlmProvider::PERPLEXITY, "https://api.perplexity.ai", true},
             {LlmProvider::NVIDIA, "https://integrate.api.nvidia.com/v1", true},
             {LlmProvider::SAMBANOVA, "https://api.sambanova.ai/v1", true},
             {LlmProvider::GITHUB_MODELS, "https://models.github.ai/inference", true},
@@ -135,6 +135,7 @@ TEST_SUITE("provider presets and custom adapters")
             {LlmProvider::LM_STUDIO, "http://localhost:1234/v1", false},
             {LlmProvider::LLAMA_CPP, "http://localhost:8080/v1", false},
             {LlmProvider::VLLM, "http://localhost:8000/v1", false},
+            {LlmProvider::UNSLOTH, "http://localhost:8888/v1", true},
         };
 
         ScenarioServer server;
@@ -247,11 +248,16 @@ TEST_SUITE("provider presets and custom adapters")
         server.start();
 
         AgentOptions options = fast_options(server.base_url() + "/v1");
+        options.model.tool_choice = "required";
         Agent agent(LlmProvider::MISTRAL, "mistral-large-latest", "sys", {echo_tool()}, options, "k");
         const AgentResult result = agent.run("user", "go");
         CHECK(result.ok());
         CHECK(result.text == "mistral done");
         CHECK(calls.load() == 2);
+
+        const auto req0_body = nlohmann::json::parse(server.request(0).body);
+        CHECK(req0_body["tool_choice"] == "any");
+        CHECK_FALSE(req0_body.contains("stream_options"));
     }
 
     TEST_CASE("custom ProviderAdapter works via constructor and Builder::adapter")

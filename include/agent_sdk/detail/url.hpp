@@ -191,6 +191,27 @@ inline std::string url_encode(const std::string &value)
     return escaped.str();
 }
 
+/// Percent-encode a single URI path segment while preserving RFC 3986 `@` (used by Vertex publisher IDs).
+inline std::string url_encode_path_segment(const std::string &value)
+{
+    std::ostringstream escaped;
+    escaped.fill('0');
+    escaped << std::hex << std::uppercase;
+
+    for (const char c : value)
+    {
+        const unsigned char byte = static_cast<unsigned char>(c);
+        if (std::isalnum(byte) || c == '-' || c == '_' || c == '.' || c == '~' || c == '@')
+        {
+            escaped << c;
+            continue;
+        }
+        escaped << '%' << std::setw(2) << static_cast<int>(byte);
+    }
+
+    return escaped.str();
+}
+
 /// Join a base URL and a suffix without producing a doubled or missing slash.
 inline std::string join_url(const std::string &base, const std::string &suffix)
 {

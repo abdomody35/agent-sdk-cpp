@@ -430,4 +430,40 @@ TEST_SUITE("gemini contract")
             CHECK(second.text == "second reply");
         }
     }
+
+    TEST_CASE("omits empty OBJECT parameters on zero-argument functionDeclarations")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(
+                                   200, gemini_text_stream("ok")));
+                           });
+        server.start();
+
+        auto zero_arg = makeTool(
+            "get_time", "Get current time", make_schema({}),
+            [](const nlohmann::json &) { return nlohmann::json{{"utc", "now"}}; });
+        auto agent = make_gemini_agent(server.base_url(), {zero_arg, echo_tool()});
+        CHECK(agent.run("user", "hi").ok());
+
+        const auto body = nlohmann::json::parse(server.request(0).body);
+        const auto &decls = body["tools"][0]["functionDeclarations"];
+        REQUIRE(decls.size() == 2);
+        const nlohmann::json *zero_decl = nullptr;
+        const nlohmann::json *echo_decl = nullptr;
+        for (const auto &decl : decls)
+        {
+            const std::string name = decl.value("name", std::string{});
+            if (name == "get_time")
+                zero_decl = &decl;
+            else if (name == "echo")
+                echo_decl = &decl;
+        }
+        REQUIRE(zero_decl != nullptr);
+        CHECK_FALSE(zero_decl->contains("parameters"));
+        REQUIRE(echo_decl != nullptr);
+        REQUIRE(echo_decl->contains("parameters"));
+        CHECK((*echo_decl)["parameters"]["properties"].contains("text"));
+    }
 }

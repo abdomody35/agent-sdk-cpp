@@ -228,4 +228,41 @@ TEST_SUITE("cohere contract")
         CHECK(result.text == "calling echodone");
         CHECK(calls.load() == 2);
     }
+
+    TEST_CASE("tool_choice omits auto and tools-absent REQUIRED while sending NONE")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(200, cohere_text_stream("ok")));
+                           });
+        server.start();
+
+        {
+            AgentOptions options = fast_options(server.base_url());
+            options.model.tool_choice = "auto";
+            auto agent = make_cohere_agent(server.base_url(), {echo_tool()}, options);
+            CHECK(agent.run("user", "hi").ok());
+            const auto body = nlohmann::json::parse(server.request(0).body);
+            CHECK_FALSE(body.contains("tool_choice"));
+        }
+
+        {
+            AgentOptions options = fast_options(server.base_url());
+            options.model.tool_choice = "required";
+            auto agent = make_cohere_agent(server.base_url(), {}, options);
+            CHECK(agent.run("user", "hi").ok());
+            const auto body = nlohmann::json::parse(server.request(1).body);
+            CHECK_FALSE(body.contains("tool_choice"));
+        }
+
+        {
+            AgentOptions options = fast_options(server.base_url());
+            options.model.tool_choice = "none";
+            auto agent = make_cohere_agent(server.base_url(), {echo_tool()}, options);
+            CHECK(agent.run("user", "hi").ok());
+            const auto body = nlohmann::json::parse(server.request(2).body);
+            CHECK(body["tool_choice"] == "NONE");
+        }
+    }
 }

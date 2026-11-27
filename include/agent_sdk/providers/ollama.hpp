@@ -40,6 +40,7 @@ inline std::string ollama_endpoint(const std::string &base_url)
 inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &messages)
 {
     nlohmann::json converted = nlohmann::json::array();
+    std::map<std::string, std::string> tool_call_names;
     for (const auto &message : messages)
     {
         if (!message.is_object())
@@ -50,7 +51,8 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
 
         nlohmann::json copy = message;
         copy.erase("thinking_blocks");
-        if (json_string_or(copy, "role") == "assistant" &&
+        const std::string role = json_string_or(copy, "role");
+        if (role == "assistant" &&
             copy.contains("tool_calls") && copy["tool_calls"].is_array())
         {
             for (auto &tool_call : copy["tool_calls"])
@@ -63,6 +65,11 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
                 }
 
                 auto &function = tool_call["function"];
+                const std::string call_id = json_string_or(tool_call, "id");
+                const std::string call_name = json_string_or(function, "name");
+                if (!call_id.empty() && !call_name.empty())
+                    tool_call_names[call_id] = call_name;
+
                 if (function.contains("arguments") && function["arguments"].is_string())
                 {
                     nlohmann::json parsed;
@@ -78,6 +85,21 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
                     }
                 }
             }
+        }
+        else if (role == "tool" && json_string_or(copy, "tool_name").empty())
+        {
+            std::string tool_name;
+            const std::string call_id = json_string_or(copy, "tool_call_id");
+            if (!call_id.empty())
+            {
+                const auto it = tool_call_names.find(call_id);
+                if (it != tool_call_names.end())
+                    tool_name = it->second;
+            }
+            if (tool_name.empty())
+                tool_name = json_string_or(copy, "name");
+            if (!tool_name.empty())
+                copy["tool_name"] = std::move(tool_name);
         }
         converted.push_back(std::move(copy));
     }

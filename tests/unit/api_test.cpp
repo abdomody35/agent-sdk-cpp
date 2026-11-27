@@ -514,6 +514,7 @@ TEST_SUITE("public API")
             {LlmProvider::LM_STUDIO, "lm_studio"},
             {LlmProvider::LLAMA_CPP, "llama_cpp"},
             {LlmProvider::VLLM, "vllm"},
+            {LlmProvider::UNSLOTH, "unsloth"},
             {LlmProvider::CUSTOM, "custom"},
         };
 
@@ -535,7 +536,7 @@ TEST_SUITE("public API")
         CHECK(detail::parse_provider("qwen") == LlmProvider::DASHSCOPE);
         CHECK(detail::parse_provider("lmstudio") == LlmProvider::LM_STUDIO);
         CHECK(detail::parse_provider("llamacpp") == LlmProvider::LLAMA_CPP);
-        CHECK(detail::parse_provider("unsloth") == LlmProvider::OPENAI_COMPATIBLE);
+        CHECK(detail::parse_provider("unsloth_studio") == LlmProvider::UNSLOTH);
 
         CHECK_THROWS_AS(detail::parse_provider("custom"), std::invalid_argument);
     }

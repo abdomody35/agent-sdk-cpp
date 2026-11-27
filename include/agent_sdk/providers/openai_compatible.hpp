@@ -223,6 +223,11 @@ public:
             body["tools"] = tool_schemas;
 
         apply_model_settings(body, options.model);
+        if (kind_ == LlmProvider::MISTRAL &&
+            body.contains("tool_choice") && body["tool_choice"] == "required")
+        {
+            body["tool_choice"] = "any";
+        }
         apply_extra_body(body, options.extra_body);
         apply_extra_body(body, run_options.extra_body);
 

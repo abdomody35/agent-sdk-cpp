@@ -47,7 +47,8 @@ enum class LlmProvider
     LM_STUDIO = 24,        ///< LM Studio local server (OpenAI-compatible)
     LLAMA_CPP = 25,        ///< llama.cpp server (OpenAI-compatible)
     VLLM = 26,             ///< vLLM OpenAI-compatible server
-    CUSTOM = 27            ///< User-supplied `ProviderAdapter`
+    UNSLOTH = 27,          ///< Unsloth Studio local server (OpenAI-compatible)
+    CUSTOM = 28            ///< User-supplied `ProviderAdapter`
 };
 
 inline const char *to_string(LlmProvider provider)
@@ -108,6 +109,8 @@ inline const char *to_string(LlmProvider provider)
         return "llama_cpp";
     case LlmProvider::VLLM:
         return "vllm";
+    case LlmProvider::UNSLOTH:
+        return "unsloth";
     case LlmProvider::CUSTOM:
         return "custom";
     }

@@ -626,4 +626,57 @@ TEST_SUITE("openai-compatible contract")
         CHECK(result.usage->completion_tokens == 0);
         CHECK(result.usage->total_tokens == 5);
     }
+
+    TEST_CASE("tool_choice formats named tools as OpenAI function objects and normalizes any")
+    {
+        ScenarioServer server;
+        server.set_handler([&](const ScenarioRequest &, RawConnection &connection)
+                           {
+                               connection.write(http_response(
+                                   200,
+                                   openai_tool_stream(
+                                       "write_file",
+                                       R"({"path":"out.txt","content":"forced"})",
+                                       "call_write")));
+                           });
+        server.start();
+
+        {
+            AgentOptions options = fast_options(server.base_url() + "/v1");
+            options.model.tool_choice = "write_file";
+            auto agent = make_openai_agent(server.base_url(), {terminal_write_tool()}, options);
+            const AgentResult result = agent.run("user", "write it");
+            CHECK(result.ok());
+            CHECK(result.stop_reason == StopReason::TerminalTool);
+
+            const auto body = nlohmann::json::parse(server.request(0).body);
+            CHECK(body["tool_choice"] ==
+                  nlohmann::json{{"type", "function"}, {"function", {{"name", "write_file"}}}});
+        }
+
+        {
+            AgentOptions options = fast_options(server.base_url() + "/v1");
+            options.model.tool_choice = "any";
+            auto agent = make_openai_agent(server.base_url(), {terminal_write_tool()}, options);
+            CHECK(agent.run("user", "write it").ok());
+            const auto body = nlohmann::json::parse(server.request(1).body);
+            CHECK(body["tool_choice"] == "required");
+        }
+
+        {
+            AgentOptions options = fast_options(server.base_url() + "/v1");
+            options.model.tool_choice = "auto";
+            auto agent = make_openai_agent(server.base_url(), {terminal_write_tool()}, options);
+            CHECK(agent.run("user", "write it").ok());
+            CHECK(nlohmann::json::parse(server.request(2).body)["tool_choice"] == "auto");
+        }
+
+        {
+            AgentOptions options = fast_options(server.base_url() + "/v1");
+            options.model.tool_choice = "none";
+            auto agent = make_openai_agent(server.base_url(), {terminal_write_tool()}, options);
+            CHECK(agent.run("user", "write it").ok());
+            CHECK(nlohmann::json::parse(server.request(3).body)["tool_choice"] == "none");
+        }
+    }
 }
