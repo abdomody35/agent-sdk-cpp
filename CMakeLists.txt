@@ -83,8 +83,10 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
         tests/contract/multimodal_test.cpp
         tests/contract/mcp_test.cpp
         tests/contract/memory_and_compaction_test.cpp
+        tests/contract/realtime_test.cpp
         tests/unit/multimodal_and_base64_test.cpp
         tests/unit/memory_test.cpp
+        tests/unit/realtime_test.cpp
         tests/adversarial/robustness_test.cpp
     )
     if(AGENT_SDK_ENABLE_HTTPS)
@@ -254,6 +256,25 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
         endif()
         agent_sdk_apply_warnings(agent_sdk_core_enable_memory_tests)
         add_test(NAME agent_sdk_core_enable_memory_tests COMMAND agent_sdk_core_enable_memory_tests)
+
+        # Selective CORE_ONLY + ENABLE_REALTIME on standalone header.
+        add_executable(agent_sdk_core_enable_realtime_tests
+            tests/main.cpp
+            tests/standalone/core_enable_realtime_test.cpp
+        )
+        add_dependencies(agent_sdk_core_enable_realtime_tests agent_sdk_copy_standalone_header)
+        target_include_directories(agent_sdk_core_enable_realtime_tests PRIVATE
+            ${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/standalone
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
+        )
+        target_compile_features(agent_sdk_core_enable_realtime_tests PRIVATE cxx_std_17)
+        target_link_libraries(agent_sdk_core_enable_realtime_tests PRIVATE Threads::Threads)
+        if(AGENT_SDK_ENABLE_HTTPS)
+            target_compile_definitions(agent_sdk_core_enable_realtime_tests PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+            target_link_libraries(agent_sdk_core_enable_realtime_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        endif()
+        agent_sdk_apply_warnings(agent_sdk_core_enable_realtime_tests)
+        add_test(NAME agent_sdk_core_enable_realtime_tests COMMAND agent_sdk_core_enable_realtime_tests)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk.h")
@@ -409,6 +430,25 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
     agent_sdk_apply_warnings(agent_sdk_no_memory_tests)
     add_test(NAME agent_sdk_no_memory_tests COMMAND agent_sdk_no_memory_tests)
 
+    # Modular headers compiled with AGENT_SDK_NO_REALTIME while keeping other modules enabled.
+    add_executable(agent_sdk_no_realtime_tests
+        tests/main.cpp
+        tests/standalone/no_realtime_test.cpp
+    )
+    target_include_directories(agent_sdk_no_realtime_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
+    )
+    target_compile_features(agent_sdk_no_realtime_tests PRIVATE cxx_std_17)
+    target_link_libraries(agent_sdk_no_realtime_tests PRIVATE Threads::Threads)
+    if(AGENT_SDK_ENABLE_HTTPS)
+        target_compile_definitions(agent_sdk_no_realtime_tests PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+        target_link_libraries(agent_sdk_no_realtime_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    agent_sdk_apply_warnings(agent_sdk_no_realtime_tests)
+    add_test(NAME agent_sdk_no_realtime_tests COMMAND agent_sdk_no_realtime_tests)
+
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(
@@ -427,12 +467,14 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
             agent_sdk_core_enable_mcp_tests
             agent_sdk_core_enable_multimodal_tests
             agent_sdk_core_enable_memory_tests
+            agent_sdk_core_enable_realtime_tests
             agent_sdk_legacy_header_tests
             agent_sdk_single_header_tests
             agent_sdk_http_only_tests
             agent_sdk_no_mcp_tests
             agent_sdk_no_multimodal_tests
-            agent_sdk_no_memory_tests)
+            agent_sdk_no_memory_tests
+            agent_sdk_no_realtime_tests)
             if(TARGET ${target})
                 target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
                 target_link_options(${target} PRIVATE -fsanitize=address,undefined)
@@ -454,6 +496,7 @@ if(AGENT_SDK_BUILD_EXAMPLES)
         custom_provider
         mcp_and_multimodal
         memory_and_compaction
+        realtime_session
     )
     if(AGENT_SDK_ENABLE_HTTPS)
         list(APPEND AGENT_SDK_EXAMPLES openrouter_example)

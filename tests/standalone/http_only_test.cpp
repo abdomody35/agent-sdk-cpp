@@ -52,4 +52,16 @@ TEST_SUITE("http-only build")
         CHECK(result.error->code == ErrorCode::NetworkError);
         CHECK(result.error->detail.find("CPPHTTPLIB_OPENSSL_SUPPORT") != std::string::npos);
     }
+
+    TEST_CASE("wss URLs fail cleanly when OpenSSL support is disabled")
+    {
+        realtime::HttplibWebSocketTransport ws_transport;
+        realtime::RealtimeOptions rt_opts;
+        const realtime::RealtimeResult r =
+            ws_transport.connect("wss://127.0.0.1:1/rt", {}, rt_opts);
+        CHECK_FALSE(r.ok);
+        REQUIRE(r.error.has_value());
+        CHECK(r.error->code == ErrorCode::InvalidConfig);
+        CHECK(r.error->message.find("CPPHTTPLIB_OPENSSL_SUPPORT") != std::string::npos);
+    }
 }

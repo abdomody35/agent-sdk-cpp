@@ -70,6 +70,16 @@
 #endif
 #endif
 
+#ifndef AGENT_SDK_HAS_REALTIME
+#if defined(AGENT_SDK_NO_REALTIME)
+#define AGENT_SDK_HAS_REALTIME 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_REALTIME)
+#define AGENT_SDK_HAS_REALTIME 0
+#else
+#define AGENT_SDK_HAS_REALTIME 1
+#endif
+#endif
+
 // ---------------------------------------------------------------------------
 // agent_sdk/version.hpp
 // ---------------------------------------------------------------------------
@@ -68634,6 +68644,2133 @@ private:
 } // namespace agent_sdk
 
 #endif // AGENT_SDK_HAS_MCP
+
+// ---------------------------------------------------------------------------
+// agent_sdk/realtime/types.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_REALTIME
+
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+namespace realtime
+{
+
+enum class RealtimeProvider
+{
+    OpenAiRealtime,
+    GeminiLive
+};
+
+inline const char *to_string(RealtimeProvider provider)
+{
+    switch (provider)
+    {
+    case RealtimeProvider::OpenAiRealtime:
+        return "openai_realtime";
+    case RealtimeProvider::GeminiLive:
+        return "gemini_live";
+    }
+    return "openai_realtime";
+}
+
+inline RealtimeProvider realtime_provider_from_string(const std::string &name)
+{
+    const std::string lower = detail::to_lower_ascii(name);
+    if (lower == "openai" || lower == "openai_realtime" || lower == "openai-realtime")
+        return RealtimeProvider::OpenAiRealtime;
+    if (lower == "gemini" || lower == "gemini_live" || lower == "gemini-live" || lower == "google")
+        return RealtimeProvider::GeminiLive;
+    throw std::invalid_argument("unknown realtime provider: " + name);
+}
+
+enum class AudioFormat
+{
+    Pcm16,
+    G711Ulaw,
+    G711Alaw
+};
+
+inline const char *to_string(AudioFormat fmt)
+{
+    switch (fmt)
+    {
+    case AudioFormat::Pcm16:
+        return "pcm16";
+    case AudioFormat::G711Ulaw:
+        return "g711_ulaw";
+    case AudioFormat::G711Alaw:
+        return "g711_alaw";
+    }
+    return "pcm16";
+}
+
+enum class RealtimeEventType
+{
+    SessionCreated,
+    SessionUpdated,
+    InputSpeechStarted,
+    InputSpeechStopped,
+    InputAudioTranscript,
+    TextDelta,
+    TextDone,
+    AudioDelta,
+    AudioDone,
+    AudioTranscriptDelta,
+    AudioTranscriptDone,
+    ToolCall,
+    ResponseDone,
+    UsageUpdate,
+    Interrupted,
+    Error,
+    Closed,
+    Raw
+};
+
+inline const char *to_string(RealtimeEventType type)
+{
+    switch (type)
+    {
+    case RealtimeEventType::SessionCreated:
+        return "session_created";
+    case RealtimeEventType::SessionUpdated:
+        return "session_updated";
+    case RealtimeEventType::InputSpeechStarted:
+        return "input_speech_started";
+    case RealtimeEventType::InputSpeechStopped:
+        return "input_speech_stopped";
+    case RealtimeEventType::InputAudioTranscript:
+        return "input_audio_transcript";
+    case RealtimeEventType::TextDelta:
+        return "text_delta";
+    case RealtimeEventType::TextDone:
+        return "text_done";
+    case RealtimeEventType::AudioDelta:
+        return "audio_delta";
+    case RealtimeEventType::AudioDone:
+        return "audio_done";
+    case RealtimeEventType::AudioTranscriptDelta:
+        return "audio_transcript_delta";
+    case RealtimeEventType::AudioTranscriptDone:
+        return "audio_transcript_done";
+    case RealtimeEventType::ToolCall:
+        return "tool_call";
+    case RealtimeEventType::ResponseDone:
+        return "response_done";
+    case RealtimeEventType::UsageUpdate:
+        return "usage_update";
+    case RealtimeEventType::Interrupted:
+        return "interrupted";
+    case RealtimeEventType::Error:
+        return "error";
+    case RealtimeEventType::Closed:
+        return "closed";
+    case RealtimeEventType::Raw:
+        return "raw";
+    }
+    return "raw";
+}
+
+struct RealtimeEvent
+{
+    RealtimeEventType type = RealtimeEventType::Raw;
+    std::string event_id;
+    std::string response_id;
+    std::string item_id;
+    std::string text;
+    std::string audio_bytes;
+    std::string audio_mime_type;
+    std::optional<agent_sdk::ToolCall> tool_call;
+    bool tool_arguments_valid = true;
+    std::string tool_parse_error;
+    std::optional<agent_sdk::Usage> usage;
+    std::optional<agent_sdk::Error> error;
+    nlohmann::json raw = nlohmann::json::object();
+};
+
+struct RealtimeResult
+{
+    bool ok = false;
+    std::optional<agent_sdk::Error> error;
+
+    static RealtimeResult success()
+    {
+        RealtimeResult r;
+        r.ok = true;
+        return r;
+    }
+
+    static RealtimeResult failure(agent_sdk::Error err)
+    {
+        RealtimeResult r;
+        r.ok = false;
+        r.error = std::move(err);
+        return r;
+    }
+};
+
+struct RealtimeOptions
+{
+    RealtimeProvider provider = RealtimeProvider::OpenAiRealtime;
+    std::string url;
+    std::string model = "gpt-4o-realtime-preview";
+    std::string api_key;
+    std::string system_instructions;
+    std::string voice;
+    std::vector<std::string> modalities = {"text", "audio"};
+    AudioFormat input_audio_format = AudioFormat::Pcm16;
+    AudioFormat output_audio_format = AudioFormat::Pcm16;
+    int input_audio_sample_rate = 24000;
+    int output_audio_sample_rate = 24000;
+    std::optional<double> temperature;
+    std::optional<int> max_output_tokens;
+    bool enable_input_transcription = true;
+    std::string input_transcription_model = "whisper-1";
+    bool auto_execute_tools = true;
+    bool emit_raw_events = false;
+    std::size_t max_event_queue_size = 1024;
+    std::size_t max_frame_bytes = 16ULL * 1024ULL * 1024ULL;
+    std::chrono::milliseconds read_poll_interval{250};
+    HttpOptions http;
+    std::map<std::string, std::string> extra_headers;
+    nlohmann::json extra_session_config = nlohmann::json::object();
+
+    void validate() const
+    {
+        if (model.empty())
+            throw std::invalid_argument("realtime model must not be empty");
+        if (input_audio_sample_rate <= 0)
+            throw std::invalid_argument("realtime input_audio_sample_rate must be positive");
+        if (output_audio_sample_rate <= 0)
+            throw std::invalid_argument("realtime output_audio_sample_rate must be positive");
+        if (temperature && (!std::isfinite(*temperature) || *temperature < 0.0 || *temperature > 2.0))
+            throw std::invalid_argument("realtime temperature must be in [0.0, 2.0]");
+        if (max_output_tokens && *max_output_tokens <= 0)
+            throw std::invalid_argument("realtime max_output_tokens must be positive");
+        if (max_event_queue_size == 0)
+            throw std::invalid_argument("realtime max_event_queue_size must be positive");
+        constexpr std::size_t kMaxWsFrameBytes = 16ULL * 1024ULL * 1024ULL;
+        if (max_frame_bytes == 0 || max_frame_bytes > kMaxWsFrameBytes)
+            throw std::invalid_argument("realtime max_frame_bytes must be in (0, 16MiB]");
+        constexpr long long kMaxTimeoutMs = static_cast<long long>(std::numeric_limits<int>::max());
+        if (read_poll_interval.count() <= 0 || read_poll_interval.count() > kMaxTimeoutMs)
+            throw std::invalid_argument("realtime read_poll_interval is out of range");
+        if (http.connect_timeout.count() <= 0 || http.connect_timeout.count() > kMaxTimeoutMs)
+            throw std::invalid_argument("realtime connect_timeout is out of range");
+        if (http.write_timeout.count() <= 0 || http.write_timeout.count() > kMaxTimeoutMs)
+            throw std::invalid_argument("realtime write_timeout is out of range");
+        if (!extra_session_config.is_object())
+            throw std::invalid_argument("realtime extra_session_config must be a JSON object");
+    }
+};
+
+} // namespace realtime
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_REALTIME
+
+// ---------------------------------------------------------------------------
+// agent_sdk/realtime/transport.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_REALTIME
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+
+
+
+namespace agent_sdk
+{
+namespace realtime
+{
+namespace detail_realtime
+{
+
+inline std::string bound_and_redact(std::string text)
+{
+    if (text.empty())
+        return {};
+    if (text.size() > 65536U)
+        text.resize(65536U);
+    std::string clean = detail::redact_secrets(text);
+    return clean.size() <= 4096U
+               ? clean
+               : (detail::utf8_truncate_prefix(clean, 4096U) + "...");
+}
+
+inline std::string sanitize_tool_error(const std::string &text)
+{
+    return bound_and_redact(text);
+}
+
+inline std::string bounded_redacted_json(const nlohmann::json &value)
+{
+    return bound_and_redact(detail::safe_json_dump(value));
+}
+
+inline Error make_error(ErrorCode code,
+                        std::string message,
+                        std::string detail_msg = {},
+                        bool retryable = false,
+                        int http_status = 0)
+{
+    Error err;
+    err.code = code;
+    err.message = bound_and_redact(std::move(message));
+    err.detail = bound_and_redact(std::move(detail_msg));
+    err.retryable = retryable;
+    err.http_status = http_status;
+    return err;
+}
+
+inline std::string normalize_ws_url(const std::string &raw,
+                                    std::string &out_scheme,
+                                    std::string &out_error)
+{
+    out_scheme.clear();
+    out_error.clear();
+
+    std::string trimmed = detail::trim_copy(raw);
+    const auto frag_pos = trimmed.find('#');
+    if (frag_pos != std::string::npos)
+        trimmed.erase(frag_pos);
+
+    const auto scheme_sep = trimmed.find("://");
+    if (scheme_sep == std::string::npos || scheme_sep == 0)
+    {
+        out_error = "realtime WebSocket URL must include ws:// or wss:// scheme";
+        return {};
+    }
+
+    out_scheme = detail::to_lower_ascii(trimmed.substr(0, scheme_sep));
+    if (out_scheme != "ws" && out_scheme != "wss")
+    {
+        out_error = "unsupported realtime URL scheme '" + out_scheme + "' (expected ws or wss)";
+        return {};
+    }
+
+    const std::string rest = trimmed.substr(scheme_sep + 3);
+    const auto path_pos = rest.find('/');
+    const auto query_pos = rest.find('?');
+    const auto authority_end = std::min(path_pos, query_pos);
+    if (rest.empty() || authority_end == 0)
+    {
+        out_error = "realtime WebSocket URL missing host";
+        return {};
+    }
+
+    // Ignore slashes inside query strings when checking whether a path is present.
+    const bool has_path =
+        (path_pos != std::string::npos) &&
+        (query_pos == std::string::npos || path_pos < query_pos);
+    if (!has_path)
+    {
+        if (query_pos == std::string::npos)
+            return out_scheme + "://" + rest + "/";
+        return out_scheme + "://" + rest.substr(0, query_pos) + "/" + rest.substr(query_pos);
+    }
+
+    return out_scheme + "://" + rest;
+}
+
+} // namespace detail_realtime
+
+enum class WsReadStatus
+{
+    Text,
+    Binary,
+    Timeout,
+    Closed,
+    Error
+};
+
+struct WsReadResult
+{
+    WsReadStatus status = WsReadStatus::Closed;
+    std::string payload;
+    std::string error_message;
+    int close_code = 1000;
+};
+
+class WebSocketTransport
+{
+public:
+    virtual ~WebSocketTransport() = default;
+
+    virtual RealtimeResult connect(const std::string &url,
+                                   const std::map<std::string, std::string> &headers,
+                                   const RealtimeOptions &options) = 0;
+
+    virtual WsReadResult read() = 0;
+    virtual RealtimeResult send_text(const std::string &text) = 0;
+    virtual RealtimeResult send_binary(const std::string &data) = 0;
+    virtual void close() = 0;
+    virtual bool is_open() const = 0;
+};
+
+class HttplibWebSocketTransport : public WebSocketTransport
+{
+public:
+    ~HttplibWebSocketTransport() override { close(); }
+
+    RealtimeResult connect(const std::string &url,
+                           const std::map<std::string, std::string> &headers,
+                           const RealtimeOptions &options) override
+    {
+        std::lock_guard<std::mutex> connect_lock(connect_mutex_);
+        close();
+
+        std::string scheme;
+        std::string url_err;
+        const std::string normalized_url = detail_realtime::normalize_ws_url(url, scheme, url_err);
+        if (normalized_url.empty())
+            return RealtimeResult::failure(detail_realtime::make_error(ErrorCode::InvalidConfig, url_err));
+
+        if (scheme == "wss")
+        {
+#ifndef CPPHTTPLIB_SSL_ENABLED
+            return RealtimeResult::failure(detail_realtime::make_error(
+                ErrorCode::InvalidConfig,
+                "wss:// realtime transport requires HTTPS/OpenSSL support (CPPHTTPLIB_OPENSSL_SUPPORT)"));
+#endif
+        }
+
+        detail::register_header_secrets(headers);
+        httplib::Headers ws_headers;
+        for (const auto &kv : headers)
+            ws_headers.emplace(kv.first, kv.second);
+
+        std::shared_ptr<httplib::ws::WebSocketClient> client;
+        try
+        {
+            client = std::make_shared<httplib::ws::WebSocketClient>(normalized_url, ws_headers);
+        }
+        catch (const std::exception &e)
+        {
+            return RealtimeResult::failure(detail_realtime::make_error(
+                ErrorCode::InvalidConfig, "invalid WebSocket URL", e.what()));
+        }
+
+        if (!client->is_valid())
+        {
+            return RealtimeResult::failure(detail_realtime::make_error(
+                ErrorCode::InvalidConfig, "invalid WebSocket client URL or TLS configuration"));
+        }
+
+        client->set_connection_timeout(options.http.connect_timeout);
+        client->set_write_timeout(options.http.write_timeout);
+        client->set_tcp_nodelay(true);
+
+#ifdef CPPHTTPLIB_SSL_ENABLED
+        client->enable_server_certificate_verification(options.http.verify_ssl);
+        client->enable_server_hostname_verification(options.http.verify_ssl);
+        if (!options.http.ca_cert_path.empty())
+            client->set_ca_cert_path(options.http.ca_cert_path);
+#endif
+
+        const httplib::ws::Result res = client->connect();
+        if (!res)
+        {
+            const int status = res.status();
+            const std::string err_str = httplib::to_string(res.error());
+            if (status == 401 || status == 403)
+            {
+                return RealtimeResult::failure(detail_realtime::make_error(
+                    ErrorCode::AuthError,
+                    "Realtime WebSocket authentication failed",
+                    "HTTP " + std::to_string(status),
+                    false,
+                    status));
+            }
+            if (status == 429)
+            {
+                return RealtimeResult::failure(detail_realtime::make_error(
+                    ErrorCode::RateLimited,
+                    "Realtime WebSocket rate limited",
+                    "HTTP 429",
+                    true,
+                    status));
+            }
+            if (status >= 500)
+            {
+                return RealtimeResult::failure(detail_realtime::make_error(
+                    ErrorCode::ServerError,
+                    "Realtime WebSocket server error",
+                    "HTTP " + std::to_string(status),
+                    true,
+                    status));
+            }
+            if (status > 0)
+            {
+                return RealtimeResult::failure(detail_realtime::make_error(
+                    ErrorCode::HttpError,
+                    "Realtime WebSocket upgrade rejected",
+                    "HTTP " + std::to_string(status),
+                    false,
+                    status));
+            }
+
+            const auto herr = res.error();
+            const bool is_timeout = (herr == httplib::Error::ConnectionTimeout ||
+                                     herr == httplib::Error::Timeout ||
+                                     herr == httplib::Error::Read ||
+                                     herr == httplib::Error::Write);
+#ifdef CPPHTTPLIB_SSL_ENABLED
+            const bool is_ssl = (herr == httplib::Error::SSLConnection ||
+                                 herr == httplib::Error::SSLServerVerification ||
+                                 herr == httplib::Error::SSLServerHostnameVerification ||
+                                 herr == httplib::Error::SSLLoadingCerts);
+#else
+            constexpr bool is_ssl = false;
+#endif
+            return RealtimeResult::failure(detail_realtime::make_error(
+                is_timeout ? ErrorCode::Timeout : ErrorCode::NetworkError,
+                "Realtime WebSocket connection failed: " + err_str,
+                {},
+                !is_ssl));
+        }
+
+        // Apply poll timeout only after TLS + Upgrade handshakes finish so WAN connect() isn't capped.
+        client->set_read_timeout(options.read_poll_interval);
+
+        std::lock_guard<std::mutex> lock(client_mutex_);
+        client_ = std::move(client);
+        closed_ = false;
+        return RealtimeResult::success();
+    }
+
+    WsReadResult read() override
+    {
+        std::shared_ptr<httplib::ws::WebSocketClient> client;
+        {
+            std::lock_guard<std::mutex> lock(client_mutex_);
+            client = client_;
+        }
+        WsReadResult out;
+        if (!client || !client->is_open())
+        {
+            out.status = WsReadStatus::Closed;
+            return out;
+        }
+
+        std::string msg;
+        const httplib::ws::ReadResult rr = client->read(msg);
+        switch (rr)
+        {
+        case httplib::ws::ReadResult::Text:
+            out.status = WsReadStatus::Text;
+            out.payload = std::move(msg);
+            return out;
+        case httplib::ws::ReadResult::Binary:
+            out.status = WsReadStatus::Binary;
+            out.payload = std::move(msg);
+            return out;
+        case httplib::ws::ReadResult::Timeout:
+            out.status = WsReadStatus::Timeout;
+            return out;
+        case httplib::ws::ReadResult::Fail:
+            // Note: cpp-httplib returns Fail both for remote Close frames and mid-stream drops.
+            out.status = WsReadStatus::Closed;
+            return out;
+        }
+        out.status = WsReadStatus::Closed;
+        return out;
+    }
+
+    RealtimeResult send_text(const std::string &text) override
+    {
+        std::shared_ptr<httplib::ws::WebSocketClient> client;
+        {
+            std::lock_guard<std::mutex> lock(client_mutex_);
+            client = client_;
+        }
+        if (!client || !client->is_open())
+        {
+            return RealtimeResult::failure(detail_realtime::make_error(
+                ErrorCode::NetworkError, "Realtime WebSocket is not open"));
+        }
+        if (!client->send(text))
+        {
+            return RealtimeResult::failure(detail_realtime::make_error(
+                ErrorCode::NetworkError, "Failed sending WebSocket text frame", {}, true));
+        }
+        return RealtimeResult::success();
+    }
+
+    RealtimeResult send_binary(const std::string &data) override
+    {
+        std::shared_ptr<httplib::ws::WebSocketClient> client;
+        {
+            std::lock_guard<std::mutex> lock(client_mutex_);
+            client = client_;
+        }
+        if (!client || !client->is_open())
+        {
+            return RealtimeResult::failure(detail_realtime::make_error(
+                ErrorCode::NetworkError, "Realtime WebSocket is not open"));
+        }
+        if (!client->send(data.data(), data.size()))
+        {
+            return RealtimeResult::failure(detail_realtime::make_error(
+                ErrorCode::NetworkError, "Failed sending WebSocket binary frame", {}, true));
+        }
+        return RealtimeResult::success();
+    }
+
+    void close() override
+    {
+        std::shared_ptr<httplib::ws::WebSocketClient> client;
+        {
+            std::lock_guard<std::mutex> lock(client_mutex_);
+            if (closed_ && !client_)
+                return;
+            closed_ = true;
+            client = std::move(client_);
+        }
+        if (client)
+            client->close(httplib::ws::CloseStatus::Normal, "closing");
+    }
+
+    bool is_open() const override
+    {
+        std::lock_guard<std::mutex> lock(client_mutex_);
+        return !closed_ && client_ && client_->is_open();
+    }
+
+private:
+    mutable std::mutex connect_mutex_;
+    mutable std::mutex client_mutex_;
+    std::shared_ptr<httplib::ws::WebSocketClient> client_;
+    bool closed_ = false;
+};
+
+} // namespace realtime
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_REALTIME
+
+// ---------------------------------------------------------------------------
+// agent_sdk/realtime/protocol.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_REALTIME
+
+#include <cctype>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+namespace realtime
+{
+namespace detail_realtime
+{
+
+inline std::string to_upper_ascii(const std::string &text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (const unsigned char uc : text)
+        out.push_back(static_cast<char>(std::toupper(uc)));
+    return out;
+}
+
+inline std::string default_realtime_url(const RealtimeOptions &options)
+{
+    if (!options.url.empty())
+        return options.url;
+
+    switch (options.provider)
+    {
+    case RealtimeProvider::OpenAiRealtime:
+        return "wss://api.openai.com/v1/realtime?model=" + detail::url_encode(options.model);
+    case RealtimeProvider::GeminiLive:
+        return "wss://generativelanguage.googleapis.com/ws/"
+               "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+    }
+    return {};
+}
+
+inline std::map<std::string, std::string> build_connect_headers(const RealtimeOptions &options)
+{
+    std::map<std::string, std::string> headers;
+    switch (options.provider)
+    {
+    case RealtimeProvider::OpenAiRealtime:
+        if (!options.api_key.empty())
+            headers["Authorization"] = "Bearer " + options.api_key;
+        headers["OpenAI-Beta"] = "realtime=v1";
+        break;
+    case RealtimeProvider::GeminiLive:
+        if (!options.api_key.empty())
+            headers["x-goog-api-key"] = options.api_key;
+        break;
+    }
+    for (const auto &kv : options.extra_headers)
+        headers[kv.first] = kv.second;
+    return headers;
+}
+
+inline std::string audio_mime_for_format(AudioFormat fmt, int sample_rate)
+{
+    switch (fmt)
+    {
+    case AudioFormat::Pcm16:
+        return "audio/pcm;rate=" + std::to_string(sample_rate > 0 ? sample_rate : 24000);
+    case AudioFormat::G711Ulaw:
+        return "audio/pcmu";
+    case AudioFormat::G711Alaw:
+        return "audio/pcma";
+    }
+    return "audio/pcm;rate=24000";
+}
+
+inline std::optional<nlohmann::json> unwrap_tool_parameters(
+    const nlohmann::json &schema,
+    bool omit_empty_for_gemini)
+{
+    nlohmann::json params = {
+        {"type", "object"},
+        {"properties", nlohmann::json::object()}};
+
+    if (schema.is_object())
+    {
+        if (schema.contains("function") && schema["function"].is_object())
+        {
+            const auto &fn = schema["function"];
+            if (fn.contains("parameters") && fn["parameters"].is_object())
+                params = fn["parameters"];
+        }
+        else if (detail::to_lower_ascii(detail::json_string_or(schema, "type")) != "function")
+        {
+            params = schema;
+        }
+    }
+
+    if (!params.contains("type"))
+        params["type"] = "object";
+
+    if (omit_empty_for_gemini)
+    {
+        const bool is_obj =
+            detail::to_lower_ascii(detail::json_string_or(params, "type")) == "object";
+        const bool empty_props =
+            !params.contains("properties") ||
+            (params["properties"].is_object() && params["properties"].empty());
+        if (is_obj && empty_props)
+            return std::nullopt;
+    }
+
+    return params;
+}
+
+inline nlohmann::json encode_session_init(
+    const RealtimeOptions &options,
+    const std::vector<std::shared_ptr<Tool>> &tools)
+{
+    if (options.provider == RealtimeProvider::OpenAiRealtime)
+    {
+        const std::string effective_voice =
+            options.voice.empty() ? std::string("alloy") : options.voice;
+        nlohmann::json session = {
+            {"modalities", options.modalities},
+            {"voice", effective_voice},
+            {"input_audio_format", to_string(options.input_audio_format)},
+            {"output_audio_format", to_string(options.output_audio_format)}};
+        if (!options.system_instructions.empty())
+            session["instructions"] = options.system_instructions;
+        if (options.enable_input_transcription && !options.input_transcription_model.empty())
+            session["input_audio_transcription"] = {{"model", options.input_transcription_model}};
+        if (options.temperature)
+            session["temperature"] = *options.temperature;
+        if (options.max_output_tokens)
+            session["max_response_output_tokens"] = *options.max_output_tokens;
+
+        if (!tools.empty())
+        {
+            nlohmann::json decls = nlohmann::json::array();
+            for (const auto &tool : tools)
+            {
+                if (!tool)
+                    continue;
+                const auto params = unwrap_tool_parameters(tool->getSchema(), false);
+                decls.push_back({
+                    {"type", "function"},
+                    {"name", tool->getName()},
+                    {"description", tool->getDescription()},
+                    {"parameters", *params}});
+            }
+            if (!decls.empty())
+                session["tools"] = std::move(decls);
+        }
+
+        if (options.extra_session_config.is_object() && !options.extra_session_config.empty())
+            detail::merge_into(session, options.extra_session_config);
+
+        return {{"type", "session.update"}, {"session", std::move(session)}};
+    }
+
+    // Gemini Live BidiGenerateContent setup payload
+    const std::string clean_model =
+        options.model.rfind("models/", 0) == 0 ? options.model : ("models/" + options.model);
+
+    bool has_text = false;
+    bool has_audio = false;
+    std::vector<std::string> upper_modalities;
+    for (const auto &m : options.modalities)
+    {
+        const std::string upper = to_upper_ascii(m);
+        if (upper.empty())
+            continue;
+        if (upper == "TEXT")
+            has_text = true;
+        else if (upper == "AUDIO")
+            has_audio = true;
+        upper_modalities.push_back(upper);
+    }
+
+    nlohmann::json response_modalities = nlohmann::json::array();
+    // Gemini Live rejects ["TEXT", "AUDIO"] together; audio + text sessions use ["AUDIO"] + outputAudioTranscription.
+    if (has_text && has_audio)
+        response_modalities.push_back("AUDIO");
+    else
+    {
+        for (const auto &u : upper_modalities)
+            response_modalities.push_back(u);
+    }
+
+    nlohmann::json gen_config = {{"responseModalities", std::move(response_modalities)}};
+    if (has_audio && !options.voice.empty())
+    {
+        gen_config["speechConfig"] = {
+            {"voiceConfig",
+             {{"prebuiltVoiceConfig", {{"voiceName", options.voice}}}}}};
+    }
+    if (options.temperature)
+        gen_config["temperature"] = *options.temperature;
+    if (options.max_output_tokens)
+        gen_config["maxOutputTokens"] = *options.max_output_tokens;
+
+    nlohmann::json setup = {
+        {"model", clean_model},
+        {"generationConfig", std::move(gen_config)}};
+
+    if (has_text && has_audio)
+        setup["outputAudioTranscription"] = nlohmann::json::object();
+    if (options.enable_input_transcription)
+        setup["inputAudioTranscription"] = nlohmann::json::object();
+
+    if (!options.system_instructions.empty())
+    {
+        setup["systemInstruction"] = {
+            {"parts", nlohmann::json::array({{{"text", options.system_instructions}}})}};
+    }
+
+    if (!tools.empty())
+    {
+        nlohmann::json decls = nlohmann::json::array();
+        for (const auto &tool : tools)
+        {
+            if (!tool)
+                continue;
+            nlohmann::json decl = {
+                {"name", tool->getName()},
+                {"description", tool->getDescription()}};
+            if (const auto params = unwrap_tool_parameters(tool->getSchema(), true))
+                decl["parameters"] = *params;
+            decls.push_back(std::move(decl));
+        }
+        if (!decls.empty())
+            setup["tools"] = nlohmann::json::array({{{"functionDeclarations", std::move(decls)}}});
+    }
+
+    if (options.extra_session_config.is_object() && !options.extra_session_config.empty())
+        detail::merge_into(setup, options.extra_session_config);
+
+    return {{"setup", std::move(setup)}};
+}
+
+inline std::vector<nlohmann::json> encode_text_turn(
+    const RealtimeOptions &options,
+    const std::string &text,
+    bool trigger_response)
+{
+    if (options.provider == RealtimeProvider::OpenAiRealtime)
+    {
+        std::vector<nlohmann::json> frames;
+        frames.push_back({
+            {"type", "conversation.item.create"},
+            {"item",
+             {{"type", "message"},
+              {"role", "user"},
+              {"content", nlohmann::json::array({{{"type", "input_text"}, {"text", text}}})}}}});
+        if (trigger_response)
+            frames.push_back({{"type", "response.create"}});
+        return frames;
+    }
+
+    return {{
+        {"clientContent",
+         {{"turns",
+           nlohmann::json::array(
+               {{{"role", "user"},
+                 {"parts", nlohmann::json::array({{{"text", text}}})}}})},
+          {"turnComplete", trigger_response}}}}};
+}
+
+inline nlohmann::json encode_audio_chunk(const RealtimeOptions &options, const std::string &pcm_bytes)
+{
+    const std::string b64 = detail::base64_encode(pcm_bytes);
+    if (options.provider == RealtimeProvider::OpenAiRealtime)
+    {
+        return {{"type", "input_audio_buffer.append"}, {"audio", b64}};
+    }
+
+    return {
+        {"realtimeInput",
+         {{"mediaChunks",
+           nlohmann::json::array({{
+               {"mimeType",
+                audio_mime_for_format(options.input_audio_format, options.input_audio_sample_rate)},
+               {"data", b64}}})}}}};
+}
+
+inline std::vector<nlohmann::json> encode_commit_audio(
+    const RealtimeOptions &options,
+    bool trigger_response)
+{
+    std::vector<nlohmann::json> frames;
+    if (options.provider == RealtimeProvider::OpenAiRealtime)
+    {
+        frames.push_back({{"type", "input_audio_buffer.commit"}});
+        if (trigger_response)
+            frames.push_back({{"type", "response.create"}});
+        return frames;
+    }
+
+    if (trigger_response)
+        frames.push_back({{"clientContent", {{"turnComplete", true}}}});
+    return frames;
+}
+
+inline std::optional<nlohmann::json> encode_clear_audio(const RealtimeOptions &options)
+{
+    if (options.provider == RealtimeProvider::OpenAiRealtime)
+        return nlohmann::json{{"type", "input_audio_buffer.clear"}};
+    return std::nullopt;
+}
+
+inline nlohmann::json encode_video_frame(
+    const RealtimeOptions &options,
+    const std::string &image_bytes,
+    const std::string &mime_type)
+{
+    const std::string clean_mime = mime_type.empty() ? std::string("image/jpeg") : mime_type;
+    const std::string b64 = detail::base64_encode(image_bytes);
+    if (options.provider == RealtimeProvider::OpenAiRealtime)
+    {
+        return {
+            {"type", "conversation.item.create"},
+            {"item",
+             {{"type", "message"},
+              {"role", "user"},
+              {"content",
+               nlohmann::json::array(
+                   {{{"type", "input_image"},
+                     {"image_url", "data:" + clean_mime + ";base64," + b64}}})}}}};
+    }
+
+    return {
+        {"realtimeInput",
+         {{"mediaChunks",
+           nlohmann::json::array({{{"mimeType", clean_mime}, {"data", b64}}})}}}};
+}
+
+inline nlohmann::json make_gemini_function_response(
+    const std::string &call_id,
+    const std::string &tool_name,
+    const nlohmann::json &result)
+{
+    const nlohmann::json response_obj =
+        result.is_object() ? result : nlohmann::json{{"result", result}};
+    return {
+        {"id", call_id},
+        {"name", tool_name},
+        {"response", response_obj}};
+}
+
+inline nlohmann::json encode_gemini_tool_responses(
+    const std::vector<nlohmann::json> &function_responses)
+{
+    return {{"toolResponse", {{"functionResponses", function_responses}}}};
+}
+
+inline std::vector<nlohmann::json> encode_tool_result(
+    const RealtimeOptions &options,
+    const std::string &call_id,
+    const std::string &tool_name,
+    const nlohmann::json &result,
+    bool trigger_response)
+{
+    if (options.provider == RealtimeProvider::OpenAiRealtime)
+    {
+        std::vector<nlohmann::json> frames;
+        frames.push_back({
+            {"type", "conversation.item.create"},
+            {"item",
+             {{"type", "function_call_output"},
+              {"call_id", call_id},
+              {"output", result.is_string() ? result.get<std::string>() : detail::safe_json_dump(result)}}}});
+        if (trigger_response)
+            frames.push_back({{"type", "response.create"}});
+        return frames;
+    }
+
+    return {encode_gemini_tool_responses(
+        {make_gemini_function_response(call_id, tool_name, result)})};
+}
+
+inline std::optional<nlohmann::json> encode_cancel(const RealtimeOptions &options)
+{
+    if (options.provider == RealtimeProvider::OpenAiRealtime)
+        return nlohmann::json{{"type", "response.cancel"}};
+    return std::nullopt;
+}
+
+inline void decode_openai_message(
+    const RealtimeOptions &options,
+    const nlohmann::json &msg,
+    std::vector<RealtimeEvent> &out,
+    std::map<std::string, std::string> *item_tool_names = nullptr)
+{
+    const std::string type = detail::json_string_or(msg, "type");
+    const std::string event_id = detail::json_string_or(msg, "event_id");
+    const std::string response_id = detail::json_string_or(msg, "response_id");
+    const std::string item_id = detail::json_string_or(msg, "item_id");
+
+    auto make_base = [&](RealtimeEventType t) -> RealtimeEvent
+    {
+        RealtimeEvent ev;
+        ev.type = t;
+        ev.event_id = event_id;
+        ev.response_id = response_id;
+        ev.item_id = item_id;
+        if (options.emit_raw_events)
+            ev.raw = msg;
+        return ev;
+    };
+
+    if (type == "session.created")
+    {
+        out.push_back(make_base(RealtimeEventType::SessionCreated));
+        return;
+    }
+    if (type == "session.updated")
+    {
+        out.push_back(make_base(RealtimeEventType::SessionUpdated));
+        return;
+    }
+    if (type == "input_audio_buffer.speech_started")
+    {
+        out.push_back(make_base(RealtimeEventType::InputSpeechStarted));
+        return;
+    }
+    if (type == "input_audio_buffer.speech_stopped")
+    {
+        out.push_back(make_base(RealtimeEventType::InputSpeechStopped));
+        return;
+    }
+    if (type == "conversation.item.input_audio_transcription.completed")
+    {
+        auto ev = make_base(RealtimeEventType::InputAudioTranscript);
+        ev.text = detail::json_string_or(msg, "transcript");
+        out.push_back(std::move(ev));
+        return;
+    }
+    if (type == "response.text.delta" || type == "response.output_text.delta")
+    {
+        auto ev = make_base(RealtimeEventType::TextDelta);
+        ev.text = detail::json_string_or(msg, "delta");
+        out.push_back(std::move(ev));
+        return;
+    }
+    if (type == "response.text.done" || type == "response.output_text.done")
+    {
+        auto ev = make_base(RealtimeEventType::TextDone);
+        ev.text = detail::json_string_or(msg, "text");
+        out.push_back(std::move(ev));
+        return;
+    }
+    if (type == "response.audio.delta" || type == "response.output_audio.delta")
+    {
+        const std::string b64 = detail::json_string_or(msg, "delta");
+        std::string bytes;
+        if (!detail::base64_decode(b64, bytes))
+        {
+            auto err_ev = make_base(RealtimeEventType::Error);
+            err_ev.error = make_error(ErrorCode::InvalidResponse, "Invalid base64 in OpenAI audio delta");
+            out.push_back(std::move(err_ev));
+            return;
+        }
+        auto ev = make_base(RealtimeEventType::AudioDelta);
+        ev.audio_bytes = std::move(bytes);
+        ev.audio_mime_type = audio_mime_for_format(
+            options.output_audio_format, options.output_audio_sample_rate);
+        out.push_back(std::move(ev));
+        return;
+    }
+    if (type == "response.audio.done" || type == "response.output_audio.done")
+    {
+        out.push_back(make_base(RealtimeEventType::AudioDone));
+        return;
+    }
+    if (type == "response.audio_transcript.delta" || type == "response.output_audio_transcript.delta")
+    {
+        auto ev = make_base(RealtimeEventType::AudioTranscriptDelta);
+        ev.text = detail::json_string_or(msg, "delta");
+        out.push_back(std::move(ev));
+        return;
+    }
+    if (type == "response.audio_transcript.done" || type == "response.output_audio_transcript.done")
+    {
+        auto ev = make_base(RealtimeEventType::AudioTranscriptDone);
+        ev.text = detail::json_string_or(msg, "transcript");
+        out.push_back(std::move(ev));
+        return;
+    }
+    if (type == "response.output_item.added" || type == "response.output_item.done")
+    {
+        if (item_tool_names && msg.contains("item") && msg["item"].is_object())
+        {
+            const auto &it = msg["item"];
+            if (detail::json_string_or(it, "type") == "function_call")
+            {
+                const std::string name = detail::json_string_or(it, "name");
+                const std::string iid = detail::json_string_or(it, "id");
+                const std::string cid = detail::json_string_or(it, "call_id");
+                if (!name.empty())
+                {
+                    if (!iid.empty())
+                        (*item_tool_names)[iid] = name;
+                    if (!cid.empty())
+                        (*item_tool_names)[cid] = name;
+                }
+            }
+        }
+        if (options.emit_raw_events)
+            out.push_back(make_base(RealtimeEventType::Raw));
+        return;
+    }
+    if (type == "response.function_call_arguments.done")
+    {
+        agent_sdk::ToolCall tc;
+        tc.id = detail::json_string_or(msg, "call_id", item_id);
+        tc.name = detail::json_string_or(msg, "name");
+        if (tc.name.empty() && item_tool_names)
+        {
+            auto it = !item_id.empty() ? item_tool_names->find(item_id) : item_tool_names->end();
+            if (it == item_tool_names->end() && !tc.id.empty())
+                it = item_tool_names->find(tc.id);
+            if (it != item_tool_names->end())
+                tc.name = it->second;
+        }
+        tc.arguments = detail::json_string_or(msg, "arguments");
+        nlohmann::json parsed_args;
+        std::string parse_err;
+        const bool valid = detail::parse_json_object(tc.arguments, parsed_args, parse_err);
+
+        auto ev = make_base(RealtimeEventType::ToolCall);
+        ev.tool_call = std::move(tc);
+        ev.tool_arguments_valid = valid;
+        if (!valid)
+            ev.tool_parse_error = std::move(parse_err);
+        out.push_back(std::move(ev));
+        return;
+    }
+    if (type == "response.done")
+    {
+        const auto resp_it = msg.find("response");
+        if (resp_it != msg.end() && resp_it->is_object())
+        {
+            const std::string status = detail::json_string_or(*resp_it, "status");
+            if (status == "cancelled")
+                out.push_back(make_base(RealtimeEventType::Interrupted));
+            else if (status == "failed")
+            {
+                std::string err_msg = "OpenAI realtime response failed";
+                if (resp_it->contains("status_details") && (*resp_it)["status_details"].is_object())
+                    err_msg = bounded_redacted_json((*resp_it)["status_details"]);
+                auto err_ev = make_base(RealtimeEventType::Error);
+                err_ev.error = make_error(ErrorCode::ServerError, "Realtime response failed", err_msg, true);
+                out.push_back(std::move(err_ev));
+            }
+        }
+        auto ev = make_base(RealtimeEventType::ResponseDone);
+        if (resp_it != msg.end() && resp_it->is_object())
+        {
+            if (ev.response_id.empty())
+                ev.response_id = detail::json_string_or(*resp_it, "id");
+            if (resp_it->contains("usage") && (*resp_it)["usage"].is_object())
+            {
+                const auto &u = (*resp_it)["usage"];
+                Usage usage;
+                usage.prompt_tokens = detail::json_token_count_or(u, "input_tokens");
+                usage.completion_tokens = detail::json_token_count_or(u, "output_tokens");
+                usage.total_tokens = detail::json_token_count_or(
+                    u,
+                    "total_tokens",
+                    detail::saturating_add_int(usage.prompt_tokens, usage.completion_tokens));
+                ev.usage = usage;
+            }
+        }
+        out.push_back(std::move(ev));
+        return;
+    }
+    if (type == "error")
+    {
+        std::string err_msg = "OpenAI realtime error";
+        std::string err_detail;
+        const auto err_it = msg.find("error");
+        if (err_it != msg.end() && err_it->is_object())
+        {
+            err_msg = detail::json_string_or(*err_it, "message", err_msg);
+            err_detail = bounded_redacted_json(*err_it);
+        }
+        auto ev = make_base(RealtimeEventType::Error);
+        ev.error = make_error(ErrorCode::ServerError, err_msg, err_detail);
+        out.push_back(std::move(ev));
+        return;
+    }
+
+    if (options.emit_raw_events)
+    {
+        RealtimeEvent ev;
+        ev.type = RealtimeEventType::Raw;
+        ev.event_id = event_id;
+        ev.response_id = response_id;
+        ev.item_id = item_id;
+        ev.raw = msg;
+        out.push_back(std::move(ev));
+    }
+}
+
+inline void decode_gemini_message(const RealtimeOptions &options,
+                                  const nlohmann::json &msg,
+                                  std::vector<RealtimeEvent> &out)
+{
+    auto make_base = [&](RealtimeEventType t) -> RealtimeEvent
+    {
+        RealtimeEvent ev;
+        ev.type = t;
+        if (options.emit_raw_events)
+            ev.raw = msg;
+        return ev;
+    };
+
+    bool matched = false;
+
+    if (msg.contains("error") && msg["error"].is_object())
+    {
+        matched = true;
+        const auto &e = msg["error"];
+        const std::string err_msg = detail::json_string_or(e, "message", "Gemini Live error");
+        const int status = detail::json_int_or(e, "code", 0);
+        const ErrorCode code = (status == 401 || status == 403) ? ErrorCode::AuthError
+                                                                : ErrorCode::ServerError;
+        auto ev = make_base(RealtimeEventType::Error);
+        ev.error = make_error(code, err_msg, bounded_redacted_json(e), status >= 500, status);
+        out.push_back(std::move(ev));
+    }
+
+    auto extract_usage = [&]() -> std::optional<Usage>
+    {
+        if (!msg.contains("usageMetadata") || !msg["usageMetadata"].is_object())
+            return std::nullopt;
+        const auto &u = msg["usageMetadata"];
+        Usage usage;
+        usage.prompt_tokens = detail::json_token_count_or(u, "promptTokenCount");
+        usage.completion_tokens = detail::json_token_count_or(
+            u, "responseTokenCount", detail::json_token_count_or(u, "candidatesTokenCount"));
+        usage.total_tokens = detail::json_token_count_or(
+            u,
+            "totalTokenCount",
+            detail::saturating_add_int(usage.prompt_tokens, usage.completion_tokens));
+        return usage;
+    };
+
+    if (msg.contains("setupComplete"))
+    {
+        matched = true;
+        out.push_back(make_base(RealtimeEventType::SessionUpdated));
+    }
+
+    bool emitted_turn_complete_with_usage = false;
+    if (msg.contains("serverContent") && msg["serverContent"].is_object())
+    {
+        matched = true;
+        const auto &sc = msg["serverContent"];
+        if (detail::json_bool_or(sc, "interrupted", false))
+            out.push_back(make_base(RealtimeEventType::Interrupted));
+
+        if (sc.contains("inputTranscription") && sc["inputTranscription"].is_object())
+        {
+            const std::string txt = detail::json_string_or(sc["inputTranscription"], "text");
+            if (!txt.empty())
+            {
+                auto ev = make_base(RealtimeEventType::InputAudioTranscript);
+                ev.text = txt;
+                out.push_back(std::move(ev));
+            }
+        }
+        if (sc.contains("outputTranscription") && sc["outputTranscription"].is_object())
+        {
+            const std::string txt = detail::json_string_or(sc["outputTranscription"], "text");
+            if (!txt.empty())
+            {
+                auto ev = make_base(RealtimeEventType::AudioTranscriptDelta);
+                ev.text = txt;
+                out.push_back(std::move(ev));
+            }
+        }
+
+        if (sc.contains("modelTurn") && sc["modelTurn"].is_object() &&
+            sc["modelTurn"].contains("parts") && msg["serverContent"]["modelTurn"]["parts"].is_array())
+        {
+            for (const auto &part : sc["modelTurn"]["parts"])
+            {
+                if (!part.is_object())
+                    continue;
+                if (part.contains("text") && part["text"].is_string())
+                {
+                    auto ev = make_base(RealtimeEventType::TextDelta);
+                    ev.text = part["text"].get<std::string>();
+                    out.push_back(std::move(ev));
+                }
+                if (part.contains("inlineData") && part["inlineData"].is_object())
+                {
+                    const auto &inl = part["inlineData"];
+                    const std::string b64 = detail::json_string_or(inl, "data");
+                    std::string bytes;
+                    if (!detail::base64_decode(b64, bytes))
+                    {
+                        auto err_ev = make_base(RealtimeEventType::Error);
+                        err_ev.error = make_error(
+                            ErrorCode::InvalidResponse, "Invalid base64 in Gemini inlineData");
+                        out.push_back(std::move(err_ev));
+                    }
+                    else
+                    {
+                        auto ev = make_base(RealtimeEventType::AudioDelta);
+                        ev.audio_bytes = std::move(bytes);
+                        ev.audio_mime_type = detail::json_string_or(
+                            inl,
+                            "mimeType",
+                            audio_mime_for_format(
+                                options.output_audio_format, options.output_audio_sample_rate));
+                        out.push_back(std::move(ev));
+                    }
+                }
+            }
+        }
+
+        if (detail::json_bool_or(sc, "turnComplete", false))
+        {
+            auto ev = make_base(RealtimeEventType::ResponseDone);
+            ev.usage = extract_usage();
+            if (ev.usage)
+                emitted_turn_complete_with_usage = true;
+            out.push_back(std::move(ev));
+        }
+    }
+
+    if (!emitted_turn_complete_with_usage)
+    {
+        if (const auto usage = extract_usage())
+        {
+            matched = true;
+            auto ev = make_base(RealtimeEventType::UsageUpdate);
+            ev.usage = usage;
+            out.push_back(std::move(ev));
+        }
+    }
+
+    if (msg.contains("toolCall") && msg["toolCall"].is_object() &&
+        msg["toolCall"].contains("functionCalls") && msg["toolCall"]["functionCalls"].is_array())
+    {
+        matched = true;
+        for (const auto &fc : msg["toolCall"]["functionCalls"])
+        {
+            if (!fc.is_object())
+                continue;
+            agent_sdk::ToolCall tc;
+            tc.id = detail::json_string_or(fc, "id");
+            tc.name = detail::json_string_or(fc, "name");
+            bool valid = true;
+            std::string parse_err;
+            if (fc.contains("args"))
+            {
+                if (fc["args"].is_object())
+                {
+                    tc.arguments = detail::safe_json_dump(fc["args"]);
+                }
+                else
+                {
+                    tc.arguments = detail::safe_json_dump(fc["args"]);
+                    valid = false;
+                    parse_err = "Gemini toolCall 'args' must be a JSON object";
+                }
+            }
+            else
+            {
+                tc.arguments = "{}";
+            }
+            if (tc.id.empty())
+                tc.id = tc.name;
+
+            auto ev = make_base(RealtimeEventType::ToolCall);
+            ev.tool_call = std::move(tc);
+            ev.tool_arguments_valid = valid;
+            ev.tool_parse_error = std::move(parse_err);
+            out.push_back(std::move(ev));
+        }
+    }
+
+    if (!matched && options.emit_raw_events)
+    {
+        RealtimeEvent ev;
+        ev.type = RealtimeEventType::Raw;
+        ev.raw = msg;
+        out.push_back(std::move(ev));
+    }
+}
+
+inline void decode_server_message(
+    const RealtimeOptions &options,
+    const nlohmann::json &msg,
+    std::vector<RealtimeEvent> &out,
+    std::map<std::string, std::string> *item_tool_names = nullptr)
+{
+    if (!msg.is_object())
+    {
+        RealtimeEvent err_ev;
+        err_ev.type = RealtimeEventType::Error;
+        err_ev.error = make_error(
+            ErrorCode::InvalidResponse, "Realtime message must be a JSON object");
+        out.push_back(std::move(err_ev));
+        return;
+    }
+
+    switch (options.provider)
+    {
+    case RealtimeProvider::OpenAiRealtime:
+        decode_openai_message(options, msg, out, item_tool_names);
+        return;
+    case RealtimeProvider::GeminiLive:
+        decode_gemini_message(options, msg, out);
+        return;
+    }
+}
+
+} // namespace detail_realtime
+} // namespace realtime
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_REALTIME
+
+// ---------------------------------------------------------------------------
+// agent_sdk/realtime/session.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_REALTIME
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+namespace realtime
+{
+
+class RealtimeSession
+{
+public:
+    using EventCallback = std::function<void(const RealtimeEvent &)>;
+
+    explicit RealtimeSession(RealtimeOptions options = RealtimeOptions{},
+                             std::vector<std::shared_ptr<Tool>> tools = {},
+                             std::shared_ptr<WebSocketTransport> transport = nullptr)
+        : impl_(std::make_shared<Impl>(
+              std::move(options),
+              std::move(tools),
+              transport ? std::move(transport) : std::make_shared<HttplibWebSocketTransport>()))
+    {
+    }
+
+    ~RealtimeSession()
+    {
+        if (impl_)
+            impl_->close();
+    }
+
+    RealtimeSession(const RealtimeSession &) = delete;
+    RealtimeSession &operator=(const RealtimeSession &) = delete;
+    RealtimeSession(RealtimeSession &&) noexcept = default;
+
+    RealtimeSession &operator=(RealtimeSession &&other) noexcept
+    {
+        if (this != &other)
+        {
+            if (impl_)
+                impl_->close();
+            impl_ = std::move(other.impl_);
+        }
+        return *this;
+    }
+
+    RealtimeResult connect() { return impl_->connect(); }
+    void close() { impl_->close(); }
+    bool is_connected() const { return impl_->is_connected(); }
+
+    void on_event(EventCallback callback) { impl_->on_event(std::move(callback)); }
+
+    std::optional<RealtimeEvent> next_event(
+        std::chrono::milliseconds timeout = std::chrono::milliseconds(1000))
+    {
+        return impl_->next_event(timeout);
+    }
+
+    std::size_t dropped_events() const { return impl_->dropped_events(); }
+
+    RealtimeResult send_text(const std::string &text, bool trigger_response = true)
+    {
+        return impl_->send_frames(
+            detail_realtime::encode_text_turn(impl_->options(), text, trigger_response));
+    }
+
+    RealtimeResult send_audio(const void *data, std::size_t size)
+    {
+        if (size == 0 || data == nullptr)
+            return RealtimeResult::success();
+        return send_audio(std::string(static_cast<const char *>(data), size));
+    }
+
+    RealtimeResult send_audio(const std::string &pcm_bytes)
+    {
+        if (pcm_bytes.empty())
+            return RealtimeResult::success();
+        return send_raw(detail_realtime::encode_audio_chunk(impl_->options(), pcm_bytes));
+    }
+
+    RealtimeResult commit_audio(bool trigger_response = true)
+    {
+        return impl_->send_frames(
+            detail_realtime::encode_commit_audio(impl_->options(), trigger_response));
+    }
+
+    RealtimeResult clear_audio()
+    {
+        const auto frame = detail_realtime::encode_clear_audio(impl_->options());
+        if (!frame)
+            return RealtimeResult::success();
+        return send_raw(*frame);
+    }
+
+    RealtimeResult send_video_frame(const void *data,
+                                    std::size_t size,
+                                    const std::string &mime_type = "image/jpeg")
+    {
+        if (size == 0 || data == nullptr)
+        {
+            return RealtimeResult::failure(detail_realtime::make_error(
+                ErrorCode::InvalidConfig, "video frame data must not be empty"));
+        }
+        return send_video_frame(std::string(static_cast<const char *>(data), size), mime_type);
+    }
+
+    RealtimeResult send_video_frame(const std::string &image_bytes,
+                                    const std::string &mime_type = "image/jpeg")
+    {
+        if (image_bytes.empty())
+        {
+            return RealtimeResult::failure(detail_realtime::make_error(
+                ErrorCode::InvalidConfig, "video frame data must not be empty"));
+        }
+        return send_raw(detail_realtime::encode_video_frame(
+            impl_->options(), image_bytes, mime_type));
+    }
+
+    RealtimeResult send_tool_result(const std::string &call_id,
+                                    const std::string &tool_name,
+                                    const nlohmann::json &result,
+                                    bool trigger_response = true)
+    {
+        return impl_->send_frames(detail_realtime::encode_tool_result(
+            impl_->options(), call_id, tool_name, result, trigger_response));
+    }
+
+    RealtimeResult cancel_response()
+    {
+        const auto frame = detail_realtime::encode_cancel(impl_->options());
+        if (!frame)
+            return RealtimeResult::success();
+        return send_raw(*frame);
+    }
+
+    RealtimeResult send_raw(const nlohmann::json &payload)
+    {
+        return impl_->send_json(payload);
+    }
+
+    const RealtimeOptions &options() const { return impl_->options(); }
+
+private:
+    struct Impl : public std::enable_shared_from_this<Impl>
+    {
+        Impl(RealtimeOptions opts,
+             std::vector<std::shared_ptr<Tool>> tools_in,
+             std::shared_ptr<WebSocketTransport> ws)
+            : options_(std::move(opts)),
+              transport_(std::move(ws))
+        {
+            options_.validate();
+            tools_.add_all(tools_in);
+            for (const auto &entry : tools_.all())
+                tools_list_.push_back(entry.second);
+
+            if (!options_.api_key.empty())
+                detail::register_secret(options_.api_key);
+            detail::register_header_secrets(options_.extra_headers);
+        }
+
+        ~Impl()
+        {
+            if (reader_thread_.joinable())
+            {
+                if (reader_thread_.get_id() == std::this_thread::get_id())
+                    reader_thread_.detach();
+                else
+                    reader_thread_.join();
+            }
+        }
+
+        RealtimeResult connect()
+        {
+            if (std::this_thread::get_id() == get_reader_id())
+            {
+                return RealtimeResult::failure(detail_realtime::make_error(
+                    ErrorCode::InvalidConfig,
+                    "cannot call connect() re-entrantly from on_event callback"));
+            }
+
+            std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+            close_locked();
+
+            const std::uint64_t next_gen = active_generation_.fetch_add(1) + 1;
+            const std::string url = detail_realtime::default_realtime_url(options_);
+            const auto headers = detail_realtime::build_connect_headers(options_);
+            const RealtimeResult cr = transport_->connect(url, headers, options_);
+            if (!cr.ok)
+                return cr;
+
+            const nlohmann::json init_frame =
+                detail_realtime::encode_session_init(options_, tools_list_);
+
+            {
+                // Keep send_mutex_ held until init_frame lands on the wire so no media/text
+                // frame from another thread can ever precede session setup.
+                std::lock_guard<std::mutex> send_lock(send_mutex_);
+                const RealtimeResult sr = transport_->send_text(detail::safe_json_dump(init_frame));
+                if (!sr.ok)
+                {
+                    initialized_ = false;
+                    transport_->close();
+                    return sr;
+                }
+                initialized_ = true;
+            }
+
+            {
+                std::lock_guard<std::mutex> qlock(queue_mutex_);
+                stop_requested_ = false;
+                closed_emitted_ = false;
+                events_.clear();
+            }
+
+            auto self = shared_from_this();
+            reader_thread_ = std::thread([self, next_gen]() { self->reader_loop(next_gen); });
+            return RealtimeResult::success();
+        }
+
+        void close()
+        {
+            if (std::this_thread::get_id() == get_reader_id())
+            {
+                {
+                    std::lock_guard<std::mutex> qlock(queue_mutex_);
+                    stop_requested_ = true;
+                }
+                {
+                    std::lock_guard<std::mutex> send_lock(send_mutex_);
+                    initialized_ = false;
+                }
+                queue_cv_.notify_all();
+                transport_->close();
+                return;
+            }
+
+            std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+            close_locked();
+        }
+
+        bool is_connected() const
+        {
+            std::lock_guard<std::mutex> qlock(queue_mutex_);
+            return !stop_requested_ && transport_->is_open();
+        }
+
+        void on_event(EventCallback callback)
+        {
+            std::lock_guard<std::mutex> lock(callback_mutex_);
+            callback_ = std::move(callback);
+        }
+
+        std::optional<RealtimeEvent> next_event(std::chrono::milliseconds timeout)
+        {
+            std::unique_lock<std::mutex> qlock(queue_mutex_);
+            if (events_.empty() && timeout.count() > 0)
+            {
+                queue_cv_.wait_for(
+                    qlock,
+                    timeout,
+                    [&]() { return !events_.empty() || stop_requested_ || closed_emitted_; });
+            }
+            if (events_.empty())
+                return std::nullopt;
+            RealtimeEvent ev = std::move(events_.front());
+            events_.pop_front();
+            return ev;
+        }
+
+        std::size_t dropped_events() const
+        {
+            return dropped_events_.load();
+        }
+
+        RealtimeResult send_json(const nlohmann::json &payload)
+        {
+            std::lock_guard<std::mutex> send_lock(send_mutex_);
+            if (!initialized_ || !transport_->is_open())
+            {
+                return RealtimeResult::failure(detail_realtime::make_error(
+                    ErrorCode::NetworkError, "Realtime session is not connected"));
+            }
+            return transport_->send_text(detail::safe_json_dump(payload));
+        }
+
+        RealtimeResult send_frames(const std::vector<nlohmann::json> &frames)
+        {
+            if (frames.empty())
+                return RealtimeResult::success();
+            std::lock_guard<std::mutex> send_lock(send_mutex_);
+            if (!initialized_ || !transport_->is_open())
+            {
+                return RealtimeResult::failure(detail_realtime::make_error(
+                    ErrorCode::NetworkError, "Realtime session is not connected"));
+            }
+            for (const auto &frame : frames)
+            {
+                const RealtimeResult r = transport_->send_text(detail::safe_json_dump(frame));
+                if (!r.ok)
+                    return r;
+            }
+            return RealtimeResult::success();
+        }
+
+        const RealtimeOptions &options() const { return options_; }
+
+    private:
+        std::thread::id get_reader_id() const
+        {
+            std::lock_guard<std::mutex> lock(reader_id_mutex_);
+            return reader_thread_id_;
+        }
+
+        void set_reader_id(std::thread::id id)
+        {
+            std::lock_guard<std::mutex> lock(reader_id_mutex_);
+            reader_thread_id_ = id;
+        }
+
+        void close_locked()
+        {
+            active_generation_.fetch_add(1);
+            {
+                std::lock_guard<std::mutex> qlock(queue_mutex_);
+                stop_requested_ = true;
+            }
+            {
+                std::lock_guard<std::mutex> send_lock(send_mutex_);
+                initialized_ = false;
+            }
+            queue_cv_.notify_all();
+            transport_->close();
+            if (reader_thread_.joinable())
+            {
+                if (reader_thread_.get_id() == std::this_thread::get_id())
+                    reader_thread_.detach();
+                else
+                    reader_thread_.join();
+            }
+            set_reader_id(std::thread::id{});
+        }
+
+        void emit_event(RealtimeEvent ev)
+        {
+            {
+                std::lock_guard<std::mutex> qlock(queue_mutex_);
+                if (events_.size() >= options_.max_event_queue_size)
+                {
+                    events_.pop_front();
+                    dropped_events_.fetch_add(1);
+                }
+                events_.push_back(ev);
+            }
+            queue_cv_.notify_all();
+
+            EventCallback cb;
+            {
+                std::lock_guard<std::mutex> cblock(callback_mutex_);
+                cb = callback_;
+            }
+            if (cb)
+            {
+                try
+                {
+                    cb(ev);
+                }
+                catch (const std::exception &e)
+                {
+                    logf(LogLevel::Warning, "realtime on_event callback threw: {}", e.what());
+                }
+                catch (...)
+                {
+                    logf(LogLevel::Warning, "realtime on_event callback threw unknown exception");
+                }
+            }
+        }
+
+        void emit_closed_once()
+        {
+            bool should_emit = false;
+            {
+                std::lock_guard<std::mutex> qlock(queue_mutex_);
+                if (!closed_emitted_)
+                {
+                    closed_emitted_ = true;
+                    should_emit = true;
+                }
+            }
+            if (should_emit)
+            {
+                RealtimeEvent closed_ev;
+                closed_ev.type = RealtimeEventType::Closed;
+                emit_event(std::move(closed_ev));
+            }
+            queue_cv_.notify_all();
+        }
+
+        nlohmann::json execute_tool_locally(const agent_sdk::ToolCall &call,
+                                            bool args_valid,
+                                            const std::string &args_error,
+                                            bool &out_is_terminal)
+        {
+            out_is_terminal = false;
+            if (!args_valid)
+            {
+                RealtimeEvent err_ev;
+                err_ev.type = RealtimeEventType::Error;
+                err_ev.error = detail_realtime::make_error(
+                    ErrorCode::InvalidToolArguments,
+                    "Malformed tool call arguments for '" + call.name + "'",
+                    args_error);
+                emit_event(std::move(err_ev));
+                return {
+                    {"ok", false},
+                    {"error",
+                     detail_realtime::sanitize_tool_error("Invalid tool arguments: " + args_error)}};
+            }
+
+            const std::shared_ptr<Tool> tool = tools_.find(call.name);
+            if (!tool)
+            {
+                RealtimeEvent err_ev;
+                err_ev.type = RealtimeEventType::Error;
+                err_ev.error = detail_realtime::make_error(
+                    ErrorCode::UnknownTool, "Unknown realtime tool: " + call.name);
+                emit_event(std::move(err_ev));
+                return {
+                    {"ok", false},
+                    {"error", detail_realtime::sanitize_tool_error("unknown tool: " + call.name)}};
+            }
+
+            nlohmann::json parsed_args = nlohmann::json::object();
+            std::string parse_err;
+            if (!detail::parse_json_object(call.arguments, parsed_args, parse_err))
+            {
+                RealtimeEvent err_ev;
+                err_ev.type = RealtimeEventType::Error;
+                err_ev.error = detail_realtime::make_error(
+                    ErrorCode::InvalidToolArguments,
+                    "Tool arguments must be a JSON object",
+                    parse_err);
+                emit_event(std::move(err_ev));
+                return {
+                    {"ok", false},
+                    {"error", detail_realtime::sanitize_tool_error(parse_err)}};
+            }
+
+            nlohmann::json tool_out;
+            try
+            {
+                tool_out = tool->execute(parsed_args);
+                out_is_terminal = tool->isTerminalResult(tool_out);
+            }
+            catch (const std::exception &e)
+            {
+                tool_out = {{"ok", false}, {"error", detail_realtime::sanitize_tool_error(e.what())}};
+            }
+            catch (...)
+            {
+                tool_out = {{"ok", false}, {"error", "tool threw unknown exception"}};
+            }
+            return tool_out;
+        }
+
+        void reader_loop(std::uint64_t generation)
+        {
+            set_reader_id(std::this_thread::get_id());
+            std::map<std::string, std::string> item_tool_names;
+            bool pending_openai_tool_outputs = false;
+            bool pending_openai_terminal_done = false;
+
+            auto is_stopped = [&]() -> bool
+            {
+                if (generation != active_generation_.load())
+                    return true;
+                std::lock_guard<std::mutex> qlock(queue_mutex_);
+                return stop_requested_;
+            };
+
+            for (;;)
+            {
+                if (is_stopped())
+                    break;
+
+                const WsReadResult rr = transport_->read();
+                if (generation != active_generation_.load())
+                    return;
+                if (rr.status == WsReadStatus::Timeout)
+                    continue;
+                if (rr.status == WsReadStatus::Closed)
+                    break;
+                if (rr.status == WsReadStatus::Error)
+                {
+                    RealtimeEvent ev;
+                    ev.type = RealtimeEventType::Error;
+                    ev.error = detail_realtime::make_error(
+                        ErrorCode::NetworkError,
+                        rr.error_message.empty() ? std::string("Realtime WebSocket read error")
+                                                 : rr.error_message);
+                    emit_event(std::move(ev));
+                    break;
+                }
+
+                if (rr.payload.size() > options_.max_frame_bytes)
+                {
+                    RealtimeEvent ev;
+                    ev.type = RealtimeEventType::Error;
+                    ev.error = detail_realtime::make_error(
+                        ErrorCode::InvalidResponse,
+                        "Realtime WebSocket frame exceeds max_frame_bytes limit");
+                    emit_event(std::move(ev));
+                    transport_->close();
+                    break;
+                }
+
+                nlohmann::json parsed;
+                try
+                {
+                    parsed = nlohmann::json::parse(rr.payload);
+                }
+                catch (const std::exception &e)
+                {
+                    RealtimeEvent ev;
+                    ev.type = RealtimeEventType::Error;
+                    ev.error = detail_realtime::make_error(
+                        ErrorCode::InvalidResponse,
+                        "Invalid JSON frame from realtime server",
+                        e.what());
+                    emit_event(std::move(ev));
+                    continue;
+                }
+
+                std::vector<RealtimeEvent> decoded;
+                detail_realtime::decode_server_message(options_, parsed, decoded, &item_tool_names);
+
+                struct PendingCall
+                {
+                    agent_sdk::ToolCall call;
+                    bool valid = true;
+                    std::string parse_err;
+                };
+                std::vector<PendingCall> gemini_batch;
+                bool saw_openai_done = false;
+
+                for (auto &ev : decoded)
+                {
+                    const auto tc_copy = ev.tool_call;
+                    const bool args_valid = ev.tool_arguments_valid;
+                    const std::string parse_err = ev.tool_parse_error;
+                    const bool is_tc = (ev.type == RealtimeEventType::ToolCall && tc_copy.has_value());
+                    if (options_.provider == RealtimeProvider::OpenAiRealtime &&
+                        ev.type == RealtimeEventType::ResponseDone)
+                    {
+                        saw_openai_done = true;
+                    }
+                    emit_event(std::move(ev));
+
+                    if (is_tc && options_.auto_execute_tools && !is_stopped())
+                    {
+                        if (options_.provider == RealtimeProvider::OpenAiRealtime)
+                        {
+                            bool is_term = false;
+                            const nlohmann::json tool_out =
+                                execute_tool_locally(*tc_copy, args_valid, parse_err, is_term);
+                            if (generation != active_generation_.load())
+                                return;
+                            (void)send_frames(detail_realtime::encode_tool_result(
+                                options_, tc_copy->id, tc_copy->name, tool_out, false));
+                            pending_openai_tool_outputs = true;
+                            if (is_term)
+                                pending_openai_terminal_done = true;
+                        }
+                        else
+                        {
+                            gemini_batch.push_back({*tc_copy, args_valid, parse_err});
+                        }
+                    }
+                }
+
+                if (!gemini_batch.empty() && !is_stopped())
+                {
+                    std::vector<nlohmann::json> responses;
+                    responses.reserve(gemini_batch.size());
+                    for (const auto &pc : gemini_batch)
+                    {
+                        bool is_term = false;
+                        const nlohmann::json tool_out =
+                            execute_tool_locally(pc.call, pc.valid, pc.parse_err, is_term);
+                        if (generation != active_generation_.load())
+                            return;
+                        responses.push_back(detail_realtime::make_gemini_function_response(
+                            pc.call.id, pc.call.name, tool_out));
+                    }
+                    (void)send_json(detail_realtime::encode_gemini_tool_responses(responses));
+                }
+
+                if (saw_openai_done)
+                {
+                    if (pending_openai_tool_outputs && !pending_openai_terminal_done && !is_stopped())
+                        (void)send_json(nlohmann::json{{"type", "response.create"}});
+                    pending_openai_tool_outputs = false;
+                    pending_openai_terminal_done = false;
+                    item_tool_names.clear();
+                }
+            }
+
+            if (generation == active_generation_.load())
+                emit_closed_once();
+        }
+
+        RealtimeOptions options_;
+        ToolRegistry tools_;
+        std::vector<std::shared_ptr<Tool>> tools_list_;
+        std::shared_ptr<WebSocketTransport> transport_;
+
+        mutable std::mutex lifecycle_mutex_;
+        std::mutex send_mutex_;
+        bool initialized_ = false;
+        mutable std::mutex callback_mutex_;
+        EventCallback callback_;
+
+        mutable std::mutex queue_mutex_;
+        std::condition_variable queue_cv_;
+        std::deque<RealtimeEvent> events_;
+        std::atomic<std::size_t> dropped_events_{0};
+        bool stop_requested_ = false;
+        bool closed_emitted_ = false;
+
+        std::atomic<std::uint64_t> active_generation_{0};
+        std::thread reader_thread_;
+        mutable std::mutex reader_id_mutex_;
+        std::thread::id reader_thread_id_;
+    };
+
+    std::shared_ptr<Impl> impl_;
+};
+
+} // namespace realtime
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_REALTIME
+
+// ---------------------------------------------------------------------------
+// agent_sdk/realtime/realtime.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_REALTIME
+
+
+#endif // AGENT_SDK_HAS_REALTIME
 
 // ---------------------------------------------------------------------------
 // agent_sdk/agent_sdk.hpp

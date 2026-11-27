@@ -9,8 +9,8 @@
 #error "AGENT_SDK_NO_MEMORY must disable AGENT_SDK_HAS_MEMORY"
 #endif
 
-#if AGENT_SDK_HAS_MULTIMODAL != 1 || AGENT_SDK_HAS_MCP != 1
-#error "AGENT_SDK_NO_MEMORY must leave multimodal and MCP enabled"
+#if AGENT_SDK_HAS_MULTIMODAL != 1 || AGENT_SDK_HAS_MCP != 1 || AGENT_SDK_HAS_REALTIME != 1
+#error "AGENT_SDK_NO_MEMORY must leave multimodal, MCP, and realtime enabled"
 #endif
 
 TEST_SUITE("modular feature toggles")

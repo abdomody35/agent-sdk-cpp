@@ -12,8 +12,8 @@
 #error "CORE_ONLY + ENABLE_MCP must enable AGENT_SDK_HAS_MCP"
 #endif
 
-#if AGENT_SDK_HAS_MEMORY != 0
-#error "CORE_ONLY + ENABLE_MCP must keep AGENT_SDK_HAS_MEMORY disabled"
+#if AGENT_SDK_HAS_MEMORY != 0 || AGENT_SDK_HAS_REALTIME != 0
+#error "CORE_ONLY + ENABLE_MCP must keep AGENT_SDK_HAS_MEMORY and AGENT_SDK_HAS_REALTIME disabled"
 #endif
 
 TEST_SUITE("selective core_only toggles")

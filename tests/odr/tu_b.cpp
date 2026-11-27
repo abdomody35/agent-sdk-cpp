@@ -23,9 +23,16 @@ int odr_translation_unit_b()
     auto manager = std::make_shared<agent_sdk::memory::MemoryManager>();
     const auto hits = manager->recall("odr memory b", "b");
 
+    agent_sdk::realtime::RealtimeOptions rt_opts;
+    rt_opts.provider = agent_sdk::realtime::RealtimeProvider::GeminiLive;
+    rt_opts.model = "gemini-2.0-flash-exp";
+    agent_sdk::realtime::RealtimeSession rt_session(rt_opts, {tool});
+    const auto rt_turn = agent_sdk::realtime::detail_realtime::encode_text_turn(rt_opts, "odr", true);
+
     const bool extra_ok =
         bedrock.provider() == agent_sdk::LlmProvider::BEDROCK &&
-        encoded_parts.size() == 1 && client->connect().ok && hits.empty();
+        encoded_parts.size() == 1 && client->connect().ok && hits.empty() &&
+        !rt_session.is_connected() && rt_turn.size() == 1;
     return static_cast<int>(history.size()) +
            (agent.provider() == agent_sdk::LlmProvider::OLLAMA ? 1 : 0) +
            (extra_ok ? 0 : 100);

@@ -11,9 +11,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Compile-time feature toggles in `include/agent_sdk/config.hpp`
   (`AGENT_SDK_CORE_ONLY`, `AGENT_SDK_NO_MULTIMODAL`, `AGENT_SDK_NO_MCP`,
-  `AGENT_SDK_NO_MEMORY`, `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
-  `AGENT_SDK_ENABLE_MEMORY`) honored across both modular headers and
-  amalgamated root single headers.
+  `AGENT_SDK_NO_MEMORY`, `AGENT_SDK_NO_REALTIME`,
+  `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
+  `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`) honored across both
+  modular headers and amalgamated root single headers.
+- Bidirectional Realtime Audio/Video WebSocket pipelines
+  (`include/agent_sdk/realtime/`): `RealtimeProvider` (`OpenAiRealtime` &
+  `GeminiLive`), `HttplibWebSocketTransport` (`ws://`/`wss://` via vendored
+  `httplib::ws::WebSocketClient`) with injectable `WebSocketTransport`, wire
+  codecs for session init, text turns, PCM/G.711 audio chunks, video/image
+  frames, automatic tool execution respecting malformed/unknown-tool
+  invariants, bounded event queues, secret redaction, and
+  `examples/realtime_session.cpp`.
 - Advanced memory, embeddings, and context compaction (`include/agent_sdk/memory/`):
   vector math + `HashEmbeddingProvider` + `OpenAiEmbeddingProvider` +
   `OllamaEmbeddingProvider` + `GeminiEmbeddingProvider` +

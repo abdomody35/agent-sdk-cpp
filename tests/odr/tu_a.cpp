@@ -24,11 +24,17 @@ int odr_translation_unit_a()
     manager->remember("odr memory a", "a");
     agent_sdk::memory::ContextCompactor compactor;
 
+    agent_sdk::realtime::RealtimeOptions rt_opts;
+    rt_opts.url = "ws://127.0.0.1:9999/rt";
+    agent_sdk::realtime::RealtimeSession rt_session(rt_opts, {tool});
+    const auto rt_init = agent_sdk::realtime::detail_realtime::encode_session_init(rt_opts, {tool});
+
     const bool extra_ok =
         gemini.provider() == agent_sdk::LlmProvider::GEMINI &&
         std::string(agent_sdk::to_string(agent_sdk::LlmProvider::OPENAI)) == "openai" &&
         encoded_parts.size() == 1 && client != nullptr &&
-        !compactor.options().summary_prefix.empty();
+        !compactor.options().summary_prefix.empty() &&
+        !rt_session.is_connected() && rt_init.is_object();
     return agent.options().max_iterations +
            static_cast<int>(tool->isTerminal() ? 1 : 0) +
            (extra_ok ? 0 : 100);

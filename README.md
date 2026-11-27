@@ -48,9 +48,14 @@ if (!result.ok()) {
   supporting `stdio` subprocesses, Streamable HTTP (`2025-06-18`,
   `Mcp-Session-Id` + SSE), legacy HTTP+SSE, and `InProcess` transports with
   `Agent::Builder::mcpClient`.
+- **Realtime Audio/Video WebSocket Pipelines**: native bidirectional
+  WebSocket sessions (`realtime/session.hpp`) supporting OpenAI Realtime API and
+  Google Gemini Live with audio streaming (`PCM16`, `g711_ulaw`, `g711_alaw`),
+  video/image frame streaming, automatic tool execution, bounded queues, and
+  pluggable `WebSocketTransport` (`httplib::ws::WebSocketClient`).
 - **Compile-time feature toggles**: everything is included in the header by
   default, or opt out via `AGENT_SDK_CORE_ONLY` / `AGENT_SDK_NO_MULTIMODAL` /
-  `AGENT_SDK_NO_MCP`.
+  `AGENT_SDK_NO_MCP` / `AGENT_SDK_NO_MEMORY` / `AGENT_SDK_NO_REALTIME`.
 - **Terminal tools** end a turn after a successful side effect — no wasted
   follow-up request, no loop.
 - **Typed results and errors** (`AgentResult`, `Error`, `ErrorCode`,
@@ -441,8 +446,10 @@ disable optional modules at compile time:
 - `AGENT_SDK_NO_MULTIMODAL` — disables `ContentPart` and multimodal provider mapping
 - `AGENT_SDK_NO_MCP` — disables `mcp::McpClient`, `mcp::McpServer`, and MCP transports
 - `AGENT_SDK_NO_MEMORY` — disables `memory::MemoryManager`, embeddings, vector stores, and `ContextCompactor`
+- `AGENT_SDK_NO_REALTIME` — disables `realtime::RealtimeSession`, OpenAI Realtime / Gemini Live codecs, and WebSocket transports
 - `AGENT_SDK_CORE_ONLY` — disables all optional modules unless selectively
-  re-enabled with `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`, or `AGENT_SDK_ENABLE_MEMORY`
+  re-enabled with `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
+  `AGENT_SDK_ENABLE_MEMORY`, or `AGENT_SDK_ENABLE_REALTIME`
 
 ## Memory, Embeddings & Context Compaction
 
@@ -474,6 +481,25 @@ Supported components:
 - Embedders (`memory/embedding.hpp`): `HashEmbeddingProvider` (local zero-network), `OpenAiEmbeddingProvider`, `OllamaEmbeddingProvider`, `GeminiEmbeddingProvider`, `FunctionEmbeddingProvider`.
 - Stores (`memory/store.hpp`): `InMemoryVectorStore` (hybrid cosine + keyword + importance ranking, namespaces, metadata filters, TTL) and `JsonFileMemoryStore` (atomic persistence).
 - Compaction (`memory/compaction.hpp`): `SlidingWindow`, `ToolOutputTruncation`, `Summarize`, `Hybrid`, custom `summarizer` / `make_agent_summarizer`, JSON `"compaction"` config key (`enabled`, `strategy`, `max_context_tokens`, `trigger_ratio`, `target_tokens`, `preserve_recent_turns`, `max_old_tool_result_chars`, `max_summary_chars`, `summary_prefix`), and `Agent::compactHistory`.
+
+## Realtime Audio & Video (`realtime/`)
+
+Use `agent_sdk::realtime::RealtimeSession` for bidirectional low-latency WebSocket conversations with OpenAI Realtime or Gemini Live:
+
+```cpp
+agent_sdk::realtime::RealtimeOptions rt;
+rt.provider = agent_sdk::realtime::RealtimeProvider::OpenAiRealtime;
+rt.model = "gpt-4o-realtime-preview";
+rt.api_key = "sk-...";
+
+agent_sdk::realtime::RealtimeSession session(rt, tools);
+session.connect();
+session.send_audio(pcm_bytes);
+session.send_video_frame(jpeg_bytes, "image/jpeg");
+session.send_text("What is on screen?");
+```
+
+Disable via `AGENT_SDK_NO_REALTIME` (or selective `AGENT_SDK_CORE_ONLY` + `AGENT_SDK_ENABLE_REALTIME`).
 
 Intentional hardening changes in 1.0:
 
@@ -518,6 +544,8 @@ agent_sdk.h               copy-and-include single header (.h legacy name)
 include/agent_sdk/        modular public headers
   detail/                 internal utilities (no stability guarantee)
   mcp/                    MCP protocol, client, server, and transports
+  memory/                 embeddings, vector/file stores, context compaction
+  realtime/               bidirectional OpenAI Realtime & Gemini Live WebSocket sessions
   providers/              wire-format adapters
 third_party/              pinned nlohmann/json and cpp-httplib
 tests/                    unit, contract, adversarial, ODR, standalone

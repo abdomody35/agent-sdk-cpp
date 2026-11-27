@@ -15,6 +15,10 @@
 #error "AGENT_SDK_NO_MCP must keep AGENT_SDK_HAS_MEMORY enabled"
 #endif
 
+#if AGENT_SDK_HAS_REALTIME != 1
+#error "AGENT_SDK_NO_MCP must keep AGENT_SDK_HAS_REALTIME enabled"
+#endif
+
 TEST_SUITE("modular feature toggles")
 {
     TEST_CASE("AGENT_SDK_NO_MCP retains multimodal ContentPart support")
