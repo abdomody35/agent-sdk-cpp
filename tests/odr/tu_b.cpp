@@ -20,9 +20,12 @@ int odr_translation_unit_b()
     auto client = agent_sdk::mcp::McpClient::in_process(
         [&server](const nlohmann::json &msg) { return server.handle_message(msg); });
 
+    auto manager = std::make_shared<agent_sdk::memory::MemoryManager>();
+    const auto hits = manager->recall("odr memory b", "b");
+
     const bool extra_ok =
         bedrock.provider() == agent_sdk::LlmProvider::BEDROCK &&
-        encoded_parts.size() == 1 && client->connect().ok;
+        encoded_parts.size() == 1 && client->connect().ok && hits.empty();
     return static_cast<int>(history.size()) +
            (agent.provider() == agent_sdk::LlmProvider::OLLAMA ? 1 : 0) +
            (extra_ok ? 0 : 100);

@@ -12,6 +12,10 @@
 #error "CORE_ONLY + ENABLE_MULTIMODAL must keep AGENT_SDK_HAS_MCP disabled"
 #endif
 
+#if AGENT_SDK_HAS_MEMORY != 0
+#error "CORE_ONLY + ENABLE_MULTIMODAL must keep AGENT_SDK_HAS_MEMORY disabled"
+#endif
+
 TEST_SUITE("selective core_only toggles")
 {
     TEST_CASE("AGENT_SDK_CORE_ONLY with AGENT_SDK_ENABLE_MULTIMODAL works standalone")

@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "agent_sdk/detail/json_include.hpp"
 #include "agent_sdk/detail/url.hpp"
 
 namespace agent_sdk
@@ -190,6 +191,54 @@ inline std::size_t registered_secret_count()
 inline std::string redact_secrets(const std::string &text)
 {
     return SecretRegistry::instance().redact(text);
+}
+
+inline bool is_sensitive_json_key(const std::string &key_name)
+{
+    const std::string key = to_lower_ascii(key_name);
+    return key == "authorization" || key == "proxy-authorization" ||
+           key == "cookie" || key == "set-cookie" ||
+           key == "x-api-key" || key == "x-goog-api-key" ||
+           key == "x-amz-security-token" ||
+           key == "api_key" || key == "apikey" || key == "api-key" ||
+           key == "password" || key == "passwd" ||
+           key == "secret" || key == "client_secret" ||
+           key == "access_token" || key == "refresh_token" ||
+           key == "id_token" || key == "private_key" ||
+           key == "aws_secret_access_key" || key == "aws_session_token" ||
+           key == "secret_access_key" || key == "token" || key == "bearer";
+}
+
+inline nlohmann::json redact_json_value(const nlohmann::json &value)
+{
+    if (value.is_string())
+        return nlohmann::json(redact_secrets(value.get<std::string>()));
+    if (value.is_array())
+    {
+        nlohmann::json out = nlohmann::json::array();
+        for (const auto &item : value)
+            out.push_back(redact_json_value(item));
+        return out;
+    }
+    if (value.is_object())
+    {
+        nlohmann::json out = nlohmann::json::object();
+        for (auto it = value.begin(); it != value.end(); ++it)
+        {
+            const std::string safe_key = redact_secrets(it.key());
+            if (is_sensitive_json_key(it.key()) && it.value().is_string() &&
+                !it.value().get_ref<const std::string &>().empty())
+            {
+                out[safe_key] = "[REDACTED]";
+            }
+            else
+            {
+                out[safe_key] = redact_json_value(it.value());
+            }
+        }
+        return out;
+    }
+    return value;
 }
 
 } // namespace detail

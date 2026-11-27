@@ -12,6 +12,10 @@
 #error "CORE_ONLY + ENABLE_MCP must enable AGENT_SDK_HAS_MCP"
 #endif
 
+#if AGENT_SDK_HAS_MEMORY != 0
+#error "CORE_ONLY + ENABLE_MCP must keep AGENT_SDK_HAS_MEMORY disabled"
+#endif
+
 TEST_SUITE("selective core_only toggles")
 {
     TEST_CASE("AGENT_SDK_CORE_ONLY with AGENT_SDK_ENABLE_MCP works standalone")

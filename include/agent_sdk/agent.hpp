@@ -36,6 +36,7 @@
 #include "agent_sdk/hooks.hpp"
 #include "agent_sdk/logging.hpp"
 #include "agent_sdk/mcp/client.hpp"
+#include "agent_sdk/memory/memory.hpp"
 #include "agent_sdk/options.hpp"
 #include "agent_sdk/provider.hpp"
 #include "agent_sdk/providers/factory.hpp"
@@ -451,6 +452,11 @@ public:
     nlohmann::json getHistory(const std::string &user_id) const;
     void setHistory(const std::string &user_id, const nlohmann::json &messages);
 
+#if AGENT_SDK_HAS_MEMORY
+    void setCompaction(memory::CompactionOptions options);
+    memory::CompactionStats compactHistory(const std::string &user_id);
+#endif
+
     void addHook(std::shared_ptr<AgentHook> hook);
 
     /// Process-wide log sink. Equivalent to `agent_sdk::set_logger`.
@@ -547,6 +553,25 @@ public:
     }
 #endif
 
+#if AGENT_SDK_HAS_MEMORY
+    Builder &memory(std::shared_ptr<memory::MemoryManager> manager,
+                    bool register_tools = false)
+    {
+        if (!manager)
+            throw std::invalid_argument("memory manager must not be null");
+        memory_manager_ = std::move(manager);
+        register_memory_tools_ = register_tools;
+        return *this;
+    }
+
+    Builder &compaction(memory::CompactionOptions options)
+    {
+        options.validate();
+        compaction_options_ = std::move(options);
+        return *this;
+    }
+#endif
+
     Agent build()
     {
         std::vector<std::shared_ptr<Tool>> all_tools = std::move(tools_);
@@ -558,22 +583,37 @@ public:
                 all_tools.push_back(std::move(tool));
         }
 #endif
-        if (adapter_)
+#if AGENT_SDK_HAS_MEMORY
+        if (memory_manager_ && register_memory_tools_)
         {
-            return Agent(std::move(adapter_),
-                         std::move(system_prompt_),
-                         std::move(all_tools),
-                         std::move(options_),
-                         std::move(api_key_),
-                         std::move(transport_));
+            auto mem_tools = memory_manager_->as_tools();
+            for (auto &tool : mem_tools)
+                all_tools.push_back(std::move(tool));
         }
-        return Agent(provider_,
-                     std::move(model_),
-                     std::move(system_prompt_),
-                     std::move(all_tools),
-                     std::move(options_),
-                     std::move(api_key_),
-                     std::move(transport_));
+#endif
+        Agent built =
+            adapter_
+                ? Agent(std::move(adapter_),
+                        std::move(system_prompt_),
+                        std::move(all_tools),
+                        std::move(options_),
+                        std::move(api_key_),
+                        std::move(transport_))
+                : Agent(provider_,
+                        std::move(model_),
+                        std::move(system_prompt_),
+                        std::move(all_tools),
+                        std::move(options_),
+                        std::move(api_key_),
+                        std::move(transport_));
+
+#if AGENT_SDK_HAS_MEMORY
+        if (compaction_options_.has_value())
+            built.setCompaction(std::move(*compaction_options_));
+        if (memory_manager_)
+            built.addHook(memory_manager_->make_hook());
+#endif
+        return built;
     }
 
 private:
@@ -584,6 +624,11 @@ private:
         mcp::McpToolFilter filter;
     };
     std::vector<McpClientRegistration> mcp_clients_;
+#endif
+#if AGENT_SDK_HAS_MEMORY
+    std::shared_ptr<memory::MemoryManager> memory_manager_;
+    bool register_memory_tools_ = false;
+    std::optional<memory::CompactionOptions> compaction_options_;
 #endif
     LlmProvider provider_ = LlmProvider::OLLAMA;
     std::string model_;
@@ -885,6 +930,10 @@ public:
                     break;
                 }
 
+#if AGENT_SDK_HAS_MEMORY
+                if (compaction_options_.enabled)
+                    memory::ContextCompactor(compaction_options_).compact(history());
+#endif
                 detail::trim_history(history(), options_.history.max_messages);
 
                 ProviderRequest provider_request =
@@ -1481,6 +1530,9 @@ private:
 
     std::map<std::string, std::vector<nlohmann::json>> histories_;
     std::vector<std::shared_ptr<AgentHook>> hooks_;
+#if AGENT_SDK_HAS_MEMORY
+    memory::CompactionOptions compaction_options_;
+#endif
     bool executing_ = false;
     mutable std::recursive_mutex mutex_;
 };
@@ -1583,6 +1635,58 @@ inline Agent::Agent(const nlohmann::json &config, std::vector<std::shared_ptr<To
             std::move(tools),
             std::move(options),
             std::move(api_key));
+
+#if AGENT_SDK_HAS_MEMORY
+        if (config.contains("compaction"))
+        {
+            const auto &comp = config["compaction"];
+            if (!comp.is_object())
+                throw std::invalid_argument("'compaction' must be a JSON object");
+
+            memory::CompactionOptions comp_opts;
+            if (comp.contains("enabled"))
+                comp_opts.enabled = comp["enabled"].get<bool>();
+            if (comp.contains("strategy"))
+            {
+                comp_opts.strategy = memory::compaction_strategy_from_string(
+                    comp["strategy"].get<std::string>());
+            }
+            if (comp.contains("max_context_tokens"))
+            {
+                comp_opts.max_context_tokens =
+                    detail::require_json_int<std::size_t>(comp, "max_context_tokens");
+            }
+            if (comp.contains("trigger_ratio"))
+                comp_opts.trigger_ratio = comp["trigger_ratio"].get<double>();
+            if (comp.contains("target_tokens"))
+            {
+                comp_opts.target_tokens =
+                    detail::require_json_int<std::size_t>(comp, "target_tokens");
+            }
+            if (comp.contains("preserve_recent_turns"))
+            {
+                comp_opts.preserve_recent_turns =
+                    detail::require_json_int<std::size_t>(comp, "preserve_recent_turns");
+            }
+            if (comp.contains("max_old_tool_result_chars"))
+            {
+                comp_opts.max_old_tool_result_chars =
+                    detail::require_json_int<std::size_t>(comp, "max_old_tool_result_chars");
+            }
+            if (comp.contains("max_summary_chars"))
+            {
+                comp_opts.max_summary_chars =
+                    detail::require_json_int<std::size_t>(comp, "max_summary_chars");
+            }
+            if (comp.contains("summary_prefix"))
+                comp_opts.summary_prefix = comp["summary_prefix"].get<std::string>();
+            comp_opts.validate();
+            pImpl->compaction_options_ = std::move(comp_opts);
+        }
+#else
+        if (config.contains("compaction"))
+            throw std::invalid_argument("agent config 'compaction' requires AGENT_SDK_HAS_MEMORY");
+#endif
     }
     catch (const nlohmann::json::exception &e)
     {
@@ -1751,6 +1855,26 @@ inline void Agent::setHistory(const std::string &user_id, const nlohmann::json &
 
     pImpl->histories_[user_id] = std::move(converted);
 }
+
+#if AGENT_SDK_HAS_MEMORY
+inline void Agent::setCompaction(memory::CompactionOptions options)
+{
+    options.validate();
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    pImpl->compaction_options_ = std::move(options);
+}
+
+inline memory::CompactionStats Agent::compactHistory(const std::string &user_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    const auto it = pImpl->histories_.find(user_id);
+    if (it == pImpl->histories_.end())
+        return memory::CompactionStats{};
+    memory::CompactionOptions opts = pImpl->compaction_options_;
+    opts.enabled = true;
+    return memory::ContextCompactor(std::move(opts)).compact(it->second);
+}
+#endif
 
 inline void Agent::addHook(std::shared_ptr<AgentHook> hook)
 {

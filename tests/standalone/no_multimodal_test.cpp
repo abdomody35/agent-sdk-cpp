@@ -7,8 +7,8 @@
 #error "AGENT_SDK_NO_MULTIMODAL must disable AGENT_SDK_HAS_MULTIMODAL"
 #endif
 
-#if AGENT_SDK_HAS_MCP != 1
-#error "AGENT_SDK_NO_MULTIMODAL must keep AGENT_SDK_HAS_MCP enabled"
+#if AGENT_SDK_HAS_MCP != 1 || AGENT_SDK_HAS_MEMORY != 1
+#error "AGENT_SDK_NO_MULTIMODAL must keep AGENT_SDK_HAS_MCP and AGENT_SDK_HAS_MEMORY enabled"
 #endif
 
 TEST_SUITE("modular feature toggles")

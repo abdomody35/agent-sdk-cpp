@@ -440,8 +440,40 @@ disable optional modules at compile time:
 
 - `AGENT_SDK_NO_MULTIMODAL` — disables `ContentPart` and multimodal provider mapping
 - `AGENT_SDK_NO_MCP` — disables `mcp::McpClient`, `mcp::McpServer`, and MCP transports
+- `AGENT_SDK_NO_MEMORY` — disables `memory::MemoryManager`, embeddings, vector stores, and `ContextCompactor`
 - `AGENT_SDK_CORE_ONLY` — disables all optional modules unless selectively
-  re-enabled with `AGENT_SDK_ENABLE_MULTIMODAL` or `AGENT_SDK_ENABLE_MCP`
+  re-enabled with `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`, or `AGENT_SDK_ENABLE_MEMORY`
+
+## Memory, Embeddings & Context Compaction
+
+Attach semantic/episodic long-term memory and automatic turn-safe context
+window compaction using `memory::MemoryManager` and `memory::ContextCompactor`:
+
+```cpp
+auto store = std::make_shared<agent_sdk::memory::InMemoryVectorStore>();
+auto embedder = std::make_shared<agent_sdk::memory::HashEmbeddingProvider>(128);
+agent_sdk::memory::MemoryManagerOptions mem_opts;
+mem_opts.auto_retrieve = true;
+mem_opts.auto_extract = true;
+auto memory = std::make_shared<agent_sdk::memory::MemoryManager>(store, embedder, mem_opts);
+
+agent_sdk::memory::CompactionOptions comp;
+comp.enabled = true;
+comp.strategy = agent_sdk::memory::CompactionStrategy::Hybrid;
+comp.max_context_tokens = 12000;
+
+agent_sdk::Agent agent = agent_sdk::Agent::Builder()
+    .provider(agent_sdk::LlmProvider::OPENAI)
+    .model("gpt-4o")
+    .memory(memory, /*register_tools=*/true)
+    .compaction(comp)
+    .build();
+```
+
+Supported components:
+- Embedders (`memory/embedding.hpp`): `HashEmbeddingProvider` (local zero-network), `OpenAiEmbeddingProvider`, `OllamaEmbeddingProvider`, `GeminiEmbeddingProvider`, `FunctionEmbeddingProvider`.
+- Stores (`memory/store.hpp`): `InMemoryVectorStore` (hybrid cosine + keyword + importance ranking, namespaces, metadata filters, TTL) and `JsonFileMemoryStore` (atomic persistence).
+- Compaction (`memory/compaction.hpp`): `SlidingWindow`, `ToolOutputTruncation`, `Summarize`, `Hybrid`, custom `summarizer` / `make_agent_summarizer`, JSON `"compaction"` config key (`enabled`, `strategy`, `max_context_tokens`, `trigger_ratio`, `target_tokens`, `preserve_recent_turns`, `max_old_tool_result_chars`, `max_summary_chars`, `summary_prefix`), and `Agent::compactHistory`.
 
 Intentional hardening changes in 1.0:
 

@@ -20,10 +20,15 @@ int odr_translation_unit_a()
     auto client = agent_sdk::mcp::McpClient::in_process(
         [&server](const nlohmann::json &msg) { return server.handle_message(msg); });
 
+    auto manager = std::make_shared<agent_sdk::memory::MemoryManager>();
+    manager->remember("odr memory a", "a");
+    agent_sdk::memory::ContextCompactor compactor;
+
     const bool extra_ok =
         gemini.provider() == agent_sdk::LlmProvider::GEMINI &&
         std::string(agent_sdk::to_string(agent_sdk::LlmProvider::OPENAI)) == "openai" &&
-        encoded_parts.size() == 1 && client != nullptr;
+        encoded_parts.size() == 1 && client != nullptr &&
+        !compactor.options().summary_prefix.empty();
     return agent.options().max_iterations +
            static_cast<int>(tool->isTerminal() ? 1 : 0) +
            (extra_ok ? 0 : 100);

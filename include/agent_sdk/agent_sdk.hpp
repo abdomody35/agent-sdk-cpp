@@ -16,6 +16,7 @@
 #include "agent_sdk/version.hpp"
 #include "agent_sdk/agent.hpp"
 #include "agent_sdk/mcp/server.hpp"
+#include "agent_sdk/memory/memory.hpp"
 
 #endif // AGENT_SDK_INCLUDED
 

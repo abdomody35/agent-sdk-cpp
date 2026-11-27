@@ -51,6 +51,16 @@
 #endif
 #endif
 
+#ifndef AGENT_SDK_HAS_MEMORY
+#if defined(AGENT_SDK_NO_MEMORY)
+#define AGENT_SDK_HAS_MEMORY 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_MEMORY)
+#define AGENT_SDK_HAS_MEMORY 0
+#else
+#define AGENT_SDK_HAS_MEMORY 1
+#endif
+#endif
+
 // ---------------------------------------------------------------------------
 // agent_sdk/version.hpp
 // ---------------------------------------------------------------------------
@@ -731,6 +741,40 @@ inline std::string trim_copy(const std::string &value)
     while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])))
         --end;
     return value.substr(begin, end - begin);
+}
+
+inline std::string utf8_truncate_prefix(const std::string &s, std::size_t max_bytes)
+{
+    if (s.size() <= max_bytes)
+        return s;
+    if (max_bytes == 0)
+        return {};
+
+    std::size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0U) == 0x80U)
+        --cut;
+
+    if (cut == max_bytes && cut > 0)
+    {
+        // Guard against a stray leading byte right before max_bytes without continuation bytes.
+        const unsigned char last = static_cast<unsigned char>(s[cut - 1]);
+        if ((last & 0xC0U) == 0xC0U)
+            --cut;
+    }
+    return s.substr(0, cut);
+}
+
+inline std::string utf8_truncate_suffix(const std::string &s, std::size_t max_bytes)
+{
+    if (s.size() <= max_bytes)
+        return s;
+    if (max_bytes == 0)
+        return {};
+
+    std::size_t start = s.size() - max_bytes;
+    while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0U) == 0x80U)
+        ++start;
+    return s.substr(start);
 }
 
 /**
@@ -1723,6 +1767,54 @@ inline std::size_t registered_secret_count()
 inline std::string redact_secrets(const std::string &text)
 {
     return SecretRegistry::instance().redact(text);
+}
+
+inline bool is_sensitive_json_key(const std::string &key_name)
+{
+    const std::string key = to_lower_ascii(key_name);
+    return key == "authorization" || key == "proxy-authorization" ||
+           key == "cookie" || key == "set-cookie" ||
+           key == "x-api-key" || key == "x-goog-api-key" ||
+           key == "x-amz-security-token" ||
+           key == "api_key" || key == "apikey" || key == "api-key" ||
+           key == "password" || key == "passwd" ||
+           key == "secret" || key == "client_secret" ||
+           key == "access_token" || key == "refresh_token" ||
+           key == "id_token" || key == "private_key" ||
+           key == "aws_secret_access_key" || key == "aws_session_token" ||
+           key == "secret_access_key" || key == "token" || key == "bearer";
+}
+
+inline nlohmann::json redact_json_value(const nlohmann::json &value)
+{
+    if (value.is_string())
+        return nlohmann::json(redact_secrets(value.get<std::string>()));
+    if (value.is_array())
+    {
+        nlohmann::json out = nlohmann::json::array();
+        for (const auto &item : value)
+            out.push_back(redact_json_value(item));
+        return out;
+    }
+    if (value.is_object())
+    {
+        nlohmann::json out = nlohmann::json::object();
+        for (auto it = value.begin(); it != value.end(); ++it)
+        {
+            const std::string safe_key = redact_secrets(it.key());
+            if (is_sensitive_json_key(it.key()) && it.value().is_string() &&
+                !it.value().get_ref<const std::string &>().empty())
+            {
+                out[safe_key] = "[REDACTED]";
+            }
+            else
+            {
+                out[safe_key] = redact_json_value(it.value());
+            }
+        }
+        return out;
+    }
+    return value;
 }
 
 } // namespace detail
@@ -6404,23 +6496,7 @@ namespace detail_mcp
 
 inline nlohmann::json redact_json_value(const nlohmann::json &value)
 {
-    if (value.is_string())
-        return nlohmann::json(agent_sdk::detail::redact_secrets(value.get<std::string>()));
-    if (value.is_array())
-    {
-        nlohmann::json out = nlohmann::json::array();
-        for (const auto &item : value)
-            out.push_back(redact_json_value(item));
-        return out;
-    }
-    if (value.is_object())
-    {
-        nlohmann::json out = nlohmann::json::object();
-        for (auto it = value.begin(); it != value.end(); ++it)
-            out[it.key()] = redact_json_value(it.value());
-        return out;
-    }
-    return value;
+    return agent_sdk::detail::redact_json_value(value);
 }
 
 } // namespace detail_mcp
@@ -6908,80 +6984,1821 @@ inline nlohmann::json McpToolAdapter::execute(const nlohmann::json &parameters)
 #endif // AGENT_SDK_HAS_MCP
 
 // ---------------------------------------------------------------------------
-// agent_sdk/provider.hpp
+// agent_sdk/memory/embedding.hpp
 // ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MEMORY
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 
 
 namespace agent_sdk
 {
-
-struct ProviderRequest
+namespace memory
 {
-    std::string url;
-    std::map<std::string, std::string> headers;
-    nlohmann::json body = nlohmann::json::object();
-};
 
-struct ProviderTurn
+namespace detail_memory
 {
-    std::string text;
-    std::string thinking;
-    std::vector<nlohmann::json> thinking_blocks;
-    std::vector<ToolCall> tool_calls;
-    std::optional<Usage> usage;
-    std::string finish_reason;
-    std::optional<Error> error;
-};
 
-struct StreamCallbacks
+inline bool checked_float_from_double(double d, float &out)
 {
-    std::function<void(const std::string &)> on_text;
-    std::function<void(const std::string &)> on_thinking;
-};
-
-/// Incremental, provider-specific stream parser.
-class StreamDecoder
-{
-public:
-    virtual ~StreamDecoder() = default;
-
-    virtual void feed(const char *data, std::size_t size) = 0;
-    virtual ProviderTurn finish() = 0;
-};
-
-class ProviderAdapter
-{
-public:
-    virtual ~ProviderAdapter() = default;
-
-    virtual LlmProvider kind() const = 0;
-
-    virtual ProviderRequest build_request(
-        const std::vector<nlohmann::json> &messages,
-        const nlohmann::json &tool_schemas,
-        const AgentOptions &options,
-        const RunOptions &run_options) const = 0;
-
-    /// Optional post-serialization hook invoked after `before_model` hooks
-    /// (for example to compute AWS SigV4 signatures over the final body).
-    virtual void finalize_http_request(HttpRequest & /*request*/,
-                                       const AgentOptions & /*options*/,
-                                       const RunOptions & /*run_options*/) const
+    if (!std::isfinite(d) ||
+        std::abs(d) > static_cast<double>(std::numeric_limits<float>::max()))
     {
+        return false;
+    }
+    out = static_cast<float>(d);
+    return true;
+}
+
+} // namespace detail_memory
+
+inline float dot_product(const std::vector<float> &lhs, const std::vector<float> &rhs)
+{
+    if (lhs.empty() || lhs.size() != rhs.size())
+        return 0.0f;
+
+    double sum = 0.0;
+    for (std::size_t i = 0; i < lhs.size(); ++i)
+    {
+        if (!std::isfinite(lhs[i]) || !std::isfinite(rhs[i]))
+            return 0.0f;
+        sum += static_cast<double>(lhs[i]) * static_cast<double>(rhs[i]);
+    }
+    float out = 0.0f;
+    return detail_memory::checked_float_from_double(sum, out) ? out : 0.0f;
+}
+
+inline float l2_norm(const std::vector<float> &vec)
+{
+    double sum = 0.0;
+    for (const float v : vec)
+    {
+        if (!std::isfinite(v))
+            return 0.0f;
+        sum += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const double norm = std::sqrt(sum);
+    float out = 0.0f;
+    return detail_memory::checked_float_from_double(norm, out) ? out : 0.0f;
+}
+
+inline float cosine_similarity(const std::vector<float> &lhs, const std::vector<float> &rhs)
+{
+    if (lhs.empty() || lhs.size() != rhs.size())
+        return 0.0f;
+
+    double dot = 0.0;
+    double norm_a = 0.0;
+    double norm_b = 0.0;
+    for (std::size_t i = 0; i < lhs.size(); ++i)
+    {
+        if (!std::isfinite(lhs[i]) || !std::isfinite(rhs[i]))
+            return 0.0f;
+        const double a = static_cast<double>(lhs[i]);
+        const double b = static_cast<double>(rhs[i]);
+        dot += a * b;
+        norm_a += a * a;
+        norm_b += b * b;
     }
 
-    virtual std::unique_ptr<StreamDecoder> create_decoder(
-        const StreamCallbacks &callbacks) const = 0;
+    if (norm_a <= 0.0 || norm_b <= 0.0)
+        return 0.0f;
+
+    const double denom = std::sqrt(norm_a) * std::sqrt(norm_b);
+    if (denom <= 0.0 || !std::isfinite(denom))
+        return 0.0f;
+
+    const double cos_val = dot / denom;
+    if (!std::isfinite(cos_val))
+        return 0.0f;
+    return static_cast<float>(std::clamp(cos_val, -1.0, 1.0));
+}
+
+inline std::vector<float> l2_normalize(std::vector<float> vec)
+{
+    const float norm = l2_norm(vec);
+    if (norm <= 0.0f)
+    {
+        for (float &v : vec)
+        {
+            if (!std::isfinite(v))
+                v = 0.0f;
+        }
+        return vec;
+    }
+    for (float &v : vec)
+        v = std::isfinite(v) ? (v / norm) : 0.0f;
+    return vec;
+}
+
+inline std::vector<std::string> tokenize_keywords(const std::string &text)
+{
+    std::vector<std::string> tokens;
+    std::string current;
+    for (const unsigned char uc : text)
+    {
+        if (std::isalnum(uc) || uc >= 0x80U)
+        {
+            const char ch = uc < 0x80U
+                                ? static_cast<char>(std::tolower(uc))
+                                : static_cast<char>(uc);
+            current.push_back(ch);
+        }
+        else if (!current.empty())
+        {
+            tokens.push_back(std::move(current));
+            current.clear();
+        }
+    }
+    if (!current.empty())
+        tokens.push_back(std::move(current));
+    return tokens;
+}
+
+inline double keyword_overlap_score(const std::string &query_text, const std::string &doc_text)
+{
+    const auto q_tokens = tokenize_keywords(query_text);
+    const auto d_tokens = tokenize_keywords(doc_text);
+    if (q_tokens.empty() || d_tokens.empty())
+        return 0.0;
+
+    std::set<std::string> q_set(q_tokens.begin(), q_tokens.end());
+    std::set<std::string> d_set(d_tokens.begin(), d_tokens.end());
+    std::size_t overlap = 0;
+    for (const auto &tok : q_set)
+    {
+        if (d_set.count(tok) != 0)
+            ++overlap;
+    }
+    return static_cast<double>(overlap) / static_cast<double>(q_set.size());
+}
+
+struct EmbeddingResult
+{
+    bool ok = false;
+    std::vector<std::vector<float>> embeddings;
+    Usage usage;
+    Error error;
+
+    explicit operator bool() const { return ok; }
 };
 
+class EmbeddingProvider
+{
+public:
+    virtual ~EmbeddingProvider() = default;
+
+    virtual EmbeddingResult embed(const std::vector<std::string> &texts) = 0;
+    virtual std::size_t dimensions() const = 0;
+
+    EmbeddingResult embed_one(const std::string &text)
+    {
+        return embed(std::vector<std::string>{text});
+    }
+};
+
+/**
+ * Deterministic zero-network local embedding generator using signed FNV-1a
+ * feature hashing over lowercased word unigrams and character trigrams.
+ */
+class HashEmbeddingProvider : public EmbeddingProvider
+{
+public:
+    explicit HashEmbeddingProvider(std::size_t dims = 128) : dims_(dims)
+    {
+        if (dims_ == 0)
+            throw std::invalid_argument("HashEmbeddingProvider dimensions must be positive");
+    }
+
+    std::size_t dimensions() const override { return dims_; }
+
+    EmbeddingResult embed(const std::vector<std::string> &texts) override
+    {
+        EmbeddingResult result;
+        result.ok = true;
+        result.embeddings.reserve(texts.size());
+        for (const auto &text : texts)
+            result.embeddings.push_back(embed_text(text));
+        return result;
+    }
+
+private:
+    static std::uint64_t fnv1a_64(const char *data, std::size_t len, std::uint64_t seed)
+    {
+        std::uint64_t h = 14695981039346656037ULL ^ seed;
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            h ^= static_cast<unsigned char>(data[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    std::vector<float> embed_text(const std::string &text) const
+    {
+        std::vector<float> vec(dims_, 0.0f);
+        auto project = [&](const std::string &feature, float weight)
+        {
+            const std::uint64_t h1 = fnv1a_64(feature.data(), feature.size(), 0x9e3779b97f4a7c15ULL);
+            const std::uint64_t h2 = fnv1a_64(feature.data(), feature.size(), 0xc2b2ae3d27d4eb4fULL);
+            const std::size_t idx = static_cast<std::size_t>(h1 % dims_);
+            const float sign = (h2 & 1ULL) == 0ULL ? 1.0f : -1.0f;
+            vec[idx] += sign * weight;
+        };
+
+        const auto tokens = tokenize_keywords(text);
+        for (const auto &tok : tokens)
+        {
+            project("w:" + tok, 2.0f);
+            if (tok.size() >= 3)
+            {
+                for (std::size_t i = 0; i + 3 <= tok.size(); ++i)
+                    project("g:" + tok.substr(i, 3), 1.0f);
+            }
+        }
+
+        return l2_normalize(std::move(vec));
+    }
+
+    std::size_t dims_ = 128;
+};
+
+class FunctionEmbeddingProvider : public EmbeddingProvider
+{
+public:
+    using EmbedFn = std::function<EmbeddingResult(const std::vector<std::string> &)>;
+
+    FunctionEmbeddingProvider(EmbedFn fn, std::size_t dims = 0)
+        : fn_(std::move(fn)), dims_(dims)
+    {
+        if (!fn_)
+            throw std::invalid_argument("FunctionEmbeddingProvider callback must not be null");
+    }
+
+    EmbeddingResult embed(const std::vector<std::string> &texts) override { return fn_(texts); }
+    std::size_t dimensions() const override { return dims_; }
+
+private:
+    EmbedFn fn_;
+    std::size_t dims_ = 0;
+};
+
+namespace detail_memory
+{
+
+inline void validate_http_embedding_options(const std::string &provider_name,
+                                          const std::string &base_url,
+                                          const std::string &model,
+                                          const HttpOptions &http,
+                                          const std::optional<int> &dims = std::nullopt)
+{
+    if (base_url.empty())
+        throw std::invalid_argument(provider_name + " base_url must not be empty");
+    if (model.empty())
+        throw std::invalid_argument(provider_name + " model must not be empty");
+    if (dims && *dims < 1)
+        throw std::invalid_argument(provider_name + " dimensions must be positive");
+    if (http.connect_timeout.count() <= 0 || http.connect_timeout.count() > detail::kMaxTimeoutMs)
+        throw std::invalid_argument(provider_name + " connect_timeout is out of range");
+    if (http.read_timeout.count() <= 0 || http.read_timeout.count() > detail::kMaxTimeoutMs)
+        throw std::invalid_argument(provider_name + " read_timeout is out of range");
+    if (http.write_timeout.count() <= 0 || http.write_timeout.count() > detail::kMaxTimeoutMs)
+        throw std::invalid_argument(provider_name + " write_timeout is out of range");
+}
+
+inline Error make_invalid_response(std::string message, std::string detail_msg = {})
+{
+    Error err;
+    err.code = ErrorCode::InvalidResponse;
+    err.message = std::move(message);
+    if (!detail_msg.empty())
+    {
+        if (detail_msg.size() > 65536U)
+            detail_msg.resize(65536U);
+        std::string clean = detail::redact_secrets(detail_msg);
+        err.detail = clean.size() <= 4096U
+                         ? std::move(clean)
+                         : detail::utf8_truncate_prefix(clean, 4096U) + "...";
+    }
+    return err;
+}
+
+inline Error make_http_embedding_error(const HttpResponse &resp, const char *provider_name)
+{
+    Error err;
+    if (!resp.transport_ok)
+    {
+        err.code = resp.timed_out ? ErrorCode::Timeout : ErrorCode::NetworkError;
+        err.message = std::string(provider_name) + " embedding request failed: " +
+                      detail::redact_secrets(resp.error);
+        err.retryable = true;
+        return err;
+    }
+
+    err.http_status = resp.status;
+    if (resp.status == 401 || resp.status == 403)
+    {
+        err.code = ErrorCode::AuthError;
+    }
+    else if (resp.status == 429)
+    {
+        err.code = ErrorCode::RateLimited;
+        err.retryable = true;
+    }
+    else if (resp.status >= 500)
+    {
+        err.code = ErrorCode::ServerError;
+        err.retryable = true;
+    }
+    else
+    {
+        err.code = ErrorCode::HttpError;
+    }
+
+    err.message = std::string(provider_name) + " embedding HTTP error (" +
+                  std::to_string(resp.status) + ")";
+    const std::string bounded =
+        resp.body.size() > 65536U ? resp.body.substr(0, 65536U) : resp.body;
+    std::string clean_body = detail::redact_secrets(bounded);
+    err.detail = clean_body.size() <= 4096U
+                     ? std::move(clean_body)
+                     : detail::utf8_truncate_prefix(clean_body, 4096U) + "...";
+    return err;
+}
+
+inline bool parse_float_vector(const nlohmann::json &arr,
+                               std::vector<float> &out,
+                               std::string &error)
+{
+    out.clear();
+    if (!arr.is_array() || arr.empty())
+    {
+        error = "embedding vector must be a non-empty array";
+        return false;
+    }
+    out.reserve(arr.size());
+    for (const auto &val : arr)
+    {
+        if (!val.is_number())
+        {
+            error = "embedding vector contains non-numeric entry";
+            return false;
+        }
+        const double num = val.get<double>();
+        float f = 0.0f;
+        if (!checked_float_from_double(num, f))
+        {
+            error = "embedding vector contains non-finite or out-of-range value";
+            return false;
+        }
+        out.push_back(f);
+    }
+    return true;
+}
+
+inline bool validate_batch_dimensions(const std::vector<std::vector<float>> &vectors,
+                                      const std::optional<int> &expected_dim,
+                                      std::string &error)
+{
+    if (vectors.empty())
+        return true;
+    const std::size_t ref_dim =
+        expected_dim ? static_cast<std::size_t>(*expected_dim) : vectors.front().size();
+    if (ref_dim == 0)
+    {
+        error = "embedding vector must not be empty";
+        return false;
+    }
+    for (const auto &v : vectors)
+    {
+        if (v.size() != ref_dim)
+        {
+            error = "embedding dimension mismatch: expected " + std::to_string(ref_dim) +
+                    ", got " + std::to_string(v.size());
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool path_ends_with(const std::string &url, const std::string &suffix)
+{
+    std::string path_part;
+    std::string query;
+    detail::split_url_query(url, path_part, query);
+    const std::string trimmed = detail::trim_trailing_slash(path_part);
+    return trimmed.size() >= suffix.size() &&
+           trimmed.compare(trimmed.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+inline std::string append_endpoint_suffix(const std::string &base_url,
+                                          const std::string &suffix,
+                                          const std::string &alt_suffix = {})
+{
+    std::string path_part;
+    std::string query;
+    detail::split_url_query(base_url, path_part, query);
+    const std::string base = detail::trim_trailing_slash(path_part);
+    const std::string clean_suffix =
+        !suffix.empty() && suffix.front() == '/' ? suffix : ("/" + suffix);
+    if (base.size() >= clean_suffix.size() &&
+        base.compare(base.size() - clean_suffix.size(), clean_suffix.size(), clean_suffix) == 0)
+    {
+        return base + query;
+    }
+    if (!alt_suffix.empty())
+    {
+        const std::string clean_alt =
+            alt_suffix.front() == '/' ? alt_suffix : ("/" + alt_suffix);
+        if (base.size() >= clean_alt.size() &&
+            base.compare(base.size() - clean_alt.size(), clean_alt.size(), clean_alt) == 0)
+        {
+            return base + query;
+        }
+    }
+    return detail::join_url(base, clean_suffix.substr(1)) + query;
+}
+
+} // namespace detail_memory
+
+struct OpenAiEmbeddingOptions
+{
+    std::string base_url = "https://api.openai.com/v1";
+    std::string model = "text-embedding-3-small";
+    std::string api_key;
+    std::optional<int> dimensions;
+    HttpOptions http;
+    std::map<std::string, std::string> extra_headers;
+};
+
+class OpenAiEmbeddingProvider : public EmbeddingProvider
+{
+public:
+    explicit OpenAiEmbeddingProvider(OpenAiEmbeddingOptions options,
+                                     std::unique_ptr<HttpTransport> http_transport = nullptr)
+        : options_(std::move(options)),
+          http_(http_transport ? std::move(http_transport) : std::make_unique<HttplibTransport>())
+    {
+        detail_memory::validate_http_embedding_options(
+            "OpenAI", options_.base_url, options_.model, options_.http, options_.dimensions);
+        if (!options_.api_key.empty())
+            detail::register_secret(options_.api_key);
+        detail::register_header_secrets(options_.extra_headers);
+    }
+
+    std::size_t dimensions() const override
+    {
+        return options_.dimensions ? static_cast<std::size_t>(*options_.dimensions) : 0U;
+    }
+
+    EmbeddingResult embed(const std::vector<std::string> &texts) override
+    {
+        EmbeddingResult result;
+        if (texts.empty())
+        {
+            result.ok = true;
+            return result;
+        }
+
+        HttpRequest req;
+        req.method = "POST";
+        req.url = detail_memory::append_endpoint_suffix(options_.base_url, "/embeddings");
+        req.headers["Content-Type"] = "application/json";
+        if (!options_.api_key.empty())
+            req.headers["Authorization"] = "Bearer " + options_.api_key;
+        for (const auto &kv : options_.extra_headers)
+            req.headers[kv.first] = kv.second;
+
+        nlohmann::json body = {
+            {"model", options_.model},
+            {"input", texts},
+            {"encoding_format", "float"}};
+        if (options_.dimensions)
+            body["dimensions"] = *options_.dimensions;
+        req.body = detail::safe_json_dump(body);
+
+        const HttpResponse resp = http_->send(req, options_.http);
+        if (!resp.ok())
+        {
+            result.error = detail_memory::make_http_embedding_error(resp, "OpenAI");
+            return result;
+        }
+
+        nlohmann::json parsed;
+        try
+        {
+            parsed = nlohmann::json::parse(resp.body);
+        }
+        catch (const std::exception &e)
+        {
+            result.error = detail_memory::make_invalid_response("Invalid OpenAI embedding JSON", e.what());
+            return result;
+        }
+
+        if (!parsed.is_object() || !parsed.contains("data") || !parsed["data"].is_array())
+        {
+            result.error = detail_memory::make_invalid_response("OpenAI embedding response missing 'data'");
+            return result;
+        }
+
+        const auto &data = parsed["data"];
+        if (data.size() != texts.size())
+        {
+            result.error = detail_memory::make_invalid_response(
+                "OpenAI embedding count mismatch: expected " + std::to_string(texts.size()) +
+                ", got " + std::to_string(data.size()));
+            return result;
+        }
+
+        std::vector<std::vector<float>> ordered(texts.size());
+        std::vector<bool> seen(texts.size(), false);
+        bool all_have_index = true;
+        for (const auto &entry : data)
+        {
+            if (!entry.is_object() || !entry.contains("index"))
+            {
+                all_have_index = false;
+                break;
+            }
+        }
+
+        std::size_t pos = 0;
+        for (const auto &entry : data)
+        {
+            if (!entry.is_object() || !entry.contains("embedding"))
+            {
+                result.error = detail_memory::make_invalid_response("OpenAI embedding entry missing 'embedding'");
+                return result;
+            }
+            std::vector<float> vec;
+            std::string vec_err;
+            if (!detail_memory::parse_float_vector(entry["embedding"], vec, vec_err))
+            {
+                result.error = detail_memory::make_invalid_response(std::move(vec_err));
+                return result;
+            }
+
+            std::size_t idx = pos;
+            if (all_have_index)
+            {
+                const auto &idx_val = entry["index"];
+                if (!idx_val.is_number_integer())
+                {
+                    result.error = detail_memory::make_invalid_response(
+                        "OpenAI embedding 'index' must be an integer");
+                    return result;
+                }
+                const auto raw_idx = idx_val.get<std::int64_t>();
+                if (raw_idx < 0 || static_cast<std::uint64_t>(raw_idx) >= texts.size())
+                {
+                    result.error = detail_memory::make_invalid_response(
+                        "OpenAI embedding 'index' out of range");
+                    return result;
+                }
+                idx = static_cast<std::size_t>(raw_idx);
+                if (seen[idx])
+                {
+                    result.error = detail_memory::make_invalid_response(
+                        "OpenAI embedding response contains duplicate 'index'");
+                    return result;
+                }
+            }
+            seen[idx] = true;
+            ordered[idx] = std::move(vec);
+            ++pos;
+        }
+
+        std::string dim_err;
+        if (!detail_memory::validate_batch_dimensions(ordered, options_.dimensions, dim_err))
+        {
+            result.error = detail_memory::make_invalid_response(std::move(dim_err));
+            return result;
+        }
+
+        result.embeddings = std::move(ordered);
+
+        if (parsed.contains("usage") && parsed["usage"].is_object())
+        {
+            result.usage.prompt_tokens = detail::json_token_count_or(parsed["usage"], "prompt_tokens");
+            result.usage.total_tokens = detail::json_token_count_or(
+                parsed["usage"], "total_tokens", result.usage.prompt_tokens);
+        }
+
+        result.ok = true;
+        return result;
+    }
+
+private:
+    OpenAiEmbeddingOptions options_;
+    std::unique_ptr<HttpTransport> http_;
+};
+
+struct OllamaEmbeddingOptions
+{
+    std::string base_url = "http://localhost:11434";
+    std::string model = "nomic-embed-text";
+    std::string api_key;
+    HttpOptions http;
+    std::map<std::string, std::string> extra_headers;
+};
+
+class OllamaEmbeddingProvider : public EmbeddingProvider
+{
+public:
+    explicit OllamaEmbeddingProvider(OllamaEmbeddingOptions options,
+                                     std::unique_ptr<HttpTransport> http_transport = nullptr)
+        : options_(std::move(options)),
+          http_(http_transport ? std::move(http_transport) : std::make_unique<HttplibTransport>())
+    {
+        detail_memory::validate_http_embedding_options(
+            "Ollama", options_.base_url, options_.model, options_.http);
+        if (!options_.api_key.empty())
+            detail::register_secret(options_.api_key);
+        detail::register_header_secrets(options_.extra_headers);
+    }
+
+    std::size_t dimensions() const override { return 0U; }
+
+    EmbeddingResult embed(const std::vector<std::string> &texts) override
+    {
+        EmbeddingResult result;
+        if (texts.empty())
+        {
+            result.ok = true;
+            return result;
+        }
+
+        const std::string target_url = detail_memory::append_endpoint_suffix(
+            options_.base_url, "/api/embed", "/api/embeddings");
+
+        if (detail_memory::path_ends_with(target_url, "/api/embeddings"))
+        {
+            int total_prompt_tokens = 0;
+            for (const auto &text : texts)
+            {
+                HttpRequest req;
+                req.method = "POST";
+                req.url = target_url;
+                req.headers["Content-Type"] = "application/json";
+                if (!options_.api_key.empty())
+                    req.headers["Authorization"] = "Bearer " + options_.api_key;
+                for (const auto &kv : options_.extra_headers)
+                    req.headers[kv.first] = kv.second;
+                req.body = detail::safe_json_dump({
+                    {"model", options_.model},
+                    {"prompt", text}});
+
+                const HttpResponse resp = http_->send(req, options_.http);
+                if (!resp.ok())
+                {
+                    result.embeddings.clear();
+                    result.error = detail_memory::make_http_embedding_error(resp, "Ollama");
+                    return result;
+                }
+
+                nlohmann::json parsed;
+                try
+                {
+                    parsed = nlohmann::json::parse(resp.body);
+                }
+                catch (const std::exception &e)
+                {
+                    result.embeddings.clear();
+                    result.error = detail_memory::make_invalid_response(
+                        "Invalid Ollama embedding JSON", e.what());
+                    return result;
+                }
+
+                if (!parsed.is_object() || !parsed.contains("embedding"))
+                {
+                    result.embeddings.clear();
+                    result.error = detail_memory::make_invalid_response(
+                        "Ollama legacy /api/embeddings response missing 'embedding'");
+                    return result;
+                }
+                std::vector<float> vec;
+                std::string vec_err;
+                if (!detail_memory::parse_float_vector(parsed["embedding"], vec, vec_err))
+                {
+                    result.embeddings.clear();
+                    result.error = detail_memory::make_invalid_response(std::move(vec_err));
+                    return result;
+                }
+                result.embeddings.push_back(std::move(vec));
+                const int pt = detail::json_token_count_or(parsed, "prompt_eval_count");
+                if (pt > 0)
+                    total_prompt_tokens += pt;
+            }
+
+            std::string dim_err;
+            if (!detail_memory::validate_batch_dimensions(
+                    result.embeddings, std::nullopt, dim_err))
+            {
+                result.embeddings.clear();
+                result.error = detail_memory::make_invalid_response(std::move(dim_err));
+                return result;
+            }
+            if (total_prompt_tokens > 0)
+            {
+                result.usage.prompt_tokens = total_prompt_tokens;
+                result.usage.total_tokens = total_prompt_tokens;
+            }
+            result.ok = true;
+            return result;
+        }
+
+        HttpRequest req;
+        req.method = "POST";
+        req.url = target_url;
+        req.headers["Content-Type"] = "application/json";
+        if (!options_.api_key.empty())
+            req.headers["Authorization"] = "Bearer " + options_.api_key;
+        for (const auto &kv : options_.extra_headers)
+            req.headers[kv.first] = kv.second;
+
+        req.body = detail::safe_json_dump({
+            {"model", options_.model},
+            {"input", texts}});
+
+        const HttpResponse resp = http_->send(req, options_.http);
+        if (!resp.ok())
+        {
+            result.error = detail_memory::make_http_embedding_error(resp, "Ollama");
+            return result;
+        }
+
+        nlohmann::json parsed;
+        try
+        {
+            parsed = nlohmann::json::parse(resp.body);
+        }
+        catch (const std::exception &e)
+        {
+            result.error = detail_memory::make_invalid_response("Invalid Ollama embedding JSON", e.what());
+            return result;
+        }
+
+        if (!parsed.is_object())
+        {
+            result.error = detail_memory::make_invalid_response("Ollama embedding response must be an object");
+            return result;
+        }
+
+        if (parsed.contains("embeddings") && parsed["embeddings"].is_array())
+        {
+            for (const auto &arr : parsed["embeddings"])
+            {
+                std::vector<float> vec;
+                std::string vec_err;
+                if (!detail_memory::parse_float_vector(arr, vec, vec_err))
+                {
+                    result.embeddings.clear();
+                    result.error = detail_memory::make_invalid_response(std::move(vec_err));
+                    return result;
+                }
+                result.embeddings.push_back(std::move(vec));
+            }
+        }
+        else if (texts.size() == 1 && parsed.contains("embedding"))
+        {
+            std::vector<float> vec;
+            std::string vec_err;
+            if (!detail_memory::parse_float_vector(parsed["embedding"], vec, vec_err))
+            {
+                result.embeddings.clear();
+                result.error = detail_memory::make_invalid_response(std::move(vec_err));
+                return result;
+            }
+            result.embeddings.push_back(std::move(vec));
+        }
+        else
+        {
+            result.error = detail_memory::make_invalid_response("Ollama embedding response missing 'embeddings'");
+            return result;
+        }
+
+        if (result.embeddings.size() != texts.size())
+        {
+            result.error = detail_memory::make_invalid_response("Ollama embedding count mismatch");
+            result.embeddings.clear();
+            return result;
+        }
+
+        std::string dim_err;
+        if (!detail_memory::validate_batch_dimensions(result.embeddings, std::nullopt, dim_err))
+        {
+            result.error = detail_memory::make_invalid_response(std::move(dim_err));
+            result.embeddings.clear();
+            return result;
+        }
+
+        const int prompt_tokens = detail::json_token_count_or(parsed, "prompt_eval_count");
+        if (prompt_tokens > 0)
+        {
+            result.usage.prompt_tokens = prompt_tokens;
+            result.usage.total_tokens = prompt_tokens;
+        }
+
+        result.ok = true;
+        return result;
+    }
+
+private:
+    OllamaEmbeddingOptions options_;
+    std::unique_ptr<HttpTransport> http_;
+};
+
+struct GeminiEmbeddingOptions
+{
+    std::string base_url = "https://generativelanguage.googleapis.com/v1beta";
+    std::string model = "text-embedding-004";
+    std::string api_key;
+    std::optional<int> output_dimensionality;
+    std::string task_type;
+    HttpOptions http;
+    std::map<std::string, std::string> extra_headers;
+};
+
+class GeminiEmbeddingProvider : public EmbeddingProvider
+{
+public:
+    explicit GeminiEmbeddingProvider(GeminiEmbeddingOptions options,
+                                     std::unique_ptr<HttpTransport> http_transport = nullptr)
+        : options_(std::move(options)),
+          http_(http_transport ? std::move(http_transport) : std::make_unique<HttplibTransport>())
+    {
+        detail_memory::validate_http_embedding_options(
+            "Gemini", options_.base_url, options_.model, options_.http,
+            options_.output_dimensionality);
+        if (!options_.api_key.empty())
+            detail::register_secret(options_.api_key);
+        detail::register_header_secrets(options_.extra_headers);
+    }
+
+    std::size_t dimensions() const override
+    {
+        return options_.output_dimensionality
+                   ? static_cast<std::size_t>(*options_.output_dimensionality)
+                   : 0U;
+    }
+
+    EmbeddingResult embed(const std::vector<std::string> &texts) override
+    {
+        EmbeddingResult result;
+        if (texts.empty())
+        {
+            result.ok = true;
+            return result;
+        }
+
+        const std::string clean_model =
+            options_.model.rfind("models/", 0) == 0 ? options_.model.substr(7) : options_.model;
+        const std::string model_resource = "models/" + clean_model;
+
+        std::string path_part;
+        std::string query;
+        detail::split_url_query(options_.base_url, path_part, query);
+        const std::string base = detail::trim_trailing_slash(path_part);
+        std::string url = base;
+        if (base.find(":batchEmbedContents") == std::string::npos &&
+            base.find(":embedContent") == std::string::npos)
+        {
+            url = detail::join_url(
+                base, "models/" + detail::url_encode(clean_model) + ":batchEmbedContents");
+        }
+        url += query;
+
+        if (detail_memory::path_ends_with(url, ":embedContent"))
+        {
+            for (const auto &text : texts)
+            {
+                nlohmann::json item = {
+                    {"model", model_resource},
+                    {"content", {{"parts", nlohmann::json::array({{{"text", text}}})}}}};
+                if (!options_.task_type.empty())
+                    item["taskType"] = options_.task_type;
+                if (options_.output_dimensionality)
+                    item["outputDimensionality"] = *options_.output_dimensionality;
+
+                HttpRequest req;
+                req.method = "POST";
+                req.url = url;
+                req.headers["Content-Type"] = "application/json";
+                if (!options_.api_key.empty())
+                    req.headers["x-goog-api-key"] = options_.api_key;
+                for (const auto &kv : options_.extra_headers)
+                    req.headers[kv.first] = kv.second;
+                req.body = detail::safe_json_dump(item);
+
+                const HttpResponse resp = http_->send(req, options_.http);
+                if (!resp.ok())
+                {
+                    result.embeddings.clear();
+                    result.error = detail_memory::make_http_embedding_error(resp, "Gemini");
+                    return result;
+                }
+
+                nlohmann::json parsed;
+                try
+                {
+                    parsed = nlohmann::json::parse(resp.body);
+                }
+                catch (const std::exception &e)
+                {
+                    result.embeddings.clear();
+                    result.error = detail_memory::make_invalid_response(
+                        "Invalid Gemini embedding JSON", e.what());
+                    return result;
+                }
+
+                if (!parsed.is_object() || !parsed.contains("embedding") ||
+                    !parsed["embedding"].is_object() ||
+                    !parsed["embedding"].contains("values"))
+                {
+                    result.embeddings.clear();
+                    result.error = detail_memory::make_invalid_response(
+                        "Gemini :embedContent response missing 'embedding.values'");
+                    return result;
+                }
+
+                std::vector<float> vec;
+                std::string vec_err;
+                if (!detail_memory::parse_float_vector(
+                        parsed["embedding"]["values"], vec, vec_err))
+                {
+                    result.embeddings.clear();
+                    result.error = detail_memory::make_invalid_response(std::move(vec_err));
+                    return result;
+                }
+                result.embeddings.push_back(std::move(vec));
+            }
+
+            std::string dim_err;
+            if (!detail_memory::validate_batch_dimensions(
+                    result.embeddings, options_.output_dimensionality, dim_err))
+            {
+                result.embeddings.clear();
+                result.error = detail_memory::make_invalid_response(std::move(dim_err));
+                return result;
+            }
+            result.ok = true;
+            return result;
+        }
+
+        nlohmann::json requests = nlohmann::json::array();
+        for (const auto &text : texts)
+        {
+            nlohmann::json item = {
+                {"model", model_resource},
+                {"content", {{"parts", nlohmann::json::array({{{"text", text}}})}}}};
+            if (!options_.task_type.empty())
+                item["taskType"] = options_.task_type;
+            if (options_.output_dimensionality)
+                item["outputDimensionality"] = *options_.output_dimensionality;
+            requests.push_back(std::move(item));
+        }
+
+        HttpRequest req;
+        req.method = "POST";
+        req.url = std::move(url);
+        req.headers["Content-Type"] = "application/json";
+        if (!options_.api_key.empty())
+            req.headers["x-goog-api-key"] = options_.api_key;
+        for (const auto &kv : options_.extra_headers)
+            req.headers[kv.first] = kv.second;
+        req.body = detail::safe_json_dump({{"requests", std::move(requests)}});
+
+        const HttpResponse resp = http_->send(req, options_.http);
+        if (!resp.ok())
+        {
+            result.error = detail_memory::make_http_embedding_error(resp, "Gemini");
+            return result;
+        }
+
+        nlohmann::json parsed;
+        try
+        {
+            parsed = nlohmann::json::parse(resp.body);
+        }
+        catch (const std::exception &e)
+        {
+            result.error = detail_memory::make_invalid_response("Invalid Gemini embedding JSON", e.what());
+            return result;
+        }
+
+        if (!parsed.is_object() || !parsed.contains("embeddings") ||
+            !parsed["embeddings"].is_array())
+        {
+            result.error = detail_memory::make_invalid_response("Gemini embedding response missing 'embeddings'");
+            return result;
+        }
+
+        for (const auto &entry : parsed["embeddings"])
+        {
+            if (!entry.is_object() || !entry.contains("values"))
+            {
+                result.embeddings.clear();
+                result.error = detail_memory::make_invalid_response("Gemini embedding entry missing 'values'");
+                return result;
+            }
+            std::vector<float> vec;
+            std::string vec_err;
+            if (!detail_memory::parse_float_vector(entry["values"], vec, vec_err))
+            {
+                result.embeddings.clear();
+                result.error = detail_memory::make_invalid_response(std::move(vec_err));
+                return result;
+            }
+            result.embeddings.push_back(std::move(vec));
+        }
+
+        if (result.embeddings.size() != texts.size())
+        {
+            result.error = detail_memory::make_invalid_response("Gemini embedding count mismatch");
+            result.embeddings.clear();
+            return result;
+        }
+
+        std::string dim_err;
+        if (!detail_memory::validate_batch_dimensions(
+                result.embeddings, options_.output_dimensionality, dim_err))
+        {
+            result.error = detail_memory::make_invalid_response(std::move(dim_err));
+            result.embeddings.clear();
+            return result;
+        }
+
+        result.ok = true;
+        return result;
+    }
+
+private:
+    GeminiEmbeddingOptions options_;
+    std::unique_ptr<HttpTransport> http_;
+};
+
+} // namespace memory
 } // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_MEMORY
+
+// ---------------------------------------------------------------------------
+// agent_sdk/memory/store.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MEMORY
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+
+
+namespace agent_sdk
+{
+namespace memory
+{
+
+enum class MemoryKind
+{
+    Semantic = 0,
+    Episodic,
+    Procedural,
+    Summary
+};
+
+inline const char *to_string(MemoryKind kind)
+{
+    switch (kind)
+    {
+    case MemoryKind::Semantic:
+        return "semantic";
+    case MemoryKind::Episodic:
+        return "episodic";
+    case MemoryKind::Procedural:
+        return "procedural";
+    case MemoryKind::Summary:
+        return "summary";
+    }
+    return "semantic";
+}
+
+inline MemoryKind memory_kind_from_string(const std::string &name)
+{
+    const std::string lower = detail::to_lower_ascii(name);
+    if (lower == "episodic")
+        return MemoryKind::Episodic;
+    if (lower == "procedural")
+        return MemoryKind::Procedural;
+    if (lower == "summary")
+        return MemoryKind::Summary;
+    return MemoryKind::Semantic;
+}
+
+inline std::int64_t current_epoch_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+struct MemoryItem
+{
+    std::string id;
+    std::string ns = "default";
+    MemoryKind kind = MemoryKind::Semantic;
+    std::string content;
+    nlohmann::json metadata = nlohmann::json::object();
+    std::vector<float> embedding;
+    double importance = 0.5;
+    std::int64_t created_at_ms = 0;
+    std::int64_t updated_at_ms = 0;
+    std::int64_t last_accessed_ms = 0;
+    std::int64_t expires_at_ms = 0; ///< 0 means no expiration.
+
+    bool is_expired(std::int64_t now_ms) const
+    {
+        return expires_at_ms > 0 && now_ms >= expires_at_ms;
+    }
+
+    nlohmann::json to_json() const
+    {
+        nlohmann::json vec = nlohmann::json::array();
+        for (const float v : embedding)
+            vec.push_back(std::isfinite(v) ? v : 0.0f);
+
+        return {
+            {"id", id},
+            {"ns", ns},
+            {"kind", to_string(kind)},
+            {"content", content},
+            {"metadata", metadata.is_object() ? metadata : nlohmann::json::object()},
+            {"embedding", std::move(vec)},
+            {"importance", std::isfinite(importance) ? std::clamp(importance, 0.0, 1.0) : 0.5},
+            {"created_at_ms", created_at_ms},
+            {"updated_at_ms", updated_at_ms},
+            {"last_accessed_ms", last_accessed_ms},
+            {"expires_at_ms", expires_at_ms}};
+    }
+
+    static bool from_json(const nlohmann::json &value, MemoryItem &out)
+    {
+        if (!value.is_object())
+            return false;
+
+        out = MemoryItem{};
+        out.id = detail::json_string_or(value, "id");
+        out.ns = detail::json_string_or(value, "ns", "default");
+        out.kind = memory_kind_from_string(detail::json_string_or(value, "kind", "semantic"));
+        out.content = detail::json_string_or(value, "content");
+        if (value.contains("metadata") && value["metadata"].is_object())
+            out.metadata = value["metadata"];
+
+        if (value.contains("embedding") && value["embedding"].is_array())
+        {
+            out.embedding.reserve(value["embedding"].size());
+            for (const auto &entry : value["embedding"])
+            {
+                if (!entry.is_number())
+                    return false;
+                const double d = entry.get<double>();
+                float f = 0.0f;
+                if (!detail_memory::checked_float_from_double(d, f))
+                    return false;
+                out.embedding.push_back(f);
+            }
+        }
+
+        if (value.contains("importance") && value["importance"].is_number())
+        {
+            const double imp = value["importance"].get<double>();
+            out.importance = std::isfinite(imp) ? std::clamp(imp, 0.0, 1.0) : 0.5;
+        }
+
+        auto read_i64 = [&](const char *key) -> std::int64_t
+        {
+            const auto it = value.find(key);
+            if (it == value.end() || !it->is_number_integer())
+                return 0;
+            return it->get<std::int64_t>();
+        };
+        out.created_at_ms = read_i64("created_at_ms");
+        out.updated_at_ms = read_i64("updated_at_ms");
+        out.last_accessed_ms = read_i64("last_accessed_ms");
+        out.expires_at_ms = read_i64("expires_at_ms");
+        return !out.id.empty();
+    }
+};
+
+struct MemoryQuery
+{
+    std::string ns = "default";
+    bool prefix_match = false;
+    std::optional<MemoryKind> kind;
+    std::string text;
+    std::vector<float> embedding;
+    std::size_t top_k = 5;
+    double min_score = 0.0;
+    double vector_weight = 0.7;
+    double keyword_weight = 0.2;
+    double importance_weight = 0.1;
+    nlohmann::json metadata_filter = nlohmann::json::object();
+    bool include_expired = false;
+};
+
+struct MemorySearchResult
+{
+    MemoryItem item;
+    double score = 0.0;
+};
+
+class MemoryStore
+{
+public:
+    virtual ~MemoryStore() = default;
+
+    virtual std::string put(MemoryItem item) = 0;
+    virtual std::optional<MemoryItem> get(const std::string &id) const = 0;
+    virtual bool erase(const std::string &id) = 0;
+    virtual std::size_t clear_namespace(const std::string &ns, bool prefix_match = false) = 0;
+    virtual std::vector<MemoryItem> list(const std::string &ns = {},
+                                         bool prefix_match = false,
+                                         bool include_expired = false) const = 0;
+    virtual std::vector<MemorySearchResult> search(const MemoryQuery &query) = 0;
+    virtual std::size_t size() const = 0;
+};
+
+namespace detail_memory
+{
+
+inline bool namespace_matches(const std::string &item_ns,
+                              const std::string &query_ns,
+                              bool prefix_match,
+                              bool allow_empty_wildcard = false)
+{
+    if (query_ns.empty())
+    {
+        if (prefix_match || allow_empty_wildcard)
+            return true;
+        return item_ns == "default";
+    }
+    if (!prefix_match)
+        return item_ns == query_ns;
+    return item_ns == query_ns || item_ns.rfind(query_ns, 0) == 0;
+}
+
+inline bool metadata_matches(const nlohmann::json &item_meta, const nlohmann::json &filter)
+{
+    if (!filter.is_object() || filter.empty())
+        return true;
+    if (!item_meta.is_object())
+        return false;
+    for (auto it = filter.begin(); it != filter.end(); ++it)
+    {
+        const auto found = item_meta.find(it.key());
+        if (found == item_meta.end() || *found != it.value())
+            return false;
+    }
+    return true;
+}
+
+} // namespace detail_memory
+
+class InMemoryVectorStore : public MemoryStore
+{
+public:
+    explicit InMemoryVectorStore(std::size_t max_items = 10000) : max_items_(max_items) {}
+
+    std::string put(MemoryItem item) override
+    {
+        const std::int64_t now = current_epoch_ms();
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (item.id.empty())
+            item.id = generate_id_locked();
+        if (item.ns.empty())
+            item.ns = "default";
+        item.importance = std::isfinite(item.importance)
+                              ? std::clamp(item.importance, 0.0, 1.0)
+                              : 0.5;
+        const auto existing = items_.find(item.id);
+        const bool inserting_new = (existing == items_.end());
+        if (item.created_at_ms <= 0)
+        {
+            item.created_at_ms =
+                (!inserting_new && existing->second.created_at_ms > 0)
+                    ? existing->second.created_at_ms
+                    : now;
+        }
+        item.updated_at_ms = now;
+        if (item.last_accessed_ms <= 0)
+            item.last_accessed_ms = now;
+
+        if (inserting_new && max_items_ > 0 && items_.size() >= max_items_)
+            evict_for_capacity_locked(now);
+
+        items_[item.id] = item;
+        return item.id;
+    }
+
+    std::optional<MemoryItem> get(const std::string &id) const override
+    {
+        const std::int64_t now = current_epoch_ms();
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = items_.find(id);
+        if (it == items_.end() || it->second.is_expired(now))
+            return std::nullopt;
+        return it->second;
+    }
+
+    bool erase(const std::string &id) override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return items_.erase(id) > 0;
+    }
+
+    std::size_t clear_namespace(const std::string &ns, bool prefix_match = false) override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::size_t removed = 0;
+        for (auto it = items_.begin(); it != items_.end();)
+        {
+            if (detail_memory::namespace_matches(it->second.ns, ns, prefix_match))
+            {
+                it = items_.erase(it);
+                ++removed;
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        return removed;
+    }
+
+    std::vector<MemoryItem> list(const std::string &ns = {},
+                                 bool prefix_match = false,
+                                 bool include_expired = false) const override
+    {
+        const std::int64_t now = current_epoch_ms();
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<MemoryItem> out;
+        for (const auto &entry : items_)
+        {
+            if (!include_expired && entry.second.is_expired(now))
+                continue;
+            if (!detail_memory::namespace_matches(entry.second.ns, ns, prefix_match, true))
+                continue;
+            out.push_back(entry.second);
+        }
+        return out;
+    }
+
+    std::vector<MemorySearchResult> search(const MemoryQuery &query) override
+    {
+        if (query.top_k == 0)
+            return {};
+
+        const std::int64_t now = current_epoch_ms();
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        const bool has_query_vec = !query.embedding.empty();
+        const bool has_query_text = !query.text.empty();
+        const double vec_weight =
+            (has_query_vec && std::isfinite(query.vector_weight) && query.vector_weight > 0.0)
+                ? query.vector_weight
+                : 0.0;
+        const double kw_weight =
+            (has_query_text && std::isfinite(query.keyword_weight) && query.keyword_weight > 0.0)
+                ? query.keyword_weight
+                : 0.0;
+        const double imp_weight =
+            (std::isfinite(query.importance_weight) && query.importance_weight > 0.0)
+                ? query.importance_weight
+                : 0.0;
+        const double weight_sum = vec_weight + kw_weight + imp_weight;
+        const double min_score = std::isfinite(query.min_score) ? query.min_score : 0.0;
+
+        std::vector<MemorySearchResult> scored;
+        for (const auto &entry : items_)
+        {
+            const MemoryItem &item = entry.second;
+            if (!query.include_expired && item.is_expired(now))
+                continue;
+            if (!detail_memory::namespace_matches(item.ns, query.ns, query.prefix_match))
+                continue;
+            if (query.kind && item.kind != *query.kind)
+                continue;
+            if (!detail_memory::metadata_matches(item.metadata, query.metadata_filter))
+                continue;
+
+            double score = 0.0;
+            if (weight_sum > 0.0)
+            {
+                const double vec_sim =
+                    (vec_weight > 0.0 && item.embedding.size() == query.embedding.size())
+                        ? std::clamp<double>(cosine_similarity(query.embedding, item.embedding),
+                                               0.0, 1.0)
+                        : 0.0;
+                const double kw_sim =
+                    kw_weight > 0.0 ? keyword_overlap_score(query.text, item.content) : 0.0;
+                const double imp = std::clamp(item.importance, 0.0, 1.0);
+                score = (vec_weight * vec_sim + kw_weight * kw_sim + imp_weight * imp) /
+                        weight_sum;
+            }
+
+            if (score >= min_score)
+                scored.push_back({item, score});
+        }
+
+        std::sort(scored.begin(), scored.end(),
+                  [](const MemorySearchResult &a, const MemorySearchResult &b)
+                  {
+                      if (a.score != b.score)
+                          return a.score > b.score;
+                      if (a.item.updated_at_ms != b.item.updated_at_ms)
+                          return a.item.updated_at_ms > b.item.updated_at_ms;
+                      return a.item.id < b.item.id;
+                  });
+
+        if (scored.size() > query.top_k)
+            scored.resize(query.top_k);
+
+        for (auto &hit : scored)
+        {
+            auto it = items_.find(hit.item.id);
+            if (it != items_.end())
+            {
+                it->second.last_accessed_ms = now;
+                hit.item.last_accessed_ms = now;
+            }
+        }
+        return scored;
+    }
+
+    std::size_t size() const override
+    {
+        const std::int64_t now = current_epoch_ms();
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::size_t count = 0;
+        for (const auto &entry : items_)
+        {
+            if (!entry.second.is_expired(now))
+                ++count;
+        }
+        return count;
+    }
+
+    nlohmann::json snapshot_json() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return snapshot_json_locked();
+    }
+
+    virtual void load_json(const nlohmann::json &snapshot)
+    {
+        if (!snapshot.is_object() || !snapshot.contains("items") || !snapshot["items"].is_array())
+            throw std::invalid_argument("memory snapshot must contain an 'items' array");
+
+        std::map<std::string, MemoryItem> loaded;
+        for (const auto &raw : snapshot["items"])
+        {
+            MemoryItem item;
+            if (!MemoryItem::from_json(raw, item))
+                throw std::invalid_argument("invalid memory item in snapshot");
+            loaded[item.id] = std::move(item);
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        items_ = std::move(loaded);
+        if (max_items_ > 0)
+        {
+            const std::int64_t now = current_epoch_ms();
+            while (items_.size() > max_items_)
+                evict_for_capacity_locked(now);
+        }
+    }
+
+protected:
+    nlohmann::json snapshot_json_locked() const
+    {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto &entry : items_)
+            arr.push_back(entry.second.to_json());
+        return {{"version", 1}, {"items", std::move(arr)}};
+    }
+
+    mutable std::mutex mutex_;
+
+private:
+    std::string generate_id_locked()
+    {
+        const std::uint64_t seq = id_seq_.fetch_add(1);
+        std::random_device rd;
+        std::ostringstream oss;
+        oss << "mem-" << seq << "-" << std::hex << rd();
+        return oss.str();
+    }
+
+    void evict_for_capacity_locked(std::int64_t now_ms)
+    {
+        // Purge expired records first before evicting active low-importance entries.
+        for (auto it = items_.begin(); it != items_.end();)
+        {
+            if (it->second.is_expired(now_ms))
+                it = items_.erase(it);
+            else
+                ++it;
+        }
+        if (items_.size() < max_items_ || items_.empty())
+            return;
+
+        auto victim = items_.begin();
+        for (auto it = items_.begin(); it != items_.end(); ++it)
+        {
+            if (it->second.importance < victim->second.importance ||
+                (it->second.importance == victim->second.importance &&
+                 it->second.last_accessed_ms < victim->second.last_accessed_ms))
+            {
+                victim = it;
+            }
+        }
+        items_.erase(victim);
+    }
+
+    std::size_t max_items_ = 10000;
+    std::map<std::string, MemoryItem> items_;
+    std::atomic<std::uint64_t> id_seq_{1};
+};
+
+struct JsonFileMemoryStoreOptions
+{
+    std::filesystem::path path;
+    std::size_t max_items = 10000;
+    std::size_t max_file_bytes = 64ULL * 1024ULL * 1024ULL;
+    bool auto_flush = true;
+    bool redact_on_write = true;
+};
+
+class JsonFileMemoryStore : public InMemoryVectorStore
+{
+public:
+    explicit JsonFileMemoryStore(JsonFileMemoryStoreOptions options)
+        : InMemoryVectorStore(options.max_items), options_(std::move(options))
+    {
+        if (options_.path.empty())
+            throw std::invalid_argument("JsonFileMemoryStore path must not be empty");
+
+        std::error_code ec;
+        const std::filesystem::file_status st = std::filesystem::status(options_.path, ec);
+        if (ec && ec != std::make_error_code(std::errc::no_such_file_or_directory))
+        {
+            throw std::runtime_error(
+                "failed to inspect memory store path: " + ec.message());
+        }
+        if (!ec && std::filesystem::exists(st))
+        {
+            if (!std::filesystem::is_regular_file(st))
+                throw std::invalid_argument("JsonFileMemoryStore path must be a regular file");
+            load_from_disk();
+        }
+    }
+
+    std::string put(MemoryItem item) override
+    {
+        if (options_.redact_on_write)
+        {
+            item.content = detail::redact_secrets(item.content);
+            item.metadata = detail::redact_json_value(item.metadata);
+        }
+        std::string id = InMemoryVectorStore::put(std::move(item));
+        if (options_.auto_flush)
+            flush();
+        return id;
+    }
+
+    bool erase(const std::string &id) override
+    {
+        const bool removed = InMemoryVectorStore::erase(id);
+        if (removed && options_.auto_flush)
+            flush();
+        return removed;
+    }
+
+    std::size_t clear_namespace(const std::string &ns, bool prefix_match = false) override
+    {
+        const std::size_t removed = InMemoryVectorStore::clear_namespace(ns, prefix_match);
+        if (removed > 0 && options_.auto_flush)
+            flush();
+        return removed;
+    }
+
+    void load_json(const nlohmann::json &snapshot) override
+    {
+        InMemoryVectorStore::load_json(snapshot);
+        if (options_.auto_flush)
+            flush();
+    }
+
+    void flush() const
+    {
+        // Acquire flush_mutex_ BEFORE mutex_ so concurrent writers serialize disk swaps
+        // without holding mutex_ across filesystem I/O.
+        std::lock_guard<std::mutex> flush_lock(flush_mutex_);
+        std::string payload;
+        {
+            std::lock_guard<std::mutex> data_lock(mutex_);
+            payload = detail::safe_json_dump(snapshot_json_locked());
+        }
+
+        const std::filesystem::path parent = options_.path.parent_path();
+        if (!parent.empty())
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(parent, ec);
+            if (ec)
+            {
+                throw std::runtime_error(
+                    "failed to create directory for memory store: " + ec.message());
+            }
+        }
+
+        auto make_tmp_path = [&]() -> std::filesystem::path
+        {
+            const std::uint64_t seq = tmp_seq_.fetch_add(1);
+            std::random_device rd;
+            const std::uint64_t rnd =
+                (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+            std::ostringstream oss;
+            oss << options_.path.filename().string() << ".tmp." << seq << "." << std::hex << rnd;
+            return parent / oss.str();
+        };
+
+#ifndef _WIN32
+        std::filesystem::path tmp_path;
+        int fd = -1;
+        for (int attempt = 0; attempt < 8; ++attempt)
+        {
+            tmp_path = make_tmp_path();
+            fd = ::open(tmp_path.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                        S_IRUSR | S_IWUSR);
+            if (fd >= 0)
+                break;
+            if (errno != EEXIST)
+            {
+                throw std::runtime_error(
+                    "failed to create temp memory file: " + std::string(std::strerror(errno)));
+            }
+        }
+        if (fd < 0)
+            throw std::runtime_error("failed to create unique temp memory file");
+
+        std::size_t written = 0;
+        while (written < payload.size())
+        {
+            const ssize_t n = ::write(fd, payload.data() + written, payload.size() - written);
+            if (n < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                const int err = errno;
+                ::close(fd);
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
+                throw std::runtime_error(
+                    "failed writing memory file: " + std::string(std::strerror(err)));
+            }
+            written += static_cast<std::size_t>(n);
+        }
+        if (::close(fd) != 0)
+        {
+            const int err = errno;
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            throw std::runtime_error(
+                "failed closing temp memory file: " + std::string(std::strerror(err)));
+        }
+#else
+        const std::filesystem::path tmp_path = make_tmp_path();
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!out)
+                throw std::runtime_error("failed to open temp memory file: " + tmp_path.string());
+            out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            out.flush();
+            if (!out.good())
+            {
+                out.close();
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
+                throw std::runtime_error("failed writing memory file: " + tmp_path.string());
+            }
+        }
+#endif
+
+        std::error_code rename_ec;
+        std::filesystem::rename(tmp_path, options_.path, rename_ec);
+        if (rename_ec)
+        {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            throw std::runtime_error(
+                "failed to replace memory file: " + rename_ec.message());
+        }
+    }
+
+    const std::filesystem::path &path() const { return options_.path; }
+
+private:
+    void load_from_disk()
+    {
+        std::error_code size_ec;
+        const std::uintmax_t file_bytes = std::filesystem::file_size(options_.path, size_ec);
+        if (size_ec)
+        {
+            throw std::runtime_error(
+                "failed to stat memory file: " + size_ec.message());
+        }
+        if (options_.max_file_bytes > 0 &&
+            file_bytes > static_cast<std::uintmax_t>(options_.max_file_bytes))
+        {
+            throw std::runtime_error("memory file exceeds max_file_bytes limit");
+        }
+
+        std::ifstream in(options_.path, std::ios::binary);
+        if (!in)
+            throw std::runtime_error("failed to open memory file: " + options_.path.string());
+
+        std::string contents(static_cast<std::size_t>(file_bytes), '\0');
+        if (file_bytes > 0 &&
+            !in.read(&contents[0], static_cast<std::streamsize>(file_bytes)))
+        {
+            throw std::runtime_error("failed to read memory file: " + options_.path.string());
+        }
+
+        if (detail::trim_copy(contents).empty())
+            return;
+
+        nlohmann::json parsed;
+        try
+        {
+            parsed = nlohmann::json::parse(contents);
+        }
+        catch (const std::exception &e)
+        {
+            throw std::runtime_error(
+                std::string("corrupted JSON memory store: ") + e.what());
+        }
+        InMemoryVectorStore::load_json(parsed);
+    }
+
+    JsonFileMemoryStoreOptions options_;
+    mutable std::mutex flush_mutex_;
+    mutable std::atomic<std::uint64_t> tmp_seq_{1};
+};
+
+} // namespace memory
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_MEMORY
 
 // ---------------------------------------------------------------------------
 // agent_sdk/detail/provider_utils.hpp
@@ -7293,6 +9110,1251 @@ inline nlohmann::json prepare_openai_chat_messages(
 }
 
 } // namespace detail
+} // namespace agent_sdk
+
+// ---------------------------------------------------------------------------
+// agent_sdk/memory/compaction.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MEMORY
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+namespace memory
+{
+
+using TokenEstimator = std::function<std::size_t(const nlohmann::json &message)>;
+
+inline std::size_t default_estimate_message_tokens(const nlohmann::json &message)
+{
+    if (!message.is_object())
+        return 4;
+
+    std::size_t tokens = 4;
+    if (message.contains("content"))
+    {
+        const auto &content = message["content"];
+        if (content.is_string())
+        {
+            const std::string &s = content.get_ref<const std::string &>();
+            tokens += (s.size() + 3U) / 4U;
+        }
+        else if (content.is_array())
+        {
+            for (const auto &part : content)
+            {
+                if (!part.is_object())
+                    continue;
+                const std::string kind = detail::json_string_or(part, "type");
+                if (kind == "text" || kind == "input_text")
+                {
+                    const std::string text = detail::json_string_or(part, "text");
+                    tokens += (text.size() + 3U) / 4U;
+                }
+                else if (kind == "image" || kind == "image_url" || kind == "input_image")
+                {
+                    tokens += 256;
+                }
+                else
+                {
+                    tokens += 128;
+                }
+            }
+        }
+    }
+
+    if (message.contains("content_parts") && message["content_parts"].is_array())
+    {
+        for (const auto &part : message["content_parts"])
+        {
+            if (!part.is_object())
+                continue;
+            const std::string kind = detail::json_string_or(part, "type");
+            if (kind == "image" || kind == "image_url")
+                tokens += 256;
+            else if (kind != "text" && kind != "input_text")
+                tokens += 128;
+        }
+    }
+
+    if (message.contains("thinking_blocks") && message["thinking_blocks"].is_array())
+    {
+        for (const auto &tb : message["thinking_blocks"])
+        {
+            if (!tb.is_object())
+                continue;
+            const std::string txt = detail::json_string_or(
+                tb, "thinking", detail::json_string_or(tb, "text"));
+            tokens += (txt.size() + 3U) / 4U;
+        }
+    }
+
+    if (message.contains("tool_calls") && message["tool_calls"].is_array())
+    {
+        const std::string dumped = detail::safe_json_dump(message["tool_calls"]);
+        tokens += (dumped.size() + 3U) / 4U;
+    }
+
+    return tokens;
+}
+
+inline std::size_t estimate_history_tokens(const std::vector<nlohmann::json> &messages,
+                                           const TokenEstimator &estimator = {})
+{
+    std::size_t total = 0;
+    for (const auto &message : messages)
+    {
+        total += estimator ? estimator(message) : default_estimate_message_tokens(message);
+    }
+    return total;
+}
+
+enum class CompactionStrategy
+{
+    SlidingWindow = 0,
+    ToolOutputTruncation,
+    Summarize,
+    Hybrid
+};
+
+inline const char *to_string(CompactionStrategy strategy)
+{
+    switch (strategy)
+    {
+    case CompactionStrategy::SlidingWindow:
+        return "sliding_window";
+    case CompactionStrategy::ToolOutputTruncation:
+        return "tool_output_truncation";
+    case CompactionStrategy::Summarize:
+        return "summarize";
+    case CompactionStrategy::Hybrid:
+        return "hybrid";
+    }
+    return "hybrid";
+}
+
+inline CompactionStrategy compaction_strategy_from_string(const std::string &name)
+{
+    const std::string lower = detail::to_lower_ascii(name);
+    if (lower == "sliding_window" || lower == "slidingwindow")
+        return CompactionStrategy::SlidingWindow;
+    if (lower == "tool_output_truncation" || lower == "tooloutputtruncation")
+        return CompactionStrategy::ToolOutputTruncation;
+    if (lower == "summarize")
+        return CompactionStrategy::Summarize;
+    if (lower == "hybrid")
+        return CompactionStrategy::Hybrid;
+    throw std::invalid_argument("unknown compaction strategy: " + name);
+}
+
+using SummaryCallback = std::function<std::string(
+    const std::string &existing_summary,
+    const std::vector<nlohmann::json> &evicted_messages)>;
+
+struct CompactionOptions
+{
+    bool enabled = false;
+    CompactionStrategy strategy = CompactionStrategy::Hybrid;
+    std::size_t max_context_tokens = 16000;
+    double trigger_ratio = 0.8;
+    std::size_t target_tokens = 0;
+    std::size_t preserve_recent_turns = 2;
+    std::size_t max_old_tool_result_chars = 1000;
+    std::size_t max_summary_chars = 4000;
+    std::string summary_prefix = "[Conversation Summary]\n";
+    TokenEstimator token_estimator;
+    SummaryCallback summarizer;
+
+    void validate() const
+    {
+        if (max_context_tokens == 0)
+            throw std::invalid_argument("compaction max_context_tokens must be positive");
+        if (!std::isfinite(trigger_ratio) || trigger_ratio <= 0.0 || trigger_ratio > 1.0)
+            throw std::invalid_argument("compaction trigger_ratio must be in (0.0, 1.0]");
+        if (target_tokens > max_context_tokens)
+            throw std::invalid_argument("compaction target_tokens must not exceed max_context_tokens");
+        if (max_summary_chars == 0)
+            throw std::invalid_argument("compaction max_summary_chars must be positive");
+        if (summary_prefix.empty())
+            throw std::invalid_argument("compaction summary_prefix must not be empty");
+    }
+};
+
+struct CompactionStats
+{
+    bool compacted = false;
+    std::size_t tokens_before = 0;
+    std::size_t tokens_after = 0;
+    std::size_t messages_removed = 0;
+    std::size_t tool_outputs_truncated = 0;
+    std::string summary_text;
+};
+
+namespace detail_memory
+{
+
+inline std::string format_message_for_summary(const nlohmann::json &msg)
+{
+    if (!msg.is_object())
+        return {};
+    const std::string role = detail::json_string_or(msg, "role");
+    std::string body = detail::trim_copy(detail::message_content_text(msg));
+    if (body.empty() && role == "assistant" &&
+        msg.contains("tool_calls") && msg["tool_calls"].is_array())
+    {
+        std::string names;
+        for (const auto &tc : msg["tool_calls"])
+        {
+            if (!tc.is_object() || !tc.contains("function"))
+                continue;
+            const std::string fn = detail::json_string_or(tc["function"], "name");
+            if (!fn.empty())
+            {
+                if (!names.empty())
+                    names += ", ";
+                names += fn;
+            }
+        }
+        if (!names.empty())
+            body = "Called tools: " + names;
+    }
+    return body;
+}
+
+} // namespace detail_memory
+
+inline SummaryCallback make_deterministic_summarizer(std::size_t max_chars = 4000)
+{
+    return [max_chars](const std::string &existing_summary,
+                       const std::vector<nlohmann::json> &evicted) -> std::string
+    {
+        std::string out;
+        if (!existing_summary.empty())
+            out = existing_summary;
+
+        for (const auto &msg : evicted)
+        {
+            const std::string role = detail::json_string_or(msg, "role");
+            std::string body = detail_memory::format_message_for_summary(msg);
+            if (body.empty())
+                continue;
+            if (body.size() > 240)
+                body = detail::utf8_truncate_prefix(body, 240) + "...";
+            if (!out.empty())
+                out.push_back('\n');
+            out += role + ": " + body;
+        }
+
+        out = detail::redact_secrets(out);
+        if (max_chars > 0 && out.size() > max_chars)
+        {
+            // Keep the newest lines at the tail when truncating an older running summary.
+            const std::size_t keep = max_chars > 4 ? (max_chars - 4) : max_chars;
+            out = "..." + (keep > 0 ? detail::utf8_truncate_suffix(out, keep) : std::string{});
+        }
+        return out;
+    };
+}
+
+template <typename AgentT>
+inline SummaryCallback make_agent_summarizer(
+    std::shared_ptr<AgentT> agent,
+    std::string user_id = "__compaction_summarizer__")
+{
+    if (!agent)
+        throw std::invalid_argument("make_agent_summarizer requires a non-null agent");
+
+    return [agent = std::move(agent), user_id = std::move(user_id)](
+               const std::string &existing_summary,
+               const std::vector<nlohmann::json> &evicted) -> std::string
+    {
+        std::string prompt =
+            "Summarize the following earlier conversation turns concisely, preserving key "
+            "facts, user preferences, decisions, and tool outcomes.\n\n";
+        if (!existing_summary.empty())
+            prompt += "Existing summary:\n" + existing_summary + "\n\n";
+        prompt += "New turns to fold in:\n";
+        for (const auto &msg : evicted)
+        {
+            const std::string role = detail::json_string_or(msg, "role");
+            const std::string body = detail_memory::format_message_for_summary(msg);
+            if (!body.empty())
+                prompt += role + ": " + body + "\n";
+        }
+
+        agent->clearHistory(user_id);
+        const auto res = agent->run(user_id, prompt);
+        agent->clearHistory(user_id);
+        if (!res.ok())
+        {
+            logf(LogLevel::Warning,
+                 "make_agent_summarizer agent call failed ({}): {}",
+                 res.error ? static_cast<int>(res.error->code) : 0,
+                 res.error ? res.error->message : std::string("unknown error"));
+            return {};
+        }
+        return res.text;
+    };
+}
+
+class ContextCompactor
+{
+public:
+    explicit ContextCompactor(CompactionOptions options = CompactionOptions{})
+        : options_(std::move(options))
+    {
+        options_.validate();
+    }
+
+    const CompactionOptions &options() const { return options_; }
+
+    CompactionStats compact(std::vector<nlohmann::json> &messages) const
+    {
+        CompactionStats stats;
+        stats.tokens_before = estimate_history_tokens(messages, options_.token_estimator);
+        stats.tokens_after = stats.tokens_before;
+
+        if (!options_.enabled || messages.empty())
+            return stats;
+
+        const std::size_t trigger = std::max<std::size_t>(
+            1U,
+            static_cast<std::size_t>(
+                static_cast<double>(options_.max_context_tokens) * options_.trigger_ratio));
+        if (stats.tokens_before <= trigger)
+            return stats;
+
+        const std::size_t target = options_.target_tokens > 0
+                                       ? options_.target_tokens
+                                       : std::max<std::size_t>(1U, (trigger * 3U) / 4U);
+
+        const auto groups = detail::group_history(messages);
+        if (groups.empty())
+            return stats;
+
+        const std::size_t first_non_system = groups.front().system ? 1U : 0U;
+        if (groups.size() <= first_non_system)
+            return stats;
+
+        auto find_protected_user_start = [&](std::size_t turns_to_keep) -> std::size_t
+        {
+            if (turns_to_keep == 0)
+                return groups.size();
+            std::size_t found_users = 0;
+            std::size_t start = groups.size();
+            for (std::size_t idx = groups.size(); idx > first_non_system; --idx)
+            {
+                const auto &grp = groups[idx - 1];
+                if (detail::json_string_or(messages[grp.begin], "role") == "user")
+                {
+                    start = idx - 1;
+                    ++found_users;
+                    if (found_users >= turns_to_keep)
+                        break;
+                }
+            }
+            return start < groups.size() ? start : first_non_system;
+        };
+
+        // Never split or drop the most recent user turn.
+        const std::size_t newest_user_group = find_protected_user_start(1);
+        const std::size_t protected_group_start =
+            std::min(find_protected_user_start(std::max<std::size_t>(1U, options_.preserve_recent_turns)),
+                     newest_user_group);
+
+        // Phase 1: truncate oversized tool outputs in older turns when enabled.
+        if (options_.strategy == CompactionStrategy::ToolOutputTruncation ||
+            options_.strategy == CompactionStrategy::Hybrid)
+        {
+            for (std::size_t g = first_non_system; g < protected_group_start; ++g)
+            {
+                for (std::size_t m = groups[g].begin; m < groups[g].end; ++m)
+                {
+                    auto &msg = messages[m];
+                    if (detail::json_string_or(msg, "role") != "tool")
+                        continue;
+
+                    const bool has_parts =
+                        msg.contains("content_parts") && !msg["content_parts"].empty();
+                    const bool has_str = msg.contains("content") && msg["content"].is_string();
+                    const bool over_limit =
+                        has_str && options_.max_old_tool_result_chars > 0 &&
+                        msg["content"].get_ref<const std::string &>().size() >
+                            options_.max_old_tool_result_chars;
+
+                    if (over_limit || has_parts)
+                    {
+                        if (over_limit)
+                        {
+                            const std::string &content = msg["content"].get_ref<const std::string &>();
+                            msg["content"] =
+                                detail::utf8_truncate_prefix(content, options_.max_old_tool_result_chars) +
+                                "\n...[truncated for context compaction]";
+                        }
+                        else if (has_parts)
+                        {
+                            const std::string existing_text = detail::message_content_text(msg);
+                            msg["content"] =
+                                existing_text.empty()
+                                    ? std::string("[attachments stripped for context compaction]")
+                                    : (existing_text + "\n[attachments stripped for context compaction]");
+                        }
+                        msg.erase("content_parts");
+                        ++stats.tool_outputs_truncated;
+                    }
+                }
+            }
+
+            stats.tokens_after = estimate_history_tokens(messages, options_.token_estimator);
+            if (stats.tokens_after <= target ||
+                options_.strategy == CompactionStrategy::ToolOutputTruncation)
+            {
+                stats.compacted =
+                    (stats.tokens_after < stats.tokens_before) || (stats.tool_outputs_truncated > 0);
+                return stats;
+            }
+        }
+
+        // Detect a previously injected compaction summary pair `[summary_user, summary_ack]`.
+        std::string existing_summary;
+        std::size_t evict_group_start = first_non_system;
+        if (first_non_system + 1 < protected_group_start)
+        {
+            const auto &g0 = groups[first_non_system];
+            const auto &g1 = groups[first_non_system + 1];
+            const auto &m0 = messages[g0.begin];
+            const auto &m1 = messages[g1.begin];
+            const std::string c0 = detail::json_string_or(m0, "content");
+            const bool is_prefix_user =
+                detail::json_string_or(m0, "role") == "user" &&
+                !options_.summary_prefix.empty() &&
+                c0.rfind(options_.summary_prefix, 0) == 0;
+            const bool is_ack_assistant =
+                g1.end == g1.begin + 1 &&
+                detail::json_string_or(m1, "role") == "assistant" &&
+                (!m1.contains("tool_calls") || m1["tool_calls"].empty());
+            if (is_prefix_user && is_ack_assistant)
+            {
+                existing_summary = c0.substr(options_.summary_prefix.size());
+                evict_group_start = first_non_system + 2;
+            }
+        }
+
+        const bool use_summary =
+            (options_.strategy == CompactionStrategy::Summarize ||
+             options_.strategy == CompactionStrategy::Hybrid);
+
+        // Collect candidate user-turn cut points strictly between evict_group_start and protected_group_start.
+        std::vector<std::size_t> cut_candidates;
+        for (std::size_t g = evict_group_start + 1; g <= protected_group_start; ++g)
+        {
+            if (g == protected_group_start ||
+                detail::json_string_or(messages[groups[g].begin], "role") == "user")
+            {
+                cut_candidates.push_back(g);
+            }
+        }
+        if (cut_candidates.empty())
+        {
+            stats.tokens_after = estimate_history_tokens(messages, options_.token_estimator);
+            stats.compacted =
+                (stats.tokens_after < stats.tokens_before) || (stats.tool_outputs_truncated > 0);
+            return stats;
+        }
+
+        auto estimate_one = [&](const nlohmann::json &msg) -> std::size_t
+        {
+            return options_.token_estimator ? options_.token_estimator(msg)
+                                            : default_estimate_message_tokens(msg);
+        };
+
+        const std::size_t system_tokens =
+            first_non_system == 1 ? estimate_one(messages.front()) : 0U;
+
+        auto group_slice_tokens = [&](std::size_t from_group, std::size_t to_group) -> std::size_t
+        {
+            std::size_t total = 0;
+            for (std::size_t g = from_group; g < to_group; ++g)
+            {
+                for (std::size_t m = groups[g].begin; m < groups[g].end; ++m)
+                    total += estimate_one(messages[m]);
+            }
+            return total;
+        };
+
+        std::size_t summary_overhead_budget = 0U;
+        if (use_summary)
+        {
+            const std::size_t est_summary_chars = std::min(
+                options_.max_summary_chars,
+                std::max<std::size_t>(existing_summary.size() + 400U, 480U));
+            const nlohmann::json sample_user = {
+                {"role", "user"},
+                {"content", options_.summary_prefix + std::string(est_summary_chars, 'x')}};
+            const nlohmann::json sample_ack = {
+                {"role", "assistant"},
+                {"content", "Understood. I will keep this summary in mind."}};
+            summary_overhead_budget = estimate_one(sample_user) + estimate_one(sample_ack);
+        }
+
+        std::size_t chosen_cut = cut_candidates.back();
+        for (const std::size_t cand : cut_candidates)
+        {
+            const std::size_t kept_tokens =
+                system_tokens + summary_overhead_budget + group_slice_tokens(cand, groups.size());
+            if (kept_tokens <= target)
+            {
+                chosen_cut = cand;
+                break;
+            }
+        }
+
+        std::vector<nlohmann::json> evicted_messages;
+        for (std::size_t g = evict_group_start; g < chosen_cut; ++g)
+        {
+            for (std::size_t m = groups[g].begin; m < groups[g].end; ++m)
+                evicted_messages.push_back(messages[m]);
+        }
+
+        if (evicted_messages.empty())
+        {
+            stats.tokens_after = estimate_history_tokens(messages, options_.token_estimator);
+            stats.compacted =
+                (stats.tokens_after < stats.tokens_before) || (stats.tool_outputs_truncated > 0);
+            return stats;
+        }
+
+        std::vector<nlohmann::json> compacted;
+        if (first_non_system == 1)
+            compacted.push_back(messages.front());
+
+        if (use_summary)
+        {
+            std::string summary;
+            if (options_.summarizer)
+            {
+                try
+                {
+                    summary = options_.summarizer(existing_summary, evicted_messages);
+                }
+                catch (const std::exception &e)
+                {
+                    logf(LogLevel::Warning,
+                         "compaction summarizer threw ({}); falling back to deterministic summary",
+                         e.what());
+                }
+                catch (...)
+                {
+                    logf(LogLevel::Warning,
+                         "compaction summarizer threw unknown exception; falling back to deterministic summary");
+                }
+            }
+            if (detail::trim_copy(summary).empty())
+                summary = make_deterministic_summarizer(options_.max_summary_chars)(
+                    existing_summary, evicted_messages);
+
+            summary = detail::redact_secrets(summary);
+            if (summary.size() > options_.max_summary_chars)
+                summary = detail::utf8_truncate_prefix(summary, options_.max_summary_chars);
+
+            compacted.push_back({
+                {"role", "user"},
+                {"content", options_.summary_prefix + summary}});
+            compacted.push_back({
+                {"role", "assistant"},
+                {"content", "Understood. I will keep this summary in mind."}});
+            stats.summary_text = std::move(summary);
+        }
+
+        for (std::size_t g = chosen_cut; g < groups.size(); ++g)
+        {
+            for (std::size_t m = groups[g].begin; m < groups[g].end; ++m)
+                compacted.push_back(std::move(messages[m]));
+        }
+
+        messages = std::move(compacted);
+        stats.messages_removed = evicted_messages.size();
+        stats.tokens_after = estimate_history_tokens(messages, options_.token_estimator);
+        stats.compacted =
+            (stats.messages_removed > 0) ||
+            (stats.tool_outputs_truncated > 0) ||
+            (stats.tokens_after < stats.tokens_before);
+        return stats;
+    }
+
+private:
+    CompactionOptions options_;
+};
+
+} // namespace memory
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_MEMORY
+
+// ---------------------------------------------------------------------------
+// agent_sdk/memory/manager.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MEMORY
+
+#include <algorithm>
+#include <cstddef>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+namespace memory
+{
+
+struct MemoryManagerOptions
+{
+    std::string default_namespace = "default";
+    bool auto_retrieve = true;
+    bool auto_extract = false;
+    std::size_t retrieve_top_k = 5;
+    double min_retrieve_score = 0.15;
+    std::size_t max_injected_chars = 4000;
+    std::string memory_block_header = "[Relevant Long-Term Memory]";
+    std::string memory_block_footer = "[/Relevant Long-Term Memory]";
+    bool redact_before_store = true;
+    bool allow_cross_namespace_tools = false;
+};
+
+using MemoryExtractor = std::function<std::vector<MemoryItem>(
+    const std::string &user_id,
+    const std::string &user_text,
+    const AgentResult &result)>;
+
+inline std::vector<MemoryItem> default_episodic_extractor(
+    const std::string &user_id,
+    const std::string &user_text,
+    const AgentResult &result)
+{
+    std::vector<MemoryItem> extracted;
+    const std::string clean_user = detail::trim_copy(user_text);
+    const std::string clean_reply = detail::trim_copy(result.text);
+    if (clean_user.empty() && clean_reply.empty())
+        return extracted;
+
+    MemoryItem item;
+    item.ns = user_id.empty() ? std::string("default") : user_id;
+    item.kind = MemoryKind::Episodic;
+    item.importance = result.tool_calls.empty() ? 0.5 : 0.65;
+
+    std::string summary;
+    if (!clean_user.empty())
+    {
+        summary += "User: " +
+                   (clean_user.size() > 300 ? detail::utf8_truncate_prefix(clean_user, 300) + "..."
+                                            : clean_user);
+    }
+    if (!clean_reply.empty())
+    {
+        if (!summary.empty())
+            summary.push_back('\n');
+        summary += "Assistant: " +
+                   (clean_reply.size() > 300 ? detail::utf8_truncate_prefix(clean_reply, 300) + "..."
+                                             : clean_reply);
+    }
+    item.content = std::move(summary);
+    item.metadata = {{"user_id", user_id}, {"source", "auto_extract"}};
+    extracted.push_back(std::move(item));
+    return extracted;
+}
+
+class MemoryManager : public std::enable_shared_from_this<MemoryManager>
+{
+public:
+    explicit MemoryManager(std::shared_ptr<MemoryStore> store = nullptr,
+                           std::shared_ptr<EmbeddingProvider> embedder = nullptr,
+                           MemoryManagerOptions options = {},
+                           MemoryExtractor extractor = {})
+        : store_(store ? std::move(store) : std::make_shared<InMemoryVectorStore>()),
+          embedder_(embedder ? std::move(embedder) : std::make_shared<HashEmbeddingProvider>()),
+          options_(std::move(options)),
+          extractor_(std::move(extractor))
+    {
+        if (options_.memory_block_header.empty() || options_.memory_block_footer.empty())
+            throw std::invalid_argument("memory block header and footer must not be empty");
+        if (options_.memory_block_header == options_.memory_block_footer)
+            throw std::invalid_argument("memory block header and footer must differ");
+    }
+
+    std::string remember(std::string content,
+                         const std::string &ns = {},
+                         MemoryKind kind = MemoryKind::Semantic,
+                         double importance = 0.5,
+                         nlohmann::json metadata = nlohmann::json::object(),
+                         std::int64_t ttl_ms = 0)
+    {
+        MemoryItem item;
+        item.ns = ns.empty() ? options_.default_namespace : ns;
+        item.kind = kind;
+        item.importance = importance;
+        item.content = options_.redact_before_store
+                           ? detail::redact_secrets(content)
+                           : std::move(content);
+        item.metadata = options_.redact_before_store
+                            ? detail::redact_json_value(metadata)
+                            : std::move(metadata);
+        if (!item.metadata.is_object())
+            item.metadata = nlohmann::json::object();
+
+        if (ttl_ms > 0)
+        {
+            const std::int64_t now = current_epoch_ms();
+            item.expires_at_ms =
+                ttl_ms > (std::numeric_limits<std::int64_t>::max() - now)
+                    ? std::numeric_limits<std::int64_t>::max()
+                    : (now + ttl_ms);
+        }
+
+        if (embedder_ && !item.content.empty())
+        {
+            const auto emb = embedder_->embed_one(item.content);
+            if (emb.ok && !emb.embeddings.empty())
+                item.embedding = emb.embeddings.front();
+            else if (!emb.ok)
+                logf(LogLevel::Warning, "memory embedder failed on remember(): {}", emb.error.message);
+        }
+
+        return store_->put(std::move(item));
+    }
+
+    std::string put_item(MemoryItem item)
+    {
+        if (item.ns.empty())
+            item.ns = options_.default_namespace;
+        if (options_.redact_before_store)
+        {
+            item.content = detail::redact_secrets(item.content);
+            item.metadata = detail::redact_json_value(item.metadata);
+        }
+        if (!item.metadata.is_object())
+            item.metadata = nlohmann::json::object();
+        if (item.embedding.empty() && embedder_ && !item.content.empty())
+        {
+            const auto emb = embedder_->embed_one(item.content);
+            if (emb.ok && !emb.embeddings.empty())
+                item.embedding = emb.embeddings.front();
+            else if (!emb.ok)
+                logf(LogLevel::Warning, "memory embedder failed on put_item(): {}", emb.error.message);
+        }
+        return store_->put(std::move(item));
+    }
+
+    std::vector<MemorySearchResult> recall(const std::string &query_text,
+                                           const std::string &ns = {},
+                                           std::size_t top_k = 0,
+                                           std::optional<double> min_score = std::nullopt,
+                                           bool prefix_match = false)
+    {
+        MemoryQuery q;
+        q.ns = ns.empty() ? options_.default_namespace : ns;
+        q.prefix_match = prefix_match;
+        q.text = query_text;
+        q.top_k = top_k > 0 ? top_k : options_.retrieve_top_k;
+        q.min_score = min_score ? *min_score : options_.min_retrieve_score;
+
+        if (embedder_ && !query_text.empty())
+        {
+            const auto emb = embedder_->embed_one(query_text);
+            if (emb.ok && !emb.embeddings.empty())
+                q.embedding = emb.embeddings.front();
+            else if (!emb.ok)
+                logf(LogLevel::Warning, "memory embedder failed on recall(): {}", emb.error.message);
+        }
+
+        return store_->search(q);
+    }
+
+    bool forget(const std::string &id) { return store_->erase(id); }
+
+    std::size_t clear(const std::string &ns = {}, bool prefix_match = false)
+    {
+        return store_->clear_namespace(
+            ns.empty() ? options_.default_namespace : ns, prefix_match);
+    }
+
+    std::vector<MemoryItem> list(const std::string &ns = {}, bool prefix_match = false) const
+    {
+        return store_->list(ns.empty() ? options_.default_namespace : ns, prefix_match);
+    }
+
+    std::string format_memories_for_prompt(const std::vector<MemorySearchResult> &hits) const
+    {
+        if (hits.empty())
+            return {};
+
+        std::string body = options_.memory_block_header + "\n";
+        const std::size_t budget = options_.max_injected_chars;
+        for (const auto &hit : hits)
+        {
+            const std::string safe_content = sanitize_memory_text(hit.item.content);
+            const std::string line =
+                "- [" + std::string(to_string(hit.item.kind)) + "] " + safe_content + "\n";
+            if (budget > 0 &&
+                body.size() + line.size() + options_.memory_block_footer.size() > budget)
+            {
+                break;
+            }
+            body += line;
+        }
+        if (body.size() == options_.memory_block_header.size() + 1U)
+            return {};
+        body += options_.memory_block_footer;
+        return body;
+    }
+
+    std::string strip_injected_memory_block(std::string text) const
+    {
+        const auto start = text.find(options_.memory_block_header);
+        if (start == std::string::npos)
+            return text;
+        const auto end = text.rfind(options_.memory_block_footer);
+        if (end == std::string::npos || end < start + options_.memory_block_header.size())
+            return text;
+
+        std::size_t erase_from = start;
+        std::size_t erase_to = end + options_.memory_block_footer.size();
+        if (erase_from >= 2 && text.compare(erase_from - 2, 2, "\n\n") == 0)
+            erase_from -= 2;
+        else if (erase_to + 2 <= text.size() && text.compare(erase_to, 2, "\n\n") == 0)
+            erase_to += 2;
+        else if (erase_from >= 1 && text[erase_from - 1] == '\n')
+            erase_from -= 1;
+        else if (erase_to < text.size() && text[erase_to] == '\n')
+            erase_to += 1;
+
+        text.erase(erase_from, erase_to - erase_from);
+        return text;
+    }
+
+    std::shared_ptr<AgentHook> make_hook()
+    {
+        return std::make_shared<Hook>(shared_from_this());
+    }
+
+    std::vector<std::shared_ptr<Tool>> as_tools(const std::string &default_ns = {})
+    {
+        auto self = shared_from_this();
+        const std::string fallback_ns =
+            default_ns.empty() ? options_.default_namespace : default_ns;
+
+        auto resolve_ns = [self, fallback_ns](const nlohmann::json &args,
+                                              std::string &out_ns,
+                                              std::string &out_err) -> bool
+        {
+            const std::string active = self->current_active_tool_namespace(std::this_thread::get_id());
+            const std::string base_ns = active.empty() ? fallback_ns : active;
+            const std::string requested = detail::json_string_or(args, "namespace");
+            if (!requested.empty() && requested != base_ns &&
+                !self->options_.allow_cross_namespace_tools)
+            {
+                out_err = "cross-namespace memory access is not allowed";
+                return false;
+            }
+            out_ns = requested.empty() ? base_ns : requested;
+            return true;
+        };
+
+        auto save_tool = makeTool(
+            "memory_save",
+            "Store a fact, user preference, or episodic note in long-term memory",
+            make_schema(
+                {{"content", {{"type", "string"}, {"description", "Information to remember"}}},
+                 {"kind", {{"type", "string"}, {"description", "semantic, episodic, procedural, or summary"}}},
+                 {"importance", {{"type", "number"}, {"description", "Importance score from 0.0 to 1.0"}}},
+                 {"namespace", {{"type", "string"}, {"description", "Optional memory namespace"}}}},
+                {"content"}),
+            [self, resolve_ns](const nlohmann::json &args) -> nlohmann::json
+            {
+                const std::string content = detail::json_string_or(args, "content");
+                if (content.empty())
+                    return {{"ok", false}, {"error", "content must not be empty"}};
+                std::string ns;
+                std::string err;
+                if (!resolve_ns(args, ns, err))
+                    return {{"ok", false}, {"error", err}};
+                const std::string kind_str = detail::json_string_or(args, "kind", "semantic");
+                double importance = 0.6;
+                if (args.contains("importance") && args["importance"].is_number())
+                    importance = args["importance"].get<double>();
+                const std::string id = self->remember(
+                    content, ns, memory_kind_from_string(kind_str), importance);
+                return {{"ok", true}, {"id", id}, {"namespace", ns}};
+            });
+
+        auto search_tool = makeTool(
+            "memory_search",
+            "Search long-term memory semantically by query text",
+            make_schema(
+                {{"query", {{"type", "string"}, {"description", "Search query"}}},
+                 {"top_k", {{"type", "integer"}, {"description", "Maximum results to return"}}},
+                 {"namespace", {{"type", "string"}, {"description", "Optional memory namespace"}}}},
+                {"query"}),
+            [self, resolve_ns](const nlohmann::json &args) -> nlohmann::json
+            {
+                const std::string query = detail::json_string_or(args, "query");
+                std::string ns;
+                std::string err;
+                if (!resolve_ns(args, ns, err))
+                    return {{"ok", false}, {"error", err}};
+                const int raw_k = detail::json_int_or(args, "top_k", 5);
+                const std::size_t k = raw_k > 0 ? static_cast<std::size_t>(raw_k) : 5U;
+                const auto hits = self->recall(query, ns, k, 0.0);
+                nlohmann::json arr = nlohmann::json::array();
+                for (const auto &hit : hits)
+                {
+                    arr.push_back({
+                        {"id", hit.item.id},
+                        {"kind", to_string(hit.item.kind)},
+                        {"content", hit.item.content},
+                        {"score", hit.score}});
+                }
+                return {{"ok", true}, {"results", std::move(arr)}};
+            });
+
+        auto delete_tool = makeTool(
+            "memory_delete",
+            "Delete a previously saved memory entry by its ID",
+            make_schema({{"id", {{"type", "string"}}}}, {"id"}),
+            [self, fallback_ns](const nlohmann::json &args) -> nlohmann::json
+            {
+                const std::string id = detail::json_string_or(args, "id");
+                if (id.empty())
+                    return {{"ok", false}, {"deleted", false}};
+                const std::string active =
+                    self->current_active_tool_namespace(std::this_thread::get_id());
+                const std::string base_ns = active.empty() ? fallback_ns : active;
+                if (!self->options_.allow_cross_namespace_tools)
+                {
+                    const auto existing = self->store_->get(id);
+                    if (!existing)
+                        return {{"ok", false}, {"deleted", false}};
+                    if (existing->ns != base_ns)
+                    {
+                        return {{"ok", false},
+                                {"deleted", false},
+                                {"error", "cross-namespace memory delete is not allowed"}};
+                    }
+                }
+                const bool erased = self->forget(id);
+                return {{"ok", erased}, {"deleted", erased}};
+            });
+
+        return {save_tool, search_tool, delete_tool};
+    }
+
+    const std::shared_ptr<MemoryStore> &store() const { return store_; }
+    const std::shared_ptr<EmbeddingProvider> &embedder() const { return embedder_; }
+    const MemoryManagerOptions &options() const { return options_; }
+
+private:
+    std::string sanitize_memory_text(std::string text) const
+    {
+        auto strip_marker = [](std::string &s, const std::string &marker)
+        {
+            if (marker.empty())
+                return;
+            std::size_t pos = 0;
+            while ((pos = s.find(marker, pos)) != std::string::npos)
+                s.erase(pos, marker.size());
+        };
+        strip_marker(text, options_.memory_block_header);
+        strip_marker(text, options_.memory_block_footer);
+        return text;
+    }
+
+    void push_active_tool_namespace(std::thread::id tid, const std::string &ns)
+    {
+        std::lock_guard<std::mutex> lock(active_ns_mutex_);
+        active_tool_ns_[tid].push_back(ns);
+    }
+
+    void pop_active_tool_namespace(std::thread::id tid)
+    {
+        std::lock_guard<std::mutex> lock(active_ns_mutex_);
+        auto it = active_tool_ns_.find(tid);
+        if (it == active_tool_ns_.end())
+            return;
+        if (!it->second.empty())
+            it->second.pop_back();
+        if (it->second.empty())
+            active_tool_ns_.erase(it);
+    }
+
+    std::string current_active_tool_namespace(std::thread::id tid) const
+    {
+        std::lock_guard<std::mutex> lock(active_ns_mutex_);
+        const auto it = active_tool_ns_.find(tid);
+        if (it == active_tool_ns_.end() || it->second.empty())
+            return {};
+        return it->second.back();
+    }
+
+    class Hook : public AgentHook
+    {
+    public:
+        explicit Hook(std::shared_ptr<MemoryManager> manager)
+            : manager_(std::move(manager))
+        {
+        }
+
+        void before_agent(const std::string &user_id,
+                          std::vector<nlohmann::json> &messages) override
+        {
+            if (!manager_)
+                return;
+
+            const auto tid = std::this_thread::get_id();
+            const std::string ns =
+                user_id.empty() ? manager_->options().default_namespace : user_id;
+            manager_->push_active_tool_namespace(tid, ns);
+
+            // Always strip any stale injected memory block first, even on empty/image-only turns.
+            if (manager_->options().auto_retrieve && !messages.empty() &&
+                detail::json_string_or(messages.front(), "role") == "system")
+            {
+                const std::string cleaned = manager_->strip_injected_memory_block(
+                    detail::message_content_text(messages.front()));
+                if (cleaned.empty())
+                    messages.erase(messages.begin());
+                else
+                    messages.front()["content"] = cleaned;
+            }
+
+            // Inspect only the current turn's trailing user message so empty/image-only
+            // turns never inherit an older turn or an injected summary message.
+            std::string latest_user;
+            for (auto it = messages.rbegin(); it != messages.rend(); ++it)
+            {
+                if (detail::json_string_or(*it, "role") == "user")
+                {
+                    latest_user = detail::message_content_text(*it);
+                    break;
+                }
+            }
+
+            if (manager_->options().auto_extract)
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                pending_user_texts_[std::make_pair(tid, ns)].push_back(latest_user);
+            }
+
+            if (!manager_->options().auto_retrieve || latest_user.empty())
+                return;
+
+            const auto hits = manager_->recall(latest_user, ns);
+            const std::string formatted = manager_->format_memories_for_prompt(hits);
+            if (formatted.empty())
+                return;
+
+            if (!messages.empty() && detail::json_string_or(messages.front(), "role") == "system")
+            {
+                const std::string base = detail::message_content_text(messages.front());
+                messages.front()["content"] =
+                    base.empty() ? formatted : (base + "\n\n" + formatted);
+            }
+            else
+            {
+                messages.insert(messages.begin(), {{"role", "system"}, {"content", formatted}});
+            }
+        }
+
+        ToolDecision before_tool(const std::string &user_id,
+                                 const ToolCall &call,
+                                 nlohmann::json &arguments) override
+        {
+            if (!manager_ || manager_->options().allow_cross_namespace_tools)
+                return ToolDecision::proceed();
+
+            if (call.name == "memory_save" || call.name == "memory_search" ||
+                call.name == "memory_delete")
+            {
+                const std::string active_ns =
+                    user_id.empty() ? manager_->options().default_namespace : user_id;
+                if (arguments.is_object() && arguments.contains("namespace") &&
+                    arguments["namespace"].is_string())
+                {
+                    const std::string requested = arguments["namespace"].get<std::string>();
+                    if (!requested.empty() && requested != active_ns)
+                        return ToolDecision::block("cross-namespace memory access is not allowed");
+                }
+            }
+            return ToolDecision::proceed();
+        }
+
+        void after_agent(const std::string &user_id, const AgentResult &result) override
+        {
+            if (!manager_)
+                return;
+
+            const auto tid = std::this_thread::get_id();
+            const std::string ns =
+                user_id.empty() ? manager_->options().default_namespace : user_id;
+            manager_->pop_active_tool_namespace(tid);
+
+            std::string user_text;
+            if (manager_->options().auto_extract)
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                const auto key = std::make_pair(tid, ns);
+                auto it = pending_user_texts_.find(key);
+                if (it != pending_user_texts_.end())
+                {
+                    if (!it->second.empty())
+                    {
+                        user_text = std::move(it->second.back());
+                        it->second.pop_back();
+                    }
+                    if (it->second.empty())
+                        pending_user_texts_.erase(it);
+                }
+            }
+
+            if (!manager_->options().auto_extract || !result.ok())
+                return;
+
+            if (user_text.empty() && result.text.empty())
+                return;
+
+            const auto extractor = manager_->extractor_
+                                       ? manager_->extractor_
+                                       : MemoryExtractor(default_episodic_extractor);
+            const auto items = extractor(user_id, user_text, result);
+            for (auto item : items)
+            {
+                if (item.ns.empty())
+                    item.ns = ns;
+                manager_->put_item(std::move(item));
+            }
+        }
+
+    private:
+        std::shared_ptr<MemoryManager> manager_;
+        std::mutex pending_mutex_;
+        std::map<std::pair<std::thread::id, std::string>, std::vector<std::string>>
+            pending_user_texts_;
+    };
+
+    std::shared_ptr<MemoryStore> store_;
+    std::shared_ptr<EmbeddingProvider> embedder_;
+    MemoryManagerOptions options_;
+    MemoryExtractor extractor_;
+    mutable std::mutex active_ns_mutex_;
+    std::map<std::thread::id, std::vector<std::string>> active_tool_ns_;
+};
+
+} // namespace memory
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_MEMORY
+
+// ---------------------------------------------------------------------------
+// agent_sdk/memory/memory.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MEMORY
+
+
+#endif // AGENT_SDK_HAS_MEMORY
+
+// ---------------------------------------------------------------------------
+// agent_sdk/provider.hpp
+// ---------------------------------------------------------------------------
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+
+struct ProviderRequest
+{
+    std::string url;
+    std::map<std::string, std::string> headers;
+    nlohmann::json body = nlohmann::json::object();
+};
+
+struct ProviderTurn
+{
+    std::string text;
+    std::string thinking;
+    std::vector<nlohmann::json> thinking_blocks;
+    std::vector<ToolCall> tool_calls;
+    std::optional<Usage> usage;
+    std::string finish_reason;
+    std::optional<Error> error;
+};
+
+struct StreamCallbacks
+{
+    std::function<void(const std::string &)> on_text;
+    std::function<void(const std::string &)> on_thinking;
+};
+
+/// Incremental, provider-specific stream parser.
+class StreamDecoder
+{
+public:
+    virtual ~StreamDecoder() = default;
+
+    virtual void feed(const char *data, std::size_t size) = 0;
+    virtual ProviderTurn finish() = 0;
+};
+
+class ProviderAdapter
+{
+public:
+    virtual ~ProviderAdapter() = default;
+
+    virtual LlmProvider kind() const = 0;
+
+    virtual ProviderRequest build_request(
+        const std::vector<nlohmann::json> &messages,
+        const nlohmann::json &tool_schemas,
+        const AgentOptions &options,
+        const RunOptions &run_options) const = 0;
+
+    /// Optional post-serialization hook invoked after `before_model` hooks
+    /// (for example to compute AWS SigV4 signatures over the final body).
+    virtual void finalize_http_request(HttpRequest & /*request*/,
+                                       const AgentOptions & /*options*/,
+                                       const RunOptions & /*run_options*/) const
+    {
+    }
+
+    virtual std::unique_ptr<StreamDecoder> create_decoder(
+        const StreamCallbacks &callbacks) const = 0;
+};
+
 } // namespace agent_sdk
 
 // ---------------------------------------------------------------------------
@@ -14002,6 +17064,11 @@ public:
     nlohmann::json getHistory(const std::string &user_id) const;
     void setHistory(const std::string &user_id, const nlohmann::json &messages);
 
+#if AGENT_SDK_HAS_MEMORY
+    void setCompaction(memory::CompactionOptions options);
+    memory::CompactionStats compactHistory(const std::string &user_id);
+#endif
+
     void addHook(std::shared_ptr<AgentHook> hook);
 
     /// Process-wide log sink. Equivalent to `agent_sdk::set_logger`.
@@ -14098,6 +17165,25 @@ public:
     }
 #endif
 
+#if AGENT_SDK_HAS_MEMORY
+    Builder &memory(std::shared_ptr<memory::MemoryManager> manager,
+                    bool register_tools = false)
+    {
+        if (!manager)
+            throw std::invalid_argument("memory manager must not be null");
+        memory_manager_ = std::move(manager);
+        register_memory_tools_ = register_tools;
+        return *this;
+    }
+
+    Builder &compaction(memory::CompactionOptions options)
+    {
+        options.validate();
+        compaction_options_ = std::move(options);
+        return *this;
+    }
+#endif
+
     Agent build()
     {
         std::vector<std::shared_ptr<Tool>> all_tools = std::move(tools_);
@@ -14109,22 +17195,37 @@ public:
                 all_tools.push_back(std::move(tool));
         }
 #endif
-        if (adapter_)
+#if AGENT_SDK_HAS_MEMORY
+        if (memory_manager_ && register_memory_tools_)
         {
-            return Agent(std::move(adapter_),
-                         std::move(system_prompt_),
-                         std::move(all_tools),
-                         std::move(options_),
-                         std::move(api_key_),
-                         std::move(transport_));
+            auto mem_tools = memory_manager_->as_tools();
+            for (auto &tool : mem_tools)
+                all_tools.push_back(std::move(tool));
         }
-        return Agent(provider_,
-                     std::move(model_),
-                     std::move(system_prompt_),
-                     std::move(all_tools),
-                     std::move(options_),
-                     std::move(api_key_),
-                     std::move(transport_));
+#endif
+        Agent built =
+            adapter_
+                ? Agent(std::move(adapter_),
+                        std::move(system_prompt_),
+                        std::move(all_tools),
+                        std::move(options_),
+                        std::move(api_key_),
+                        std::move(transport_))
+                : Agent(provider_,
+                        std::move(model_),
+                        std::move(system_prompt_),
+                        std::move(all_tools),
+                        std::move(options_),
+                        std::move(api_key_),
+                        std::move(transport_));
+
+#if AGENT_SDK_HAS_MEMORY
+        if (compaction_options_.has_value())
+            built.setCompaction(std::move(*compaction_options_));
+        if (memory_manager_)
+            built.addHook(memory_manager_->make_hook());
+#endif
+        return built;
     }
 
 private:
@@ -14135,6 +17236,11 @@ private:
         mcp::McpToolFilter filter;
     };
     std::vector<McpClientRegistration> mcp_clients_;
+#endif
+#if AGENT_SDK_HAS_MEMORY
+    std::shared_ptr<memory::MemoryManager> memory_manager_;
+    bool register_memory_tools_ = false;
+    std::optional<memory::CompactionOptions> compaction_options_;
 #endif
     LlmProvider provider_ = LlmProvider::OLLAMA;
     std::string model_;
@@ -14436,6 +17542,10 @@ public:
                     break;
                 }
 
+#if AGENT_SDK_HAS_MEMORY
+                if (compaction_options_.enabled)
+                    memory::ContextCompactor(compaction_options_).compact(history());
+#endif
                 detail::trim_history(history(), options_.history.max_messages);
 
                 ProviderRequest provider_request =
@@ -15032,6 +18142,9 @@ private:
 
     std::map<std::string, std::vector<nlohmann::json>> histories_;
     std::vector<std::shared_ptr<AgentHook>> hooks_;
+#if AGENT_SDK_HAS_MEMORY
+    memory::CompactionOptions compaction_options_;
+#endif
     bool executing_ = false;
     mutable std::recursive_mutex mutex_;
 };
@@ -15134,6 +18247,58 @@ inline Agent::Agent(const nlohmann::json &config, std::vector<std::shared_ptr<To
             std::move(tools),
             std::move(options),
             std::move(api_key));
+
+#if AGENT_SDK_HAS_MEMORY
+        if (config.contains("compaction"))
+        {
+            const auto &comp = config["compaction"];
+            if (!comp.is_object())
+                throw std::invalid_argument("'compaction' must be a JSON object");
+
+            memory::CompactionOptions comp_opts;
+            if (comp.contains("enabled"))
+                comp_opts.enabled = comp["enabled"].get<bool>();
+            if (comp.contains("strategy"))
+            {
+                comp_opts.strategy = memory::compaction_strategy_from_string(
+                    comp["strategy"].get<std::string>());
+            }
+            if (comp.contains("max_context_tokens"))
+            {
+                comp_opts.max_context_tokens =
+                    detail::require_json_int<std::size_t>(comp, "max_context_tokens");
+            }
+            if (comp.contains("trigger_ratio"))
+                comp_opts.trigger_ratio = comp["trigger_ratio"].get<double>();
+            if (comp.contains("target_tokens"))
+            {
+                comp_opts.target_tokens =
+                    detail::require_json_int<std::size_t>(comp, "target_tokens");
+            }
+            if (comp.contains("preserve_recent_turns"))
+            {
+                comp_opts.preserve_recent_turns =
+                    detail::require_json_int<std::size_t>(comp, "preserve_recent_turns");
+            }
+            if (comp.contains("max_old_tool_result_chars"))
+            {
+                comp_opts.max_old_tool_result_chars =
+                    detail::require_json_int<std::size_t>(comp, "max_old_tool_result_chars");
+            }
+            if (comp.contains("max_summary_chars"))
+            {
+                comp_opts.max_summary_chars =
+                    detail::require_json_int<std::size_t>(comp, "max_summary_chars");
+            }
+            if (comp.contains("summary_prefix"))
+                comp_opts.summary_prefix = comp["summary_prefix"].get<std::string>();
+            comp_opts.validate();
+            pImpl->compaction_options_ = std::move(comp_opts);
+        }
+#else
+        if (config.contains("compaction"))
+            throw std::invalid_argument("agent config 'compaction' requires AGENT_SDK_HAS_MEMORY");
+#endif
     }
     catch (const nlohmann::json::exception &e)
     {
@@ -15302,6 +18467,26 @@ inline void Agent::setHistory(const std::string &user_id, const nlohmann::json &
 
     pImpl->histories_[user_id] = std::move(converted);
 }
+
+#if AGENT_SDK_HAS_MEMORY
+inline void Agent::setCompaction(memory::CompactionOptions options)
+{
+    options.validate();
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    pImpl->compaction_options_ = std::move(options);
+}
+
+inline memory::CompactionStats Agent::compactHistory(const std::string &user_id)
+{
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    const auto it = pImpl->histories_.find(user_id);
+    if (it == pImpl->histories_.end())
+        return memory::CompactionStats{};
+    memory::CompactionOptions opts = pImpl->compaction_options_;
+    opts.enabled = true;
+    return memory::ContextCompactor(std::move(opts)).compact(it->second);
+}
+#endif
 
 inline void Agent::addHook(std::shared_ptr<AgentHook> hook)
 {

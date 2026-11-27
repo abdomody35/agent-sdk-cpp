@@ -41,23 +41,7 @@ namespace detail_mcp
 
 inline nlohmann::json redact_json_value(const nlohmann::json &value)
 {
-    if (value.is_string())
-        return nlohmann::json(agent_sdk::detail::redact_secrets(value.get<std::string>()));
-    if (value.is_array())
-    {
-        nlohmann::json out = nlohmann::json::array();
-        for (const auto &item : value)
-            out.push_back(redact_json_value(item));
-        return out;
-    }
-    if (value.is_object())
-    {
-        nlohmann::json out = nlohmann::json::object();
-        for (auto it = value.begin(); it != value.end(); ++it)
-            out[it.key()] = redact_json_value(it.value());
-        return out;
-    }
-    return value;
+    return agent_sdk::detail::redact_json_value(value);
 }
 
 } // namespace detail_mcp

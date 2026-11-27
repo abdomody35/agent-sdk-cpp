@@ -51,18 +51,20 @@ Layering, from leaves to root:
    `ToolCall`, `ToolInvocation`, `AgentResult`, `StreamChunk`, `ContentPart`.
 3. `logging.hpp`, `options.hpp`, `hooks.hpp`, `history.hpp`, `tool.hpp`,
    `transport.hpp` — configuration, lifecycle, tools, HTTP.
-4. `provider.hpp`, `providers/*`, `mcp/*` — build requests, decode streams,
-   native MCP JSON-RPC protocol/transports/client/server.
-5. `agent.hpp` — the run loop, hooks, retries, limits, cancellation, MCP wiring.
+4. `provider.hpp`, `providers/*`, `mcp/*`, `memory/*` — build requests,
+   decode streams, native MCP JSON-RPC protocol/transports/client/server,
+   embeddings, vector/file memory, and context compaction.
+5. `agent.hpp` — the run loop, hooks, retries, limits, cancellation, MCP &
+   memory wiring.
 6. `agent_sdk.hpp` — modular umbrella header, amalgamated into the root single headers.
 
 Rules:
 
 - A header may only include headers in its own or a lower layer. No cycles.
-- Optional module headers (`content.hpp`, `mcp/*`) must `#include "agent_sdk/config.hpp"`
-  and wrap their entire body (including system includes) in `#if AGENT_SDK_HAS_*`
-  so `AGENT_SDK_CORE_ONLY` / `AGENT_SDK_NO_*` work identically in modular and
-  amalgamated single-header distributions.
+- Optional module headers (`content.hpp`, `mcp/*`, `memory/*`) must
+  `#include "agent_sdk/config.hpp"` and wrap their entire body (including system
+  includes) in `#if AGENT_SDK_HAS_*` so `AGENT_SDK_CORE_ONLY` / `AGENT_SDK_NO_*`
+  work identically in modular and amalgamated single-header distributions.
 - `detail/` is internal; it has no stability guarantee, but it must still be
   clean and tested.
 - All public symbols live in `namespace agent_sdk`. Global names are opt-in via

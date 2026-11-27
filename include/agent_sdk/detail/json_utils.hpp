@@ -31,6 +31,40 @@ inline std::string trim_copy(const std::string &value)
     return value.substr(begin, end - begin);
 }
 
+inline std::string utf8_truncate_prefix(const std::string &s, std::size_t max_bytes)
+{
+    if (s.size() <= max_bytes)
+        return s;
+    if (max_bytes == 0)
+        return {};
+
+    std::size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0U) == 0x80U)
+        --cut;
+
+    if (cut == max_bytes && cut > 0)
+    {
+        // Guard against a stray leading byte right before max_bytes without continuation bytes.
+        const unsigned char last = static_cast<unsigned char>(s[cut - 1]);
+        if ((last & 0xC0U) == 0xC0U)
+            --cut;
+    }
+    return s.substr(0, cut);
+}
+
+inline std::string utf8_truncate_suffix(const std::string &s, std::size_t max_bytes)
+{
+    if (s.size() <= max_bytes)
+        return s;
+    if (max_bytes == 0)
+        return {};
+
+    std::size_t start = s.size() - max_bytes;
+    while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0U) == 0x80U)
+        ++start;
+    return s.substr(start);
+}
+
 /**
  * Parse a tool-argument payload that must be a JSON object.
  *

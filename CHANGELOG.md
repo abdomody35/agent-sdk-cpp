@@ -11,8 +11,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Compile-time feature toggles in `include/agent_sdk/config.hpp`
   (`AGENT_SDK_CORE_ONLY`, `AGENT_SDK_NO_MULTIMODAL`, `AGENT_SDK_NO_MCP`,
-  `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`) honored across both
-  modular headers and amalgamated root single headers.
+  `AGENT_SDK_NO_MEMORY`, `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
+  `AGENT_SDK_ENABLE_MEMORY`) honored across both modular headers and
+  amalgamated root single headers.
+- Advanced memory, embeddings, and context compaction (`include/agent_sdk/memory/`):
+  vector math + `HashEmbeddingProvider` + `OpenAiEmbeddingProvider` +
+  `OllamaEmbeddingProvider` + `GeminiEmbeddingProvider` +
+  `FunctionEmbeddingProvider`; thread-safe `InMemoryVectorStore` and atomic
+  `JsonFileMemoryStore` (hybrid cosine + lexical + importance ranking,
+  namespaces, TTL, metadata filtering); turn-safe `ContextCompactor`
+  (`SlidingWindow`, `ToolOutputTruncation`, `Summarize`, `Hybrid`, JSON
+  `"compaction"` config, `Agent::compactHistory`); and `MemoryManager`
+  auto-recall/episodic-extraction hooks + `memory_save`/`memory_search`/
+  `memory_delete` tools (`Agent::Builder::memory`), plus
+  `examples/memory_and_compaction.cpp`.
 - First-class multimodal support (`include/agent_sdk/content.hpp`,
   `detail/base64.hpp`): `ContentPart` builders for images, PDFs/documents,
   audio, URLs, and file URIs; `Agent::run` / `runStream` vector overloads;

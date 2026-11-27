@@ -33,3 +33,13 @@
 #define AGENT_SDK_HAS_MCP 1
 #endif
 #endif
+
+#ifndef AGENT_SDK_HAS_MEMORY
+#if defined(AGENT_SDK_NO_MEMORY)
+#define AGENT_SDK_HAS_MEMORY 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_MEMORY)
+#define AGENT_SDK_HAS_MEMORY 0
+#else
+#define AGENT_SDK_HAS_MEMORY 1
+#endif
+#endif
