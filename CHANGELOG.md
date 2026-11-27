@@ -9,6 +9,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- `UNSLOTH` provider preset (`LlmProvider::UNSLOTH`, default base URL
+  `http://localhost:8888/v1`, reading `UNSLOTH_STUDIO_AUTH_TOKEN` /
+  `UNSLOTH_API_KEY`, with streaming usage enabled).
 - Native provider adapters for OpenAI Responses (`OPENAI_RESPONSES`), Google
   Gemini (`GEMINI`, including `thoughtSignature` round-tripping), Azure OpenAI /
   Foundry (`AZURE_OPENAI`), AWS Bedrock ConverseStream (`BEDROCK`, with pure-C++17
@@ -35,13 +38,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `detail/httplib_include.hpp`) falling back to `agent_sdk/third_party/` so
   non-CMake installed consumers work with `-I<prefix>/include` alone.
 - Regression and distribution tests covering HTTP-only builds
-  (`AGENT_SDK_ENABLE_HTTPS=OFF`), `single_include/agent_sdk.hpp`, root
-  `agent_sdk.h`, strict `ERROR`/`DONE` invariants, truncated streams, `null`
-  wire fields, `max_tool_calls`, `RunOptions` validation, re-entrant hooks,
-  secret redaction, and concurrent logging.
+  (`AGENT_SDK_ENABLE_HTTPS=OFF`), isolated copy-and-include root headers
+  (`agent_sdk_standalone.hpp`, `agent_sdk.hpp`, `agent_sdk.h`), strict
+  `ERROR`/`DONE` invariants, truncated streams, `null` wire fields,
+  `max_tool_calls`, `RunOptions` validation, re-entrant hooks, secret
+  redaction, and concurrent logging.
 
 ### Changed
 
+- Generated single-file copy-and-include headers (`agent_sdk.hpp`, `agent_sdk.h`,
+  and `agent_sdk_standalone.hpp`) now live directly at the repository root
+  instead of under `single_include/`, replacing the old `agent_sdk.h` forwarding
+  stub so any root header can be copied straight into external projects.
+- JSON `"provider": "unsloth"` now resolves to `LlmProvider::UNSLOTH` instead of
+  `LlmProvider::OPENAI_COMPATIBLE`; `TOGETHER` default base URL updated from
+  `https://api.together.xyz/v1` to `https://api.together.ai/v1`; `PERPLEXITY`
+  enables `stream_options.include_usage`; optional local API key environment
+  variables are read for `LM_STUDIO` (`LM_STUDIO_API_KEY`), `LLAMA_CPP`
+  (`LLAMA_API_KEY`), and `VLLM` (`VLLM_API_KEY`).
 - JSON `"provider": "openai"` now resolves to `LlmProvider::OPENAI`
   (`https://api.openai.com/v1` with `stream_options.include_usage = true`)
   rather than `LlmProvider::OPENAI_COMPATIBLE` (`include_stream_usage = false`).
@@ -62,6 +76,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Provider REST spec conformance fixes across six adapters: Cohere v2 omits
+  `tool_choice` for `"auto"` or when no tools are provided; Vertex AI Claude
+  endpoints preserve literal `@` in publisher model path segments; Gemini omits
+  empty `"parameters"` objects on zero-argument function declarations; Ollama
+  includes `"tool_name"` on `role: "tool"` messages; Mistral translates
+  `tool_choice = "required"` to `"any"`; and Anthropic `message_start` input
+  usage sums cached input tokens (`cache_creation_input_tokens` and
+  `cache_read_input_tokens`).
+- `ModelSettings::tool_choice` now serializes named tool selections as
+  `{"type": "function", "function": {"name": ...}}` (and normalizes `"any"` to
+  `"required"`) on OpenAI-compatible and Azure OpenAI Chat Completions
+  requests instead of sending an invalid raw string.
 - Anthropic `thinking.budget_tokens` is no longer retained or re-injected when
   `extra_body["thinking"]["type"]` overrides `enable_thinking` to `"disabled"`
   or `"adaptive"` without an explicit `budget_tokens`.

@@ -38,7 +38,7 @@ if (!result.ok()) {
   Vertex AI (Gemini & Claude), Cohere `/v2/chat`, Ollama `/api/chat`, and
   presets for DeepSeek, Groq, xAI, Mistral, Together, Fireworks, Cerebras,
   Perplexity, NVIDIA NIM, SambaNova, GitHub Models, Moonshot, DashScope,
-  OpenRouter, LM Studio, llama.cpp, and vLLM.
+  OpenRouter, LM Studio, llama.cpp, vLLM, and Unsloth.
 - **Pluggable adapters and transports**: pass your own `ProviderAdapter` or
   `HttpTransport` via `Agent::Builder::adapter` / `transport`.
 - **Terminal tools** end a turn after a successful side effect — no wasted
@@ -93,66 +93,68 @@ target_link_libraries(my_app PRIVATE agent_sdk::agent_sdk)
 
 ### Single header
 
-Two generated headers are published:
+Three generated single-file headers sit directly at the root of the repository —
+copy any of them into your project and `#include` it directly:
 
 | Header | Contents |
 | --- | --- |
-| `single_include/agent_sdk.hpp` | SDK only; requires `nlohmann/json.hpp` and `httplib.h` |
-| `single_include/agent_sdk_standalone.hpp` | SDK + pinned dependencies embedded |
+| `agent_sdk_standalone.hpp` | Everything embedded (`nlohmann/json` + `cpp-httplib` + SDK) — zero external header deps |
+| `agent_sdk.hpp` | SDK only; copy alongside `<nlohmann/json.hpp>` and `<httplib.h>` |
+| `agent_sdk.h` | Legacy-named copy of `agent_sdk.hpp` for existing `#include "agent_sdk.h"` users |
 
 ```cpp
 #include "agent_sdk_standalone.hpp"
 // compile with: -lssl -lcrypto -pthread (or without HTTPS: no OpenSSL flags)
 ```
 
-Regenerate after changing modular headers:
+Regenerate after changing modular headers under `include/`:
 
 ```bash
 python3 tools/amalgamate.py
 python3 tools/amalgamate.py --check   # fails on drift
 ```
 
-The legacy root header `agent_sdk.h` still forwards to the new API.
-
 ## Providers
 
-### Native wire dialects
+`LlmProvider::OPENAI_COMPATIBLE` works with any OpenAI-compatible server —
+including local inference engines like **llama.cpp**, **vLLM**, **LM Studio**,
+**Unsloth**, and custom gateways or proxies. Dedicated first-class presets are
+also provided for `LLAMA_CPP`, `VLLM`, `LM_STUDIO`, and `UNSLOTH` (alongside
+native `OLLAMA`).
 
-| Provider | Default endpoint | Auth |
-| --- | --- | --- |
-| `LlmProvider::OLLAMA` | `http://localhost:11434/api/chat` | none |
-| `LlmProvider::OPENAI` | `https://api.openai.com/v1/chat/completions` | `OPENAI_API_KEY` |
-| `LlmProvider::OPENAI_RESPONSES` | `https://api.openai.com/v1/responses` | `OPENAI_API_KEY` |
-| `LlmProvider::ANTHROPIC` | `https://api.anthropic.com/v1/messages` | `ANTHROPIC_API_KEY` |
-| `LlmProvider::GEMINI` | `https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` |
-| `LlmProvider::AZURE_OPENAI` | requires `base_url` (deployments or `/openai/v1`) | `AZURE_OPENAI_API_KEY` (`api-key`) |
-| `LlmProvider::BEDROCK` | `https://bedrock-runtime.{aws_region}.amazonaws.com/model/{model}/converse-stream` | `AWS_BEARER_TOKEN_BEDROCK` or AWS SigV4 (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) |
-| `LlmProvider::VERTEX_AI` | `https://{gcp_location}-aiplatform.googleapis.com/v1/projects/{gcp_project}/locations/{gcp_location}/publishers/...` | `GOOGLE_CLOUD_ACCESS_TOKEN` / `VERTEX_AI_ACCESS_TOKEN` |
-| `LlmProvider::COHERE` | `https://api.cohere.com/v2/chat` | `COHERE_API_KEY` |
-| `LlmProvider::CUSTOM` | user-supplied `ProviderAdapter` | custom |
+### Supported providers
 
-### OpenAI-compatible presets
-
-| Provider | Default base URL | Auth env var |
-| --- | --- | --- |
-| `LlmProvider::OPENROUTER` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
-| `LlmProvider::OPENAI_COMPATIBLE` | requires `base_url` (e.g. `http://127.0.0.1:8888/v1`) | `OPENAI_API_KEY` |
-| `LlmProvider::DEEPSEEK` | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` |
-| `LlmProvider::GROQ` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
-| `LlmProvider::XAI` | `https://api.x.ai/v1` | `XAI_API_KEY` / `GROK_API_KEY` |
-| `LlmProvider::MISTRAL` | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` |
-| `LlmProvider::TOGETHER` | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` / `TOGETHERAI_API_KEY` |
-| `LlmProvider::FIREWORKS` | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` |
-| `LlmProvider::CEREBRAS` | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` |
-| `LlmProvider::PERPLEXITY` | `https://api.perplexity.ai` | `PERPLEXITY_API_KEY` |
-| `LlmProvider::NVIDIA` | `https://integrate.api.nvidia.com/v1` | `NVIDIA_API_KEY` |
-| `LlmProvider::SAMBANOVA` | `https://api.sambanova.ai/v1` | `SAMBANOVA_API_KEY` |
-| `LlmProvider::GITHUB_MODELS` | `https://models.github.ai/inference` | `GITHUB_TOKEN` |
-| `LlmProvider::MOONSHOT` | `https://api.moonshot.ai/v1` | `MOONSHOT_API_KEY` |
-| `LlmProvider::DASHSCOPE` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` |
-| `LlmProvider::LM_STUDIO` | `http://localhost:1234/v1` | none |
-| `LlmProvider::LLAMA_CPP` | `http://localhost:8080/v1` | none |
-| `LlmProvider::VLLM` | `http://localhost:8000/v1` | none |
+| Provider (`LlmProvider`) | JSON name / aliases | Wire dialect | Default endpoint / base URL | Auth env var(s) |
+| --- | --- | --- | --- | --- |
+| `OLLAMA` | `ollama` | Native Ollama (`/api/chat`) | `http://localhost:11434/api/chat` | none |
+| `OPENAI` | `openai` | OpenAI Chat Completions | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `OPENAI_RESPONSES` | `openai_responses`, `responses` | Native OpenAI Responses (`/responses`) | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `ANTHROPIC` | `anthropic`, `claude` | Native Anthropic Messages (`/v1/messages`) | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
+| `GEMINI` | `gemini`, `google`, `google_gemini` | Native Google Gemini (`:streamGenerateContent?alt=sse`) | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| `AZURE_OPENAI` | `azure_openai`, `azure` | Native Azure OpenAI / Foundry | requires `base_url` (deployments `?api-version=...` or `/openai/v1`) | `AZURE_OPENAI_API_KEY` (`api-key`) |
+| `BEDROCK` | `bedrock`, `aws_bedrock` | Native AWS Bedrock (`converse-stream`) | `https://bedrock-runtime.{aws_region}.amazonaws.com` | `AWS_BEARER_TOKEN_BEDROCK` or AWS SigV4 (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) |
+| `VERTEX_AI` | `vertex_ai`, `vertex`, `google_vertex` | Native Vertex AI (Gemini & Claude) | `https://{gcp_location}-aiplatform.googleapis.com/v1/projects/{gcp_project}/locations/{gcp_location}/publishers/...` (or global `aiplatform.googleapis.com`) | `GOOGLE_CLOUD_ACCESS_TOKEN`, `VERTEX_AI_ACCESS_TOKEN` |
+| `COHERE` | `cohere` | Native Cohere v2 Chat (`/chat`) | `https://api.cohere.com/v2` | `COHERE_API_KEY` |
+| `OPENAI_COMPATIBLE` | `openai_compatible` | OpenAI Chat Completions (generic — local inference engines like llama.cpp, vLLM, LM Studio, Unsloth, proxies, etc.) | requires `base_url` (e.g. `http://127.0.0.1:8888/v1`) | `OPENAI_API_KEY` *(optional)* |
+| `OPENROUTER` | `openrouter` | OpenAI-compatible (+ `reasoning_details`) | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` |
+| `DEEPSEEK` | `deepseek` | OpenAI-compatible (+ `reasoning_content`) | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` |
+| `GROQ` | `groq` | OpenAI-compatible | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` |
+| `XAI` | `xai`, `grok` | OpenAI-compatible | `https://api.x.ai/v1` | `XAI_API_KEY`, `GROK_API_KEY` |
+| `MISTRAL` | `mistral`, `mistral_ai` | OpenAI-compatible (9-char tool IDs, `any` `tool_choice`) | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` |
+| `TOGETHER` | `together`, `together_ai` | OpenAI-compatible | `https://api.together.ai/v1` | `TOGETHER_API_KEY`, `TOGETHERAI_API_KEY` |
+| `FIREWORKS` | `fireworks`, `fireworks_ai` | OpenAI-compatible | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` |
+| `CEREBRAS` | `cerebras` | OpenAI-compatible | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` |
+| `PERPLEXITY` | `perplexity` | OpenAI-compatible | `https://api.perplexity.ai` | `PERPLEXITY_API_KEY` |
+| `NVIDIA` | `nvidia`, `nvidia_nim`, `nim` | OpenAI-compatible | `https://integrate.api.nvidia.com/v1` | `NVIDIA_API_KEY` |
+| `SAMBANOVA` | `sambanova` | OpenAI-compatible | `https://api.sambanova.ai/v1` | `SAMBANOVA_API_KEY` |
+| `GITHUB_MODELS` | `github_models`, `github` | OpenAI-compatible | `https://models.github.ai/inference` | `GITHUB_TOKEN` |
+| `MOONSHOT` | `moonshot`, `kimi` | OpenAI-compatible | `https://api.moonshot.ai/v1` | `MOONSHOT_API_KEY` |
+| `DASHSCOPE` | `dashscope`, `qwen` | OpenAI-compatible | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `DASHSCOPE_API_KEY` |
+| `LM_STUDIO` | `lm_studio`, `lmstudio` | OpenAI-compatible (local) | `http://localhost:1234/v1` | `LM_STUDIO_API_KEY` *(optional)* |
+| `LLAMA_CPP` | `llama_cpp`, `llamacpp` | OpenAI-compatible (local) | `http://localhost:8080/v1` | `LLAMA_API_KEY` *(optional)* |
+| `VLLM` | `vllm` | OpenAI-compatible (local) | `http://localhost:8000/v1` | `VLLM_API_KEY` *(optional)* |
+| `UNSLOTH` | `unsloth`, `unsloth_studio` | OpenAI-compatible (local) | `http://localhost:8888/v1` | `UNSLOTH_STUDIO_AUTH_TOKEN`, `UNSLOTH_API_KEY` |
+| `CUSTOM` | *(adapter only)* | User-supplied `ProviderAdapter` | user-supplied | custom |
 
 Environment variables are read for the JSON-config constructor when `api_key`
 is omitted. Explicit keys take precedence and are registered for redaction.
@@ -430,11 +432,13 @@ standalone/HTTP-only isolation tests.
 ## Project layout
 
 ```
+agent_sdk_standalone.hpp  copy-and-include single header (all deps embedded)
+agent_sdk.hpp             copy-and-include single header (requires json + httplib)
+agent_sdk.h               copy-and-include single header (.h legacy name)
 include/agent_sdk/        modular public headers
   detail/                 internal utilities (no stability guarantee)
   providers/              wire-format adapters
 third_party/              pinned nlohmann/json and cpp-httplib
-single_include/           generated single-file distributions
 tests/                    unit, contract, adversarial, ODR, standalone
 examples/                 runnable examples
 tools/amalgamate.py       deterministic single-header generator

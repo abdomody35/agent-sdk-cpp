@@ -8,9 +8,9 @@ maintainable, and rigorous about errors.
 
 ## What this repository is
 
-A header-only C++17 SDK for tool-using LLM agents. Public headers live in
-`include/agent_sdk/`; the root `agent_sdk.h` is a forwarding header kept for
-backward compatibility. Wire-format adapters live in
+A header-only C++17 SDK for tool-using LLM agents. Public modular headers live in
+`include/agent_sdk/`; the generated copy-and-include single headers live at the
+repository root (`agent_sdk.hpp`, `agent_sdk.h`, and `agent_sdk_standalone.hpp`). Wire-format adapters live in
 `include/agent_sdk/providers/`, internal utilities in
 `include/agent_sdk/detail/`. Dependencies are vendored:
 
@@ -51,7 +51,7 @@ Layering, from leaves to root:
    `transport.hpp` — configuration, lifecycle, tools, HTTP.
 4. `provider.hpp` + `providers/*` — build a request, decode a streamed response.
 5. `agent.hpp` — the run loop, hooks, retries, limits, cancellation.
-6. `agent_sdk.hpp` — umbrella header; `agent_sdk.h` forwards to it.
+6. `agent_sdk.hpp` — modular umbrella header, amalgamated into the root single headers.
 
 Rules:
 
@@ -128,9 +128,10 @@ Breaking any of these requires a test change and a CHANGELOG entry.
   stream chunks emitted, and the request count where relevant.
 - The ODR test links two translation units that both include the umbrella
   header. Keep it that way.
-- The standalone test builds with only `single_include/`, `tests/support/`, and
-  `tests/third_party/` on the include path. Do not let it acquire the modular
-  include path.
+- The standalone and single-header tests copy each root generated header
+  (`agent_sdk_standalone.hpp`, `agent_sdk.hpp`, `agent_sdk.h`) into an isolated
+  directory without `include/` on the include path. Do not let them acquire the
+  modular include path.
 
 ## Single-header distribution
 
@@ -141,8 +142,8 @@ python3 tools/amalgamate.py
 python3 tools/amalgamate.py --check   # must pass in CI
 ```
 
-Commit `single_include/agent_sdk.hpp` and
-`single_include/agent_sdk_standalone.hpp` together with the source change.
+Commit the generated root headers (`agent_sdk.hpp`, `agent_sdk.h`, and
+`agent_sdk_standalone.hpp`) together with the source change.
 Never hand-edit generated headers.
 
 ## Style
