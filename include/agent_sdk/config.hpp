@@ -1,0 +1,35 @@
+/*
+ * agent-sdk-cpp - A modern C++17 library for building tool-using LLM agents
+ * Copyright (c) 2025 Abdelrahman Mostafa <abdomody35@gmail.com>
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+/**
+ * Compile-time feature toggles.
+ *
+ * All capabilities are enabled by default. Define `AGENT_SDK_CORE_ONLY` to
+ * exclude optional modules, or opt out individually via `AGENT_SDK_NO_*`.
+ * With `AGENT_SDK_CORE_ONLY`, re-enable specific modules with
+ * `AGENT_SDK_ENABLE_*`.
+ */
+
+#ifndef AGENT_SDK_HAS_MULTIMODAL
+#if defined(AGENT_SDK_NO_MULTIMODAL)
+#define AGENT_SDK_HAS_MULTIMODAL 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_MULTIMODAL)
+#define AGENT_SDK_HAS_MULTIMODAL 0
+#else
+#define AGENT_SDK_HAS_MULTIMODAL 1
+#endif
+#endif
+
+#ifndef AGENT_SDK_HAS_MCP
+#if defined(AGENT_SDK_NO_MCP)
+#define AGENT_SDK_HAS_MCP 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_MCP)
+#define AGENT_SDK_HAS_MCP 0
+#else
+#define AGENT_SDK_HAS_MCP 1
+#endif
+#endif

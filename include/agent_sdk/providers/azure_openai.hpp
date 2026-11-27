@@ -93,20 +93,7 @@ public:
         ProviderRequest request;
         request.url = azure_openai_endpoint(base_url_, model_, api_version_);
 
-        nlohmann::json sanitized_messages = nlohmann::json::array();
-        for (const auto &message : messages)
-        {
-            if (message.is_object() && message.contains("thinking_blocks"))
-            {
-                nlohmann::json copy = message;
-                copy.erase("thinking_blocks");
-                sanitized_messages.push_back(std::move(copy));
-            }
-            else
-            {
-                sanitized_messages.push_back(message);
-            }
-        }
+        nlohmann::json sanitized_messages = prepare_openai_chat_messages(messages);
 
         nlohmann::json body = nlohmann::json::object();
         body["model"] = model_;

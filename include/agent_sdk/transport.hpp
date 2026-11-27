@@ -6,12 +6,14 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -47,6 +49,39 @@ struct HttpResponse
     bool ok() const { return transport_ok && status >= 200 && status < 300; }
 };
 
+class HttpStreamCancel
+{
+public:
+    void cancel()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cancelled_.store(true);
+        if (stop_fn_)
+            stop_fn_();
+    }
+
+    bool is_cancelled() const { return cancelled_.load(); }
+
+    void set_stopper(std::function<void()> fn)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_fn_ = std::move(fn);
+        if (cancelled_.load() && stop_fn_)
+            stop_fn_();
+    }
+
+    void clear_stopper()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_fn_ = nullptr;
+    }
+
+private:
+    std::atomic<bool> cancelled_{false};
+    std::mutex mutex_;
+    std::function<void()> stop_fn_;
+};
+
 class HttpTransport
 {
 public:
@@ -59,6 +94,22 @@ public:
                         const HttpOptions &options,
                         const std::function<bool(const char *, std::size_t)> &on_data,
                         HttpResponse &out) = 0;
+
+    /// Stream with an optional external cancellation handle that interrupts in-flight socket reads.
+    virtual bool stream(const HttpRequest &request,
+                        const HttpOptions &options,
+                        const std::function<bool(const char *, std::size_t)> &on_data,
+                        HttpResponse &out,
+                        const std::shared_ptr<HttpStreamCancel> &cancel)
+    {
+        if (cancel && cancel->is_cancelled())
+        {
+            out = HttpResponse{};
+            out.error = "stream cancelled";
+            return false;
+        }
+        return stream(request, options, on_data, out);
+    }
 };
 
 namespace detail
@@ -186,11 +237,40 @@ bool perform_stream(ClientT &client,
                     const ParsedUrl &parsed,
                     const HttpOptions &options,
                     const std::function<bool(const char *, std::size_t)> &on_data,
-                    HttpResponse &out)
+                    HttpResponse &out,
+                    const std::shared_ptr<HttpStreamCancel> &cancel = nullptr)
 {
+    if (cancel && cancel->is_cancelled())
+    {
+        out = make_transport_error("stream cancelled");
+        return false;
+    }
+
     int response_status = 0;
     auto last_activity = std::chrono::steady_clock::now();
     std::string captured;
+
+    struct CancelGuard
+    {
+        std::shared_ptr<HttpStreamCancel> handle;
+        explicit CancelGuard(const std::shared_ptr<HttpStreamCancel> &h, ClientT &c)
+            : handle(h)
+        {
+            if (handle)
+                handle->set_stopper([&c]() { c.stop(); });
+        }
+        ~CancelGuard()
+        {
+            if (handle)
+                handle->clear_stopper();
+        }
+    } cancel_guard(cancel, client);
+
+    if (cancel && cancel->is_cancelled())
+    {
+        out = make_transport_error("stream cancelled");
+        return false;
+    }
 
     httplib::Request req;
     req.method = request.method.empty() ? "POST" : request.method;
@@ -202,6 +282,8 @@ bool perform_stream(ClientT &client,
 
     req.response_handler = [&](const httplib::Response &res) -> bool
     {
+        if (cancel && cancel->is_cancelled())
+            return false;
         response_status = res.status;
         captured.clear();
         last_activity = std::chrono::steady_clock::now();
@@ -213,6 +295,8 @@ bool perform_stream(ClientT &client,
                                std::size_t /*offset*/,
                                std::size_t /*total_length*/) -> bool
     {
+        if (cancel && cancel->is_cancelled())
+            return false;
         last_activity = std::chrono::steady_clock::now();
         constexpr std::size_t kCaptureLimit = 64 * 1024;
         if (captured.size() < kCaptureLimit)
@@ -283,6 +367,15 @@ public:
                 const std::function<bool(const char *, std::size_t)> &on_data,
                 HttpResponse &out) override
     {
+        return stream(request, options, on_data, out, nullptr);
+    }
+
+    bool stream(const HttpRequest &request,
+                const HttpOptions &options,
+                const std::function<bool(const char *, std::size_t)> &on_data,
+                HttpResponse &out,
+                const std::shared_ptr<HttpStreamCancel> &cancel) override
+    {
         out = HttpResponse{};
 
         detail::ParsedUrl parsed;
@@ -298,7 +391,7 @@ public:
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
             httplib::SSLClient client(parsed.host, parsed.port_number);
             detail::configure_client(client, options);
-            return detail::perform_stream(client, request, parsed, options, on_data, out);
+            return detail::perform_stream(client, request, parsed, options, on_data, out, cancel);
 #else
             out.error = "HTTPS support is not compiled in; define CPPHTTPLIB_OPENSSL_SUPPORT";
             return false;
@@ -307,7 +400,7 @@ public:
 
         httplib::Client client(parsed.host, parsed.port_number);
         detail::configure_client(client, options);
-        return detail::perform_stream(client, request, parsed, options, on_data, out);
+        return detail::perform_stream(client, request, parsed, options, on_data, out, cancel);
     }
 };
 

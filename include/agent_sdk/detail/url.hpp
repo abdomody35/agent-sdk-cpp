@@ -35,6 +35,17 @@ inline std::string to_lower_ascii(std::string value)
     return value;
 }
 
+template <typename HeaderMap>
+inline std::string find_header_ci(const HeaderMap &headers, const std::string &lower_name)
+{
+    for (const auto &entry : headers)
+    {
+        if (to_lower_ascii(entry.first) == lower_name)
+            return entry.second;
+    }
+    return {};
+}
+
 inline bool parse_url(const std::string &url, ParsedUrl &out, std::string *error = nullptr)
 {
     out = ParsedUrl{};

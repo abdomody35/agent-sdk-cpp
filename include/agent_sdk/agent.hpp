@@ -25,14 +25,17 @@
 #include <utility>
 #include <vector>
 
+#include "agent_sdk/config.hpp"
 #include "agent_sdk/detail/json_include.hpp"
 
+#include "agent_sdk/content.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/redaction.hpp"
 #include "agent_sdk/error.hpp"
 #include "agent_sdk/history.hpp"
 #include "agent_sdk/hooks.hpp"
 #include "agent_sdk/logging.hpp"
+#include "agent_sdk/mcp/client.hpp"
 #include "agent_sdk/options.hpp"
 #include "agent_sdk/provider.hpp"
 #include "agent_sdk/providers/factory.hpp"
@@ -239,6 +242,23 @@ inline nlohmann::json assistant_tool_message(
 inline nlohmann::json tool_result_message(const std::string &tool_call_id,
                                           const nlohmann::json &result)
 {
+#if AGENT_SDK_HAS_MULTIMODAL
+    if (result.is_object() &&
+        result.contains("_agent_sdk_content") &&
+        result["_agent_sdk_content"].is_array() &&
+        has_non_text_parts(result["_agent_sdk_content"]))
+    {
+        nlohmann::json stripped = result;
+        stripped.erase("_agent_sdk_content");
+        nlohmann::json message = {
+            {"role", "tool"},
+            {"content", safe_json_dump(stripped)},
+            {"content_parts", result["_agent_sdk_content"]}};
+        if (!tool_call_id.empty())
+            message["tool_call_id"] = tool_call_id;
+        return message;
+    }
+#endif
     nlohmann::json message = {
         {"role", "tool"},
         {"content", json_to_string(result)}};
@@ -415,6 +435,17 @@ public:
                           StreamCallback callback,
                           RunOptions run_options = RunOptions{});
 
+#if AGENT_SDK_HAS_MULTIMODAL
+    AgentResult run(const std::string &user_id,
+                    const std::vector<ContentPart> &parts,
+                    RunOptions run_options = RunOptions{});
+
+    AgentResult runStream(const std::string &user_id,
+                          const std::vector<ContentPart> &parts,
+                          StreamCallback callback,
+                          RunOptions run_options = RunOptions{});
+#endif
+
     void clearHistory(const std::string &user_id);
     void clearAllHistories();
     nlohmann::json getHistory(const std::string &user_id) const;
@@ -505,13 +536,33 @@ public:
         return *this;
     }
 
+#if AGENT_SDK_HAS_MCP
+    Builder &mcpClient(std::shared_ptr<mcp::McpClient> client,
+                       mcp::McpToolFilter filter = mcp::McpToolFilter{})
+    {
+        if (!client)
+            throw std::invalid_argument("mcpClient must not be null");
+        mcp_clients_.push_back({std::move(client), std::move(filter)});
+        return *this;
+    }
+#endif
+
     Agent build()
     {
+        std::vector<std::shared_ptr<Tool>> all_tools = std::move(tools_);
+#if AGENT_SDK_HAS_MCP
+        for (const auto &reg : mcp_clients_)
+        {
+            auto discovered = reg.client->as_tools(reg.filter);
+            for (auto &tool : discovered)
+                all_tools.push_back(std::move(tool));
+        }
+#endif
         if (adapter_)
         {
             return Agent(std::move(adapter_),
                          std::move(system_prompt_),
-                         std::move(tools_),
+                         std::move(all_tools),
                          std::move(options_),
                          std::move(api_key_),
                          std::move(transport_));
@@ -519,13 +570,21 @@ public:
         return Agent(provider_,
                      std::move(model_),
                      std::move(system_prompt_),
-                     std::move(tools_),
+                     std::move(all_tools),
                      std::move(options_),
                      std::move(api_key_),
                      std::move(transport_));
     }
 
 private:
+#if AGENT_SDK_HAS_MCP
+    struct McpClientRegistration
+    {
+        std::shared_ptr<mcp::McpClient> client;
+        mcp::McpToolFilter filter;
+    };
+    std::vector<McpClientRegistration> mcp_clients_;
+#endif
     LlmProvider provider_ = LlmProvider::OLLAMA;
     std::string model_;
     std::string system_prompt_;
@@ -653,7 +712,7 @@ public:
     }
 
     AgentResult execute(const std::string &user_id,
-                        const std::string &message,
+                        const nlohmann::json &user_content,
                         const StreamCallback *callback,
                         const RunOptions &run_options)
     {
@@ -776,7 +835,7 @@ public:
             {
                 history().push_back({{"role", "system"}, {"content", system_prompt_}});
             }
-            history().push_back({{"role", "user"}, {"content", message}});
+            history().push_back({{"role", "user"}, {"content", user_content}});
 
             const auto before_agent_hooks = hooks_;
             for (const auto &hook : before_agent_hooks)
@@ -1600,14 +1659,14 @@ inline void Agent::processMessageStream(const std::string &user_id,
                                         const std::string &message,
                                         StreamCallback callback)
 {
-    pImpl->execute(user_id, message, &callback, RunOptions{});
+    pImpl->execute(user_id, nlohmann::json(message), &callback, RunOptions{});
 }
 
 inline AgentResult Agent::run(const std::string &user_id,
                               const std::string &message,
                               RunOptions run_options)
 {
-    return pImpl->execute(user_id, message, nullptr, run_options);
+    return pImpl->execute(user_id, nlohmann::json(message), nullptr, run_options);
 }
 
 inline AgentResult Agent::runStream(const std::string &user_id,
@@ -1615,8 +1674,40 @@ inline AgentResult Agent::runStream(const std::string &user_id,
                                     StreamCallback callback,
                                     RunOptions run_options)
 {
-    return pImpl->execute(user_id, message, &callback, run_options);
+    return pImpl->execute(user_id, nlohmann::json(message), &callback, run_options);
 }
+
+#if AGENT_SDK_HAS_MULTIMODAL
+namespace detail
+{
+
+inline nlohmann::json parts_to_user_content(const std::vector<ContentPart> &parts)
+{
+    if (parts.empty())
+        return nlohmann::json("");
+    if (parts.size() == 1 && parts.front().is_text())
+        return nlohmann::json(parts.front().text);
+    return content_parts_to_json(parts);
+}
+
+} // namespace detail
+
+inline AgentResult Agent::run(const std::string &user_id,
+                              const std::vector<ContentPart> &parts,
+                              RunOptions run_options)
+{
+    return pImpl->execute(user_id, detail::parts_to_user_content(parts), nullptr, run_options);
+}
+
+inline AgentResult Agent::runStream(const std::string &user_id,
+                                    const std::vector<ContentPart> &parts,
+                                    StreamCallback callback,
+                                    RunOptions run_options)
+{
+    return pImpl->execute(
+        user_id, detail::parts_to_user_content(parts), &callback, run_options);
+}
+#endif
 
 inline void Agent::clearHistory(const std::string &user_id)
 {

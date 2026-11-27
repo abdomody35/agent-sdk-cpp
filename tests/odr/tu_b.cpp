@@ -11,7 +11,18 @@ int odr_translation_unit_b()
     agent_sdk::Agent agent(agent_sdk::LlmProvider::OLLAMA, "model-b", "system", {tool});
     agent_sdk::Agent bedrock(agent_sdk::LlmProvider::BEDROCK, "anthropic.claude-3-5-sonnet-20241022-v2:0", "system", {});
     const auto history = agent.getHistory("nobody");
-    const bool extra_ok = bedrock.provider() == agent_sdk::LlmProvider::BEDROCK;
+
+    const auto part = agent_sdk::ContentPart::pdf_bytes("%PDF", "b.pdf");
+    const nlohmann::json encoded_parts = agent_sdk::content_parts_to_json({part});
+
+    agent_sdk::mcp::McpServer server;
+    server.add_tool(tool);
+    auto client = agent_sdk::mcp::McpClient::in_process(
+        [&server](const nlohmann::json &msg) { return server.handle_message(msg); });
+
+    const bool extra_ok =
+        bedrock.provider() == agent_sdk::LlmProvider::BEDROCK &&
+        encoded_parts.size() == 1 && client->connect().ok;
     return static_cast<int>(history.size()) +
            (agent.provider() == agent_sdk::LlmProvider::OLLAMA ? 1 : 0) +
            (extra_ok ? 0 : 100);

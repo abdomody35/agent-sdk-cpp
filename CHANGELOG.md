@@ -9,6 +9,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Compile-time feature toggles in `include/agent_sdk/config.hpp`
+  (`AGENT_SDK_CORE_ONLY`, `AGENT_SDK_NO_MULTIMODAL`, `AGENT_SDK_NO_MCP`,
+  `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`) honored across both
+  modular headers and amalgamated root single headers.
+- First-class multimodal support (`include/agent_sdk/content.hpp`,
+  `detail/base64.hpp`): `ContentPart` builders for images, PDFs/documents,
+  audio, URLs, and file URIs; `Agent::run` / `runStream` vector overloads;
+  `make_multimodal_tool_result`; and wire serialization across all 9 provider
+  dialects (including multimodal tool results and batch-safe companion messages).
+- Native Model Context Protocol (MCP) client and server support
+  (`include/agent_sdk/mcp/`): JSON-RPC 2.0 protocol types, `StdioMcpTransport`,
+  `StreamableHttpMcpTransport` (`Mcp-Session-Id`, `MCP-Protocol-Version`, JSON/SSE),
+  `LegacySseMcpTransport` (same-origin endpoint pinning + cancellable close),
+  `InProcessMcpTransport`, paginated `McpClient`, `McpToolAdapter`, `McpServer`
+  (`add_tool`/`add_resource`/`add_prompt`, `serve_stdio`), `McpHttpServer`
+  (loopback `Origin` validation, `400`/`404`/`405` conformance, bounded sessions),
+  W3C `detail::SseEventParser`, and `examples/mcp_and_multimodal.cpp`.
 - `UNSLOTH` provider preset (`LlmProvider::UNSLOTH`, default base URL
   `http://localhost:8888/v1`, reading `UNSLOTH_STUDIO_AUTH_TOKEN` /
   `UNSLOTH_API_KEY`, with streaming usage enabled).

@@ -12,8 +12,11 @@
 #include <utility>
 #include <vector>
 
+#include "agent_sdk/config.hpp"
+#include "agent_sdk/detail/base64.hpp"
 #include "agent_sdk/detail/json_include.hpp"
 
+#include "agent_sdk/content.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/provider_utils.hpp"
 #include "agent_sdk/detail/sse.hpp"
@@ -77,6 +80,93 @@ inline nlohmann::json responses_tool_choice(const std::string &choice)
     return {{"type", "function"}, {"name", choice}};
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline nlohmann::json responses_content_blocks(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            blocks.push_back({{"type", "input_text"}, {"text", part.text}});
+            break;
+        case ContentPartType::ImageBytes:
+        {
+            nlohmann::json img = {
+                {"type", "input_image"},
+                {"image_url", "data:" + part.mime_type + ";base64," + part.data_base64}};
+            if (!part.detail.empty())
+                img["detail"] = part.detail;
+            blocks.push_back(std::move(img));
+            break;
+        }
+        case ContentPartType::ImageUrl:
+        {
+            nlohmann::json img = {{"type", "input_image"}, {"image_url", part.url}};
+            if (!part.detail.empty())
+                img["detail"] = part.detail;
+            blocks.push_back(std::move(img));
+            break;
+        }
+        case ContentPartType::AudioBytes:
+        {
+            const std::string format = mime_to_openai_audio_format(part.mime_type);
+            if (!format.empty())
+            {
+                blocks.push_back({
+                    {"type", "input_audio"},
+                    {"input_audio", {{"data", part.data_base64}, {"format", format}}}});
+            }
+            else
+            {
+                blocks.push_back({{"type", "input_text"}, {"text", part.describe_text()}});
+            }
+            break;
+        }
+        case ContentPartType::DocumentBytes:
+        {
+            const std::string fname = part.filename.empty() ? std::string("document") : part.filename;
+            blocks.push_back({
+                {"type", "input_file"},
+                {"filename", fname},
+                {"file_data", "data:" + part.mime_type + ";base64," + part.data_base64}});
+            break;
+        }
+        case ContentPartType::DocumentUrl:
+        {
+            nlohmann::json file_block = {{"type", "input_file"}};
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                file_block["file_data"] = "data:" + data_mime + ";base64," + data_b64;
+            }
+            else
+            {
+                file_block["file_url"] = part.url;
+            }
+            if (!part.filename.empty())
+                file_block["filename"] = part.filename;
+            blocks.push_back(std::move(file_block));
+            break;
+        }
+        case ContentPartType::FileUri:
+        {
+            if (part.url.rfind("http://", 0) == 0 || part.url.rfind("https://", 0) == 0)
+                blocks.push_back({{"type", "input_file"}, {"file_url", part.url}});
+            else if (looks_like_openai_file_id(part.url))
+                blocks.push_back({{"type", "input_file"}, {"file_id", part.url}});
+            else
+                blocks.push_back({{"type", "input_text"}, {"text", part.describe_text()}});
+            break;
+        }
+        }
+    }
+    return blocks;
+}
+#endif
+
 inline nlohmann::json responses_input(const std::vector<nlohmann::json> &messages,
                                        std::string &instructions)
 {
@@ -99,6 +189,18 @@ inline nlohmann::json responses_input(const std::vector<nlohmann::json> &message
 
         if (role == "user")
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (message.contains("content") && message["content"].is_array())
+            {
+                const auto parts = content_parts_from_json(message["content"]);
+                if (!parts.empty())
+                {
+                    input.push_back({{"role", "user"},
+                                     {"content", responses_content_blocks(parts)}});
+                    continue;
+                }
+            }
+#endif
             input.push_back({{"role", "user"}, {"content", message_content_text(message)}});
             continue;
         }
@@ -214,6 +316,23 @@ inline nlohmann::json responses_input(const std::vector<nlohmann::json> &message
             std::string call_id = json_string_or(message, "tool_call_id");
             if (call_id.empty())
                 call_id = "fc_call";
+#if AGENT_SDK_HAS_MULTIMODAL
+            const auto media = extract_tool_media_parts(message);
+            if (!media.empty())
+            {
+                nlohmann::json output_blocks = nlohmann::json::array();
+                const std::string text = message_content_text(message);
+                if (!text.empty())
+                    output_blocks.push_back({{"type", "input_text"}, {"text", text}});
+                for (auto &block : responses_content_blocks(media))
+                    output_blocks.push_back(std::move(block));
+                input.push_back({
+                    {"type", "function_call_output"},
+                    {"call_id", std::move(call_id)},
+                    {"output", std::move(output_blocks)}});
+                continue;
+            }
+#endif
             input.push_back({
                 {"type", "function_call_output"},
                 {"call_id", std::move(call_id)},

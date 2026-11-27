@@ -12,8 +12,11 @@
 #include <utility>
 #include <vector>
 
+#include "agent_sdk/config.hpp"
+#include "agent_sdk/detail/base64.hpp"
 #include "agent_sdk/detail/json_include.hpp"
 
+#include "agent_sdk/content.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/provider_utils.hpp"
 #include "agent_sdk/detail/sse.hpp"
@@ -125,6 +128,96 @@ inline nlohmann::json gemini_tool_config(const std::string &choice)
              {{"mode", "ANY"}, {"allowedFunctionNames", nlohmann::json::array({choice})}}}};
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline std::string normalize_gemini_mime(const std::string &mime)
+{
+    std::string clean = normalize_mime_type(mime);
+    if (clean == "image/jpg")
+        clean = "image/jpeg";
+    return clean;
+}
+
+inline nlohmann::json gemini_parts_from_content(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json out = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            out.push_back({{"text", part.text}});
+            break;
+        case ContentPartType::ImageBytes:
+        case ContentPartType::AudioBytes:
+        case ContentPartType::DocumentBytes:
+            out.push_back({
+                {"inlineData",
+                 {{"mimeType", normalize_gemini_mime(part.mime_type)},
+                  {"data", part.data_base64}}}});
+            break;
+        case ContentPartType::ImageUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                out.push_back({
+                    {"inlineData",
+                     {{"mimeType", normalize_gemini_mime(data_mime)}, {"data", data_b64}}}});
+            }
+            else
+            {
+                const std::string mime = normalize_gemini_mime(
+                    !part.mime_type.empty() ? part.mime_type : infer_mime_type_from_path(part.url));
+                if (!mime.empty())
+                {
+                    out.push_back({
+                        {"fileData", {{"fileUri", part.url}, {"mimeType", mime}}}});
+                }
+                else
+                {
+                    out.push_back({{"text", part.describe_text()}});
+                }
+            }
+            break;
+        }
+        case ContentPartType::DocumentUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                out.push_back({
+                    {"inlineData",
+                     {{"mimeType", normalize_gemini_mime(data_mime)}, {"data", data_b64}}}});
+            }
+            else
+            {
+                std::string mime = normalize_gemini_mime(
+                    !part.mime_type.empty() ? part.mime_type : infer_mime_type_from_path(part.url));
+                if (mime.empty())
+                    mime = "application/pdf";
+                out.push_back({
+                    {"fileData", {{"fileUri", part.url}, {"mimeType", mime}}}});
+            }
+            break;
+        }
+        case ContentPartType::FileUri:
+        {
+            nlohmann::json fd = {{"fileUri", part.url}};
+            const std::string mime = normalize_gemini_mime(
+                !part.mime_type.empty() ? part.mime_type : infer_mime_type_from_path(part.url));
+            if (!mime.empty())
+                fd["mimeType"] = mime;
+            out.push_back({{"fileData", std::move(fd)}});
+            break;
+        }
+        }
+    }
+    return out;
+}
+#endif
+
 inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messages,
                                         const nlohmann::json &tool_schemas,
                                         const AgentOptions &options,
@@ -135,6 +228,16 @@ inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messa
     nlohmann::json contents = nlohmann::json::array();
     std::map<std::string, std::string> tool_call_names;
     std::set<std::string> synthetic_ids;
+#if AGENT_SDK_HAS_MULTIMODAL
+    nlohmann::json pending_tool_media = nlohmann::json::array();
+    auto flush_tool_media = [&]()
+    {
+        if (pending_tool_media.empty())
+            return;
+        append_gemini_content(contents, "user", std::move(pending_tool_media));
+        pending_tool_media = nlohmann::json::array();
+    };
+#endif
 
     for (const auto &message : messages)
     {
@@ -142,6 +245,10 @@ inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messa
             continue;
 
         const std::string role = json_string_or(message, "role");
+#if AGENT_SDK_HAS_MULTIMODAL
+        if (role != "tool")
+            flush_tool_media();
+#endif
         if (role == "system")
         {
             const std::string text = message_content_text(message);
@@ -152,6 +259,18 @@ inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messa
 
         if (role == "user")
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (message.contains("content") && message["content"].is_array())
+            {
+                const auto content_parts = content_parts_from_json(message["content"]);
+                if (!content_parts.empty())
+                {
+                    append_gemini_content(
+                        contents, "user", gemini_parts_from_content(content_parts));
+                    continue;
+                }
+            }
+#endif
             nlohmann::json parts = nlohmann::json::array();
             parts.push_back({{"text", message_content_text(message)}});
             append_gemini_content(contents, "user", std::move(parts));
@@ -294,9 +413,21 @@ inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messa
             nlohmann::json parts = nlohmann::json::array();
             parts.push_back({{"functionResponse", std::move(fr)}});
             append_gemini_content(contents, "user", std::move(parts));
+#if AGENT_SDK_HAS_MULTIMODAL
+            const auto media = extract_tool_media_parts(message);
+            if (!media.empty())
+            {
+                for (auto &media_part : gemini_parts_from_content(media))
+                    pending_tool_media.push_back(std::move(media_part));
+            }
+#endif
             continue;
         }
     }
+
+#if AGENT_SDK_HAS_MULTIMODAL
+    flush_tool_media();
+#endif
 
     nlohmann::json body = nlohmann::json::object();
     if (!system_parts.empty())

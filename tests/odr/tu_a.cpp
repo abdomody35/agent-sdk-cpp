@@ -11,9 +11,19 @@ int odr_translation_unit_a()
         [](const nlohmann::json &) { return nlohmann::json{{"ok", true}}; });
     agent_sdk::Agent agent(agent_sdk::LlmProvider::OLLAMA, "model-a", "system", {tool});
     agent_sdk::Agent gemini(agent_sdk::LlmProvider::GEMINI, "gemini-2.5-flash", "system", {});
+
+    const auto part = agent_sdk::ContentPart::image_bytes("PNG", "image/png");
+    const nlohmann::json encoded_parts = agent_sdk::content_parts_to_json({part});
+
+    agent_sdk::mcp::McpServer server;
+    server.add_tool(tool);
+    auto client = agent_sdk::mcp::McpClient::in_process(
+        [&server](const nlohmann::json &msg) { return server.handle_message(msg); });
+
     const bool extra_ok =
         gemini.provider() == agent_sdk::LlmProvider::GEMINI &&
-        std::string(agent_sdk::to_string(agent_sdk::LlmProvider::OPENAI)) == "openai";
+        std::string(agent_sdk::to_string(agent_sdk::LlmProvider::OPENAI)) == "openai" &&
+        encoded_parts.size() == 1 && client != nullptr;
     return agent.options().max_iterations +
            static_cast<int>(tool->isTerminal() ? 1 : 0) +
            (extra_ok ? 0 : 100);

@@ -12,8 +12,11 @@
 #include <utility>
 #include <vector>
 
+#include "agent_sdk/config.hpp"
+#include "agent_sdk/detail/base64.hpp"
 #include "agent_sdk/detail/json_include.hpp"
 
+#include "agent_sdk/content.hpp"
 #include "agent_sdk/detail/crypto.hpp"
 #include "agent_sdk/detail/event_stream.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
@@ -122,11 +125,172 @@ inline void append_bedrock_message(nlohmann::json &converted,
     converted.push_back({{"role", role}, {"content", std::move(content_blocks)}});
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline std::string unique_bedrock_doc_name(const std::string &raw_name,
+                                           std::map<std::string, int> *counts)
+{
+    const std::string base = sanitize_bedrock_doc_name(raw_name);
+    if (counts == nullptr)
+        return base;
+
+    auto build_suffixed = [&](int n) -> std::string
+    {
+        const std::string suffix = "-" + std::to_string(n);
+        std::string prefix = base;
+        if (prefix.size() + suffix.size() > 200)
+            prefix.resize(200 - suffix.size());
+        while (!prefix.empty() && prefix.back() == ' ')
+            prefix.pop_back();
+        if (prefix.empty())
+            prefix = "doc";
+        return prefix + suffix;
+    };
+
+    int &seen = (*counts)[base];
+    ++seen;
+    if (seen == 1)
+        return base;
+
+    std::string candidate = build_suffixed(seen);
+    while (counts->count(candidate) != 0)
+    {
+        ++seen;
+        candidate = build_suffixed(seen);
+    }
+    (*counts)[candidate] = 1;
+    return candidate;
+}
+
+inline nlohmann::json bedrock_content_blocks(const std::vector<ContentPart> &parts,
+                                             std::map<std::string, int> *doc_name_counts = nullptr)
+{
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            if (!part.text.empty())
+                blocks.push_back({{"text", part.text}});
+            break;
+        case ContentPartType::ImageBytes:
+        {
+            const std::string fmt = mime_to_bedrock_image_format(part.mime_type);
+            if (!fmt.empty())
+            {
+                blocks.push_back({
+                    {"image",
+                     {{"format", fmt},
+                      {"source", {{"bytes", part.data_base64}}}}}});
+            }
+            else
+            {
+                blocks.push_back({{"text", part.describe_text()}});
+            }
+            break;
+        }
+        case ContentPartType::ImageUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                const std::string fmt = mime_to_bedrock_image_format(data_mime);
+                if (!fmt.empty())
+                {
+                    blocks.push_back({
+                        {"image",
+                         {{"format", fmt},
+                          {"source", {{"bytes", data_b64}}}}}});
+                    break;
+                }
+            }
+            blocks.push_back({{"text", part.describe_text()}});
+            break;
+        }
+        case ContentPartType::DocumentBytes:
+        {
+            const std::string fmt = mime_to_bedrock_doc_format(part.mime_type);
+            if (!fmt.empty())
+            {
+                blocks.push_back({
+                    {"document",
+                     {{"format", fmt},
+                      {"name", unique_bedrock_doc_name(part.filename, doc_name_counts)},
+                      {"source", {{"bytes", part.data_base64}}}}}});
+            }
+            else
+            {
+                blocks.push_back({{"text", part.describe_text()}});
+            }
+            break;
+        }
+        case ContentPartType::DocumentUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                const std::string fmt = mime_to_bedrock_doc_format(data_mime);
+                if (!fmt.empty())
+                {
+                    blocks.push_back({
+                        {"document",
+                         {{"format", fmt},
+                          {"name", unique_bedrock_doc_name(part.filename, doc_name_counts)},
+                          {"source", {{"bytes", data_b64}}}}}});
+                    break;
+                }
+            }
+            blocks.push_back({{"text", part.describe_text()}});
+            break;
+        }
+        case ContentPartType::FileUri:
+        {
+            if (part.url.rfind("s3://", 0) == 0)
+            {
+                const std::string mime =
+                    part.mime_type.empty() ? infer_mime_type_from_path(part.url) : part.mime_type;
+                const std::string img_fmt = mime_to_bedrock_image_format(mime);
+                if (!img_fmt.empty())
+                {
+                    blocks.push_back({
+                        {"image",
+                         {{"format", img_fmt},
+                          {"source", {{"s3Location", {{"uri", part.url}}}}}}}});
+                    break;
+                }
+                const std::string doc_fmt = mime_to_bedrock_doc_format(mime);
+                if (!doc_fmt.empty())
+                {
+                    blocks.push_back({
+                        {"document",
+                         {{"format", doc_fmt},
+                          {"name", unique_bedrock_doc_name(part.url, doc_name_counts)},
+                          {"source", {{"s3Location", {{"uri", part.url}}}}}}}});
+                    break;
+                }
+            }
+            blocks.push_back({{"text", part.describe_text()}});
+            break;
+        }
+        case ContentPartType::AudioBytes:
+            blocks.push_back({{"text", part.describe_text()}});
+            break;
+        }
+    }
+    return blocks;
+}
+#endif
+
 inline nlohmann::json bedrock_messages(const std::vector<nlohmann::json> &messages,
                                        nlohmann::json &system_blocks)
 {
     system_blocks = nlohmann::json::array();
     nlohmann::json converted = nlohmann::json::array();
+#if AGENT_SDK_HAS_MULTIMODAL
+    std::map<std::string, int> doc_name_counts;
+#endif
 
     for (const auto &message : messages)
     {
@@ -144,6 +308,21 @@ inline nlohmann::json bedrock_messages(const std::vector<nlohmann::json> &messag
 
         if (role == "user")
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (message.contains("content") && message["content"].is_array())
+            {
+                const auto parts = content_parts_from_json(message["content"]);
+                if (!parts.empty())
+                {
+                    nlohmann::json blocks = bedrock_content_blocks(parts, &doc_name_counts);
+                    if (!blocks.empty())
+                    {
+                        append_bedrock_message(converted, "user", std::move(blocks));
+                        continue;
+                    }
+                }
+            }
+#endif
             nlohmann::json blocks = nlohmann::json::array();
             blocks.push_back({{"text", message_content_text(message)}});
             append_bedrock_message(converted, "user", std::move(blocks));
@@ -226,10 +405,23 @@ inline nlohmann::json bedrock_messages(const std::vector<nlohmann::json> &messag
             nlohmann::json result_content = nlohmann::json::array();
             nlohmann::json parsed;
             std::string ignored;
-            if (!raw.empty() && parse_json_object(raw, parsed, ignored))
-                result_content.push_back({{"json", std::move(parsed)}});
-            else
-                result_content.push_back({{"text", raw}});
+            if (!raw.empty())
+            {
+                if (parse_json_object(raw, parsed, ignored))
+                    result_content.push_back({{"json", std::move(parsed)}});
+                else
+                    result_content.push_back({{"text", raw}});
+            }
+#if AGENT_SDK_HAS_MULTIMODAL
+            const auto media = extract_tool_media_parts(message);
+            if (!media.empty())
+            {
+                for (auto &media_block : bedrock_content_blocks(media, &doc_name_counts))
+                    result_content.push_back(std::move(media_block));
+            }
+#endif
+            if (result_content.empty())
+                result_content.push_back({{"json", nlohmann::json::object()}});
 
             nlohmann::json blocks = nlohmann::json::array();
             blocks.push_back({

@@ -41,6 +41,16 @@ if (!result.ok()) {
   OpenRouter, LM Studio, llama.cpp, vLLM, and Unsloth.
 - **Pluggable adapters and transports**: pass your own `ProviderAdapter` or
   `HttpTransport` via `Agent::Builder::adapter` / `transport`.
+- **Multimodal messages and tools**: native `ContentPart` support for images
+  (bytes, files, URLs), PDFs/documents, audio, and file URIs across all 9 wire
+  dialects, including multimodal tool outputs.
+- **Native Model Context Protocol (MCP)**: built-in `McpClient` and `McpServer`
+  supporting `stdio` subprocesses, Streamable HTTP (`2025-06-18`,
+  `Mcp-Session-Id` + SSE), legacy HTTP+SSE, and `InProcess` transports with
+  `Agent::Builder::mcpClient`.
+- **Compile-time feature toggles**: everything is included in the header by
+  default, or opt out via `AGENT_SDK_CORE_ONLY` / `AGENT_SDK_NO_MULTIMODAL` /
+  `AGENT_SDK_NO_MCP`.
 - **Terminal tools** end a turn after a successful side effect — no wasted
   follow-up request, no loop.
 - **Typed results and errors** (`AgentResult`, `Error`, `ErrorCode`,
@@ -395,6 +405,44 @@ if (!result.ok()) {
   For source compatibility during migration, define
   `AGENT_SDK_LEGACY_GLOBAL_NAMES` to import them into the global namespace.
 
+## Multimodal inputs & MCP
+
+Send images, PDFs, audio, and file URIs alongside text using `ContentPart`:
+
+```cpp
+const auto result = agent.run("user-1", {
+    agent_sdk::ContentPart::make_text("Summarize this chart and PDF."),
+    agent_sdk::ContentPart::image_file("chart.png"),
+    agent_sdk::ContentPart::pdf_file("report.pdf")
+});
+```
+
+Tools can return `make_multimodal_tool_result(...)` to feed images or files back
+into the model turn cleanly across OpenAI, Anthropic, Gemini, Bedrock, Vertex,
+Ollama, and Cohere.
+
+Connect an external or in-process MCP server (`stdio`, `streamable_http`,
+`legacy_sse`, or `in_process`) directly to `Agent::Builder`:
+
+```cpp
+auto mcp = agent_sdk::mcp::McpClient::stdio({"/usr/bin/npx", {"-y", "@modelcontextprotocol/server-filesystem", "."}});
+agent_sdk::Agent agent = agent_sdk::Agent::Builder()
+    .provider(agent_sdk::LlmProvider::OPENAI)
+    .model("gpt-4o")
+    .mcpClient(mcp)
+    .build();
+```
+
+### Feature-toggle macros
+
+All modules are enabled by default in both modular and amalgamated headers. To
+disable optional modules at compile time:
+
+- `AGENT_SDK_NO_MULTIMODAL` — disables `ContentPart` and multimodal provider mapping
+- `AGENT_SDK_NO_MCP` — disables `mcp::McpClient`, `mcp::McpServer`, and MCP transports
+- `AGENT_SDK_CORE_ONLY` — disables all optional modules unless selectively
+  re-enabled with `AGENT_SDK_ENABLE_MULTIMODAL` or `AGENT_SDK_ENABLE_MCP`
+
 Intentional hardening changes in 1.0:
 
 - Streaming requires a completion marker; truncated streams are errors.
@@ -437,6 +485,7 @@ agent_sdk.hpp             copy-and-include single header (requires json + httpli
 agent_sdk.h               copy-and-include single header (.h legacy name)
 include/agent_sdk/        modular public headers
   detail/                 internal utilities (no stability guarantee)
+  mcp/                    MCP protocol, client, server, and transports
   providers/              wire-format adapters
 third_party/              pinned nlohmann/json and cpp-httplib
 tests/                    unit, contract, adversarial, ODR, standalone

@@ -43,19 +43,26 @@ add a regression test for every bug fix.
 
 Layering, from leaves to root:
 
-1. `detail/` — pure utilities: URL parsing, line buffering, SSE, think tags,
-   strict JSON parsing, redaction, provider request helpers.
-2. `error.hpp`, `types.hpp` — `ErrorCode`, `Error`, `Usage`, `ToolCall`,
-   `ToolInvocation`, `AgentResult`, `StreamChunk`.
+1. `config.hpp`, `detail/` — feature-toggle macros and pure utilities: URL parsing,
+   Base64/MIME helpers, line buffering, SSE, think tags, strict JSON parsing,
+   redaction (note `detail/provider_utils.hpp` bridges Layer 2/3 `content.hpp`
+   and `options.hpp` into Layer 4 `providers/*`).
+2. `error.hpp`, `types.hpp`, `content.hpp` — `ErrorCode`, `Error`, `Usage`,
+   `ToolCall`, `ToolInvocation`, `AgentResult`, `StreamChunk`, `ContentPart`.
 3. `logging.hpp`, `options.hpp`, `hooks.hpp`, `history.hpp`, `tool.hpp`,
    `transport.hpp` — configuration, lifecycle, tools, HTTP.
-4. `provider.hpp` + `providers/*` — build a request, decode a streamed response.
-5. `agent.hpp` — the run loop, hooks, retries, limits, cancellation.
+4. `provider.hpp`, `providers/*`, `mcp/*` — build requests, decode streams,
+   native MCP JSON-RPC protocol/transports/client/server.
+5. `agent.hpp` — the run loop, hooks, retries, limits, cancellation, MCP wiring.
 6. `agent_sdk.hpp` — modular umbrella header, amalgamated into the root single headers.
 
 Rules:
 
 - A header may only include headers in its own or a lower layer. No cycles.
+- Optional module headers (`content.hpp`, `mcp/*`) must `#include "agent_sdk/config.hpp"`
+  and wrap their entire body (including system includes) in `#if AGENT_SDK_HAS_*`
+  so `AGENT_SDK_CORE_ONLY` / `AGENT_SDK_NO_*` work identically in modular and
+  amalgamated single-header distributions.
 - `detail/` is internal; it has no stability guarantee, but it must still be
   clean and tested.
 - All public symbols live in `namespace agent_sdk`. Global names are opt-in via

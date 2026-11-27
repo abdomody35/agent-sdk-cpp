@@ -11,8 +11,11 @@
 #include <utility>
 #include <vector>
 
+#include "agent_sdk/config.hpp"
+#include "agent_sdk/detail/base64.hpp"
 #include "agent_sdk/detail/json_include.hpp"
 
+#include "agent_sdk/content.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/line_buffer.hpp"
 #include "agent_sdk/detail/provider_utils.hpp"
@@ -41,10 +44,37 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
 {
     nlohmann::json converted = nlohmann::json::array();
     std::map<std::string, std::string> tool_call_names;
+#if AGENT_SDK_HAS_MULTIMODAL
+    std::vector<std::string> pending_tool_images;
+    std::vector<std::string> pending_tool_notes;
+    auto flush_tool_images = [&]()
+    {
+        if (pending_tool_images.empty() && pending_tool_notes.empty())
+            return;
+        std::string text = pending_tool_images.empty()
+                               ? std::string("Attached attachments returned by tool call(s):")
+                               : std::string("Attached image(s) returned by tool call(s):");
+        for (const auto &note : pending_tool_notes)
+        {
+            text.push_back('\n');
+            text += note;
+        }
+        nlohmann::json msg = {{"role", "user"}, {"content", std::move(text)}};
+        if (!pending_tool_images.empty())
+            msg["images"] = std::move(pending_tool_images);
+        converted.push_back(std::move(msg));
+        pending_tool_images.clear();
+        pending_tool_notes.clear();
+    };
+#endif
+
     for (const auto &message : messages)
     {
         if (!message.is_object())
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            flush_tool_images();
+#endif
             converted.push_back(message);
             continue;
         }
@@ -52,7 +82,56 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
         nlohmann::json copy = message;
         copy.erase("thinking_blocks");
         const std::string role = json_string_or(copy, "role");
-        if (role == "assistant" &&
+#if AGENT_SDK_HAS_MULTIMODAL
+        if (role != "tool")
+            flush_tool_images();
+#endif
+        if (role == "user")
+        {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (copy.contains("content") && copy["content"].is_array())
+            {
+                const auto parts = content_parts_from_json(copy["content"]);
+                if (!parts.empty())
+                {
+                    std::string text;
+                    std::vector<std::string> images;
+                    auto append_line = [&](const std::string &line)
+                    {
+                        if (line.empty())
+                            return;
+                        if (!text.empty())
+                            text.push_back('\n');
+                        text += line;
+                    };
+                    for (const auto &part : parts)
+                    {
+                        if (part.type == ContentPartType::ImageBytes)
+                        {
+                            images.push_back(part.data_base64);
+                        }
+                        else if (part.type == ContentPartType::ImageUrl)
+                        {
+                            std::string data_mime;
+                            std::string data_b64;
+                            if (parse_data_uri(part.url, data_mime, data_b64))
+                                images.push_back(std::move(data_b64));
+                            else
+                                append_line(part.describe_text());
+                        }
+                        else
+                        {
+                            append_line(part.describe_text());
+                        }
+                    }
+                    copy["content"] = std::move(text);
+                    if (!images.empty())
+                        copy["images"] = std::move(images);
+                }
+            }
+#endif
+        }
+        else if (role == "assistant" &&
             copy.contains("tool_calls") && copy["tool_calls"].is_array())
         {
             for (auto &tool_call : copy["tool_calls"])
@@ -86,23 +165,53 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
                 }
             }
         }
-        else if (role == "tool" && json_string_or(copy, "tool_name").empty())
+        else if (role == "tool")
         {
-            std::string tool_name;
-            const std::string call_id = json_string_or(copy, "tool_call_id");
-            if (!call_id.empty())
+#if AGENT_SDK_HAS_MULTIMODAL
+            const auto media = extract_tool_media_parts(copy);
+            for (const auto &part : media)
             {
-                const auto it = tool_call_names.find(call_id);
-                if (it != tool_call_names.end())
-                    tool_name = it->second;
+                if (part.type == ContentPartType::ImageBytes)
+                {
+                    pending_tool_images.push_back(part.data_base64);
+                }
+                else if (part.type == ContentPartType::ImageUrl)
+                {
+                    std::string data_mime;
+                    std::string data_b64;
+                    if (parse_data_uri(part.url, data_mime, data_b64))
+                        pending_tool_images.push_back(std::move(data_b64));
+                    else
+                        pending_tool_notes.push_back(part.describe_text());
+                }
+                else
+                {
+                    pending_tool_notes.push_back(part.describe_text());
+                }
             }
-            if (tool_name.empty())
-                tool_name = json_string_or(copy, "name");
-            if (!tool_name.empty())
-                copy["tool_name"] = std::move(tool_name);
+#endif
+            copy.erase("content_parts");
+            if (json_string_or(copy, "tool_name").empty())
+            {
+                std::string tool_name;
+                const std::string call_id = json_string_or(copy, "tool_call_id");
+                if (!call_id.empty())
+                {
+                    const auto it = tool_call_names.find(call_id);
+                    if (it != tool_call_names.end())
+                        tool_name = it->second;
+                }
+                if (tool_name.empty())
+                    tool_name = json_string_or(copy, "name");
+                if (!tool_name.empty())
+                    copy["tool_name"] = std::move(tool_name);
+            }
         }
         converted.push_back(std::move(copy));
     }
+#if AGENT_SDK_HAS_MULTIMODAL
+    flush_tool_images();
+#endif
     return converted;
 }
 

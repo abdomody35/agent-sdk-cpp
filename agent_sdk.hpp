@@ -20,6 +20,38 @@
 #endif
 
 // ---------------------------------------------------------------------------
+// agent_sdk/config.hpp
+// ---------------------------------------------------------------------------
+/**
+ * Compile-time feature toggles.
+ *
+ * All capabilities are enabled by default. Define `AGENT_SDK_CORE_ONLY` to
+ * exclude optional modules, or opt out individually via `AGENT_SDK_NO_*`.
+ * With `AGENT_SDK_CORE_ONLY`, re-enable specific modules with
+ * `AGENT_SDK_ENABLE_*`.
+ */
+
+#ifndef AGENT_SDK_HAS_MULTIMODAL
+#if defined(AGENT_SDK_NO_MULTIMODAL)
+#define AGENT_SDK_HAS_MULTIMODAL 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_MULTIMODAL)
+#define AGENT_SDK_HAS_MULTIMODAL 0
+#else
+#define AGENT_SDK_HAS_MULTIMODAL 1
+#endif
+#endif
+
+#ifndef AGENT_SDK_HAS_MCP
+#if defined(AGENT_SDK_NO_MCP)
+#define AGENT_SDK_HAS_MCP 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_MCP)
+#define AGENT_SDK_HAS_MCP 0
+#else
+#define AGENT_SDK_HAS_MCP 1
+#endif
+#endif
+
+// ---------------------------------------------------------------------------
 // agent_sdk/version.hpp
 // ---------------------------------------------------------------------------
 #define AGENT_SDK_VERSION_MAJOR 1
@@ -55,6 +87,623 @@ inline constexpr const char *version_string() noexcept
 #else
 #include <nlohmann/json.hpp>
 #endif
+
+// ---------------------------------------------------------------------------
+// agent_sdk/detail/url.hpp
+// ---------------------------------------------------------------------------
+#include <cctype>
+#include <cstdlib>
+#include <iomanip>
+#include <sstream>
+#include <string>
+
+namespace agent_sdk
+{
+namespace detail
+{
+
+struct ParsedUrl
+{
+    std::string scheme;
+    std::string host;   ///< Host without IPv6 brackets.
+    std::string port;   ///< Numeric port as text.
+    std::string path;   ///< Path including the query string, never empty.
+    bool secure = false;
+    int port_number = 0;
+};
+
+inline std::string to_lower_ascii(std::string value)
+{
+    for (char &c : value)
+    {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return value;
+}
+
+template <typename HeaderMap>
+inline std::string find_header_ci(const HeaderMap &headers, const std::string &lower_name)
+{
+    for (const auto &entry : headers)
+    {
+        if (to_lower_ascii(entry.first) == lower_name)
+            return entry.second;
+    }
+    return {};
+}
+
+inline bool parse_url(const std::string &url, ParsedUrl &out, std::string *error = nullptr)
+{
+    out = ParsedUrl{};
+
+    const auto scheme_end = url.find("://");
+    if (scheme_end == std::string::npos)
+    {
+        if (error)
+            *error = "URL is missing a scheme (expected http:// or https://)";
+        return false;
+    }
+
+    out.scheme = to_lower_ascii(url.substr(0, scheme_end));
+    if (out.scheme != "http" && out.scheme != "https")
+    {
+        if (error)
+            *error = "unsupported URL scheme '" + out.scheme + "' (expected http or https)";
+        return false;
+    }
+    out.secure = (out.scheme == "https");
+
+    const std::size_t authority_start = scheme_end + 3;
+    const std::size_t authority_end = url.find_first_of("/?#", authority_start);
+    std::string authority = url.substr(
+        authority_start,
+        authority_end == std::string::npos ? std::string::npos : authority_end - authority_start);
+
+    // Strip optional userinfo. Credentials in URLs are not supported for requests.
+    const auto at = authority.rfind('@');
+    if (at != std::string::npos)
+    {
+        authority = authority.substr(at + 1);
+    }
+
+    if (authority.empty())
+    {
+        if (error)
+            *error = "URL is missing a host";
+        return false;
+    }
+
+    if (authority.front() == '[')
+    {
+        const auto close = authority.find(']');
+        if (close == std::string::npos)
+        {
+            if (error)
+                *error = "malformed IPv6 host (missing ']')";
+            return false;
+        }
+        out.host = authority.substr(1, close - 1);
+        if (close + 1 < authority.size())
+        {
+            if (authority[close + 1] != ':')
+            {
+                if (error)
+                    *error = "malformed IPv6 host (expected ':' after ']')";
+                return false;
+            }
+            out.port = authority.substr(close + 2);
+        }
+    }
+    else
+    {
+        const auto colon = authority.rfind(':');
+        const auto first_colon = authority.find(':');
+        if (colon != first_colon)
+        {
+            if (error)
+                *error = "invalid host (multiple ':' without IPv6 brackets)";
+            return false;
+        }
+        if (colon != std::string::npos)
+        {
+            out.host = authority.substr(0, colon);
+            out.port = authority.substr(colon + 1);
+        }
+        else
+        {
+            out.host = authority;
+        }
+    }
+
+    if (out.host.empty())
+    {
+        if (error)
+            *error = "URL is missing a host";
+        return false;
+    }
+
+    if (out.port.empty())
+    {
+        out.port = out.secure ? "443" : "80";
+    }
+
+    for (const char c : out.port)
+    {
+        if (!std::isdigit(static_cast<unsigned char>(c)))
+        {
+            if (error)
+                *error = "invalid port '" + out.port + "'";
+            return false;
+        }
+    }
+
+    char *end_ptr = nullptr;
+    const long parsed_port = std::strtol(out.port.c_str(), &end_ptr, 10);
+    if (end_ptr == nullptr || *end_ptr != '\0' || parsed_port <= 0 || parsed_port > 65535)
+    {
+        if (error)
+            *error = "invalid port '" + out.port + "'";
+        return false;
+    }
+    out.port_number = static_cast<int>(parsed_port);
+
+    if (authority_end == std::string::npos)
+    {
+        out.path = "/";
+    }
+    else
+    {
+        out.path = url.substr(authority_end);
+        if (out.path.empty() || out.path.front() == '?' || out.path.front() == '#')
+        {
+            out.path = "/" + out.path;
+        }
+        const auto fragment = out.path.find('#');
+        if (fragment != std::string::npos)
+        {
+            out.path.erase(fragment);
+        }
+    }
+
+    return true;
+}
+
+inline std::string url_encode(const std::string &value)
+{
+    std::ostringstream escaped;
+    escaped.fill('0');
+    escaped << std::hex << std::uppercase;
+
+    for (const char c : value)
+    {
+        const unsigned char byte = static_cast<unsigned char>(c);
+        if (std::isalnum(byte) || c == '-' || c == '_' || c == '.' || c == '~')
+        {
+            escaped << c;
+            continue;
+        }
+        escaped << '%' << std::setw(2) << static_cast<int>(byte);
+    }
+
+    return escaped.str();
+}
+
+/// Percent-encode a single URI path segment while preserving RFC 3986 `@` (used by Vertex publisher IDs).
+inline std::string url_encode_path_segment(const std::string &value)
+{
+    std::ostringstream escaped;
+    escaped.fill('0');
+    escaped << std::hex << std::uppercase;
+
+    for (const char c : value)
+    {
+        const unsigned char byte = static_cast<unsigned char>(c);
+        if (std::isalnum(byte) || c == '-' || c == '_' || c == '.' || c == '~' || c == '@')
+        {
+            escaped << c;
+            continue;
+        }
+        escaped << '%' << std::setw(2) << static_cast<int>(byte);
+    }
+
+    return escaped.str();
+}
+
+/// Join a base URL and a suffix without producing a doubled or missing slash.
+inline std::string join_url(const std::string &base, const std::string &suffix)
+{
+    if (base.empty())
+        return suffix;
+    if (suffix.empty())
+        return base;
+
+    const bool base_slash = base.back() == '/';
+    const bool suffix_slash = suffix.front() == '/';
+
+    if (base_slash && suffix_slash)
+        return base + suffix.substr(1);
+    if (!base_slash && !suffix_slash)
+        return base + "/" + suffix;
+    return base + suffix;
+}
+
+/// Remove a single trailing slash, unless the value is only a scheme root.
+inline std::string trim_trailing_slash(std::string value)
+{
+    while (value.size() > 1 && value.back() == '/')
+        value.pop_back();
+    return value;
+}
+
+/// Strip `#fragment` and split `url` into its path prefix and `?query` suffix.
+inline void split_url_query(const std::string &url,
+                            std::string &base,
+                            std::string &query)
+{
+    const auto hash = url.find('#');
+    const std::string clean = hash == std::string::npos ? url : url.substr(0, hash);
+    const auto question = clean.find('?');
+    if (question == std::string::npos)
+    {
+        base = clean;
+        query.clear();
+        return;
+    }
+    base = clean.substr(0, question);
+    query = clean.substr(question);
+}
+
+inline bool has_query_param(const std::string &query, const std::string &name)
+{
+    if (query.empty() || name.empty())
+        return false;
+
+    std::size_t pos = query.front() == '?' ? 1 : 0;
+    while (pos <= query.size())
+    {
+        const auto amp = query.find('&', pos);
+        const std::string token =
+            amp == std::string::npos ? query.substr(pos) : query.substr(pos, amp - pos);
+        const auto eq = token.find('=');
+        const std::string key = eq == std::string::npos ? token : token.substr(0, eq);
+        if (key == name)
+            return true;
+        if (amp == std::string::npos)
+            break;
+        pos = amp + 1;
+    }
+    return false;
+}
+
+} // namespace detail
+} // namespace agent_sdk
+
+// ---------------------------------------------------------------------------
+// agent_sdk/detail/base64.hpp
+// ---------------------------------------------------------------------------
+#include <algorithm>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+
+namespace agent_sdk
+{
+namespace detail
+{
+
+inline std::string base64_encode(const void *data, std::size_t length)
+{
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    if (length == 0 || data == nullptr)
+        return {};
+
+    const auto *bytes = static_cast<const unsigned char *>(data);
+    std::string out;
+    out.reserve(((length + 2) / 3) * 4);
+
+    for (std::size_t i = 0; i < length; i += 3)
+    {
+        const unsigned int b0 = bytes[i];
+        const bool has_b1 = (i + 1) < length;
+        const bool has_b2 = (i + 2) < length;
+        const unsigned int b1 = has_b1 ? bytes[i + 1] : 0U;
+        const unsigned int b2 = has_b2 ? bytes[i + 2] : 0U;
+        const unsigned int triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push_back(kAlphabet[(triple >> 18) & 0x3FU]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3FU]);
+        out.push_back(has_b1 ? kAlphabet[(triple >> 6) & 0x3FU] : '=');
+        out.push_back(has_b2 ? kAlphabet[triple & 0x3FU] : '=');
+    }
+
+    return out;
+}
+
+inline std::string base64_encode(const std::string &bytes)
+{
+    return base64_encode(bytes.data(), bytes.size());
+}
+
+inline int base64_decode_value(unsigned char ch)
+{
+    if (ch >= 'A' && ch <= 'Z')
+        return static_cast<int>(ch - 'A');
+    if (ch >= 'a' && ch <= 'z')
+        return static_cast<int>(ch - 'a' + 26);
+    if (ch >= '0' && ch <= '9')
+        return static_cast<int>(ch - '0' + 52);
+    if (ch == '+')
+        return 62;
+    if (ch == '/')
+        return 63;
+    return -1;
+}
+
+inline bool base64_decode(const std::string &encoded, std::string &out)
+{
+    out.clear();
+
+    std::string clean;
+    clean.reserve(encoded.size());
+    for (const char ch : encoded)
+    {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
+            continue;
+        clean.push_back(ch);
+    }
+
+    if (clean.empty())
+        return true;
+
+    if ((clean.size() % 4) != 0)
+        return false;
+
+    out.reserve((clean.size() / 4) * 3);
+    for (std::size_t i = 0; i < clean.size(); i += 4)
+    {
+        const unsigned char c0 = static_cast<unsigned char>(clean[i]);
+        const unsigned char c1 = static_cast<unsigned char>(clean[i + 1]);
+        const unsigned char c2 = static_cast<unsigned char>(clean[i + 2]);
+        const unsigned char c3 = static_cast<unsigned char>(clean[i + 3]);
+
+        const int v0 = base64_decode_value(c0);
+        const int v1 = base64_decode_value(c1);
+        if (v0 < 0 || v1 < 0)
+            return false;
+
+        const bool last_quantum = (i + 4) == clean.size();
+        const bool p2 = (c2 == '=');
+        const bool p3 = (c3 == '=');
+
+        if ((p2 || p3) && !last_quantum)
+            return false;
+        if (p2 && !p3)
+            return false;
+
+        const int v2 = p2 ? 0 : base64_decode_value(c2);
+        const int v3 = p3 ? 0 : base64_decode_value(c3);
+        if (v2 < 0 || v3 < 0)
+            return false;
+
+        const unsigned int triple =
+            (static_cast<unsigned int>(v0) << 18) |
+            (static_cast<unsigned int>(v1) << 12) |
+            (static_cast<unsigned int>(v2) << 6) |
+            static_cast<unsigned int>(v3);
+
+        out.push_back(static_cast<char>((triple >> 16) & 0xFFU));
+        if (!p2)
+            out.push_back(static_cast<char>((triple >> 8) & 0xFFU));
+        if (!p3)
+            out.push_back(static_cast<char>(triple & 0xFFU));
+    }
+
+    return true;
+}
+
+inline bool parse_data_uri(const std::string &uri,
+                           std::string &mime_type,
+                           std::string &base64_data)
+{
+    mime_type.clear();
+    base64_data.clear();
+
+    if (uri.size() < 12)
+        return false;
+    if (to_lower_ascii(uri.substr(0, 5)) != "data:")
+        return false;
+
+    const auto comma = uri.find(',', 5);
+    if (comma == std::string::npos)
+        return false;
+
+    const std::string header = uri.substr(5, comma - 5);
+    const std::string lower_header = to_lower_ascii(header);
+    constexpr const char *kBase64Suffix = ";base64";
+    if (lower_header.size() < 7 ||
+        lower_header.compare(lower_header.size() - 7, 7, kBase64Suffix) != 0)
+    {
+        return false;
+    }
+
+    const std::string meta = header.substr(0, header.size() - 7);
+    const auto semi = meta.find(';');
+    mime_type = semi == std::string::npos ? meta : meta.substr(0, semi);
+    if (mime_type.empty())
+        return false;
+
+    base64_data = uri.substr(comma + 1);
+    return !base64_data.empty();
+}
+
+inline std::string strip_url_query_and_fragment(const std::string &path)
+{
+    const auto end = path.find_first_of("?#");
+    return end == std::string::npos ? path : path.substr(0, end);
+}
+
+inline std::string path_basename(const std::string &path)
+{
+    const std::string clean = strip_url_query_and_fragment(path);
+    const auto pos = clean.find_last_of("/\\");
+    return pos == std::string::npos ? clean : clean.substr(pos + 1);
+}
+
+inline std::string infer_mime_type_from_path(const std::string &path)
+{
+    const std::string name = path_basename(path);
+    const auto dot = name.rfind('.');
+    if (dot == std::string::npos || dot + 1 >= name.size())
+        return {};
+
+    const std::string ext = to_lower_ascii(name.substr(dot));
+    if (ext == ".png")
+        return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg")
+        return "image/jpeg";
+    if (ext == ".gif")
+        return "image/gif";
+    if (ext == ".webp")
+        return "image/webp";
+    if (ext == ".pdf")
+        return "application/pdf";
+    if (ext == ".wav")
+        return "audio/wav";
+    if (ext == ".mp3")
+        return "audio/mpeg";
+    if (ext == ".ogg")
+        return "audio/ogg";
+    if (ext == ".flac")
+        return "audio/flac";
+    if (ext == ".webm")
+        return "audio/webm";
+    if (ext == ".txt")
+        return "text/plain";
+    if (ext == ".csv")
+        return "text/csv";
+    if (ext == ".json")
+        return "application/json";
+    if (ext == ".html" || ext == ".htm")
+        return "text/html";
+    if (ext == ".md" || ext == ".markdown")
+        return "text/markdown";
+    return {};
+}
+
+inline std::string normalize_mime_type(const std::string &mime)
+{
+    const auto semi = mime.find(';');
+    std::string base = semi == std::string::npos ? mime : mime.substr(0, semi);
+    while (!base.empty() && std::isspace(static_cast<unsigned char>(base.front())))
+        base.erase(base.begin());
+    while (!base.empty() && std::isspace(static_cast<unsigned char>(base.back())))
+        base.pop_back();
+    return to_lower_ascii(base);
+}
+
+inline std::string mime_to_bedrock_image_format(const std::string &mime)
+{
+    const std::string clean = normalize_mime_type(mime);
+    if (clean == "image/png")
+        return "png";
+    if (clean == "image/jpeg" || clean == "image/jpg")
+        return "jpeg";
+    if (clean == "image/gif")
+        return "gif";
+    if (clean == "image/webp")
+        return "webp";
+    return {};
+}
+
+inline std::string mime_to_bedrock_doc_format(const std::string &mime)
+{
+    const std::string clean = normalize_mime_type(mime);
+    if (clean == "application/pdf")
+        return "pdf";
+    if (clean == "text/csv")
+        return "csv";
+    if (clean == "text/plain")
+        return "txt";
+    if (clean == "text/html")
+        return "html";
+    if (clean == "text/markdown")
+        return "md";
+    if (clean == "application/msword")
+        return "doc";
+    if (clean == "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        return "docx";
+    if (clean == "application/vnd.ms-excel")
+        return "xls";
+    if (clean == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        return "xlsx";
+    return {};
+}
+
+/// Bedrock document names only permit `[A-Za-z0-9 ()\[\]-]` with no consecutive spaces.
+inline std::string sanitize_bedrock_doc_name(const std::string &filename)
+{
+    std::string stem = path_basename(filename);
+    const auto dot = stem.rfind('.');
+    if (dot != std::string::npos && dot > 0)
+        stem.erase(dot);
+
+    std::string clean;
+    clean.reserve(stem.size());
+    bool last_space = true;
+    for (const char c : stem)
+    {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc))
+        {
+            clean.push_back(c);
+            last_space = false;
+        }
+        else if (c == '(' || c == ')' || c == '[' || c == ']' || c == '-')
+        {
+            clean.push_back(c);
+            last_space = false;
+        }
+        else if (c == '_' || c == '.')
+        {
+            clean.push_back('-');
+            last_space = false;
+        }
+        else if (std::isspace(uc) && !last_space)
+        {
+            clean.push_back(' ');
+            last_space = true;
+        }
+    }
+
+    if (clean.size() > 200)
+        clean.resize(200);
+    while (!clean.empty() && clean.back() == ' ')
+        clean.pop_back();
+
+    const bool has_alnum = std::any_of(
+        clean.begin(), clean.end(),
+        [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) != 0; });
+    if (clean.empty() || !has_alnum)
+        return "document";
+    return clean;
+}
+
+inline std::string mime_to_openai_audio_format(const std::string &mime)
+{
+    const std::string clean = normalize_mime_type(mime);
+    if (clean == "audio/wav" || clean == "audio/x-wav" || clean == "audio/wave")
+        return "wav";
+    if (clean == "audio/mpeg" || clean == "audio/mp3")
+        return "mp3";
+    return {};
+}
+
+} // namespace detail
+} // namespace agent_sdk
 
 // ---------------------------------------------------------------------------
 // agent_sdk/detail/json_utils.hpp
@@ -359,6 +1008,535 @@ inline IntT require_json_int(const nlohmann::json &object, const char *key)
 } // namespace agent_sdk
 
 // ---------------------------------------------------------------------------
+// agent_sdk/content.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MULTIMODAL
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+
+namespace agent_sdk
+{
+
+namespace detail
+{
+
+inline std::string read_binary_file(const std::string &path,
+                                    std::size_t max_bytes = 64ULL * 1024ULL * 1024ULL)
+{
+    if (path.empty())
+        throw std::invalid_argument("file path must not be empty");
+
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(st))
+        throw std::runtime_error("failed to open file: " + path);
+    if (!std::filesystem::is_regular_file(st))
+        throw std::runtime_error("path is not a regular file: " + path);
+
+    std::error_code size_ec;
+    const std::uintmax_t fs_size = std::filesystem::file_size(path, size_ec);
+    if (!size_ec && fs_size > static_cast<std::uintmax_t>(max_bytes))
+    {
+        throw std::runtime_error("file exceeds maximum supported size (" +
+                                 std::to_string(max_bytes) + " bytes): " + path);
+    }
+
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file)
+        throw std::runtime_error("failed to open file: " + path);
+
+    const std::ifstream::pos_type end_pos = file.tellg();
+    if (end_pos < 0)
+        throw std::runtime_error("failed to determine file size: " + path);
+
+    const std::uintmax_t raw_size =
+        static_cast<std::uintmax_t>(static_cast<std::streamoff>(end_pos));
+    if (raw_size > static_cast<std::uintmax_t>(max_bytes) ||
+        raw_size > static_cast<std::uintmax_t>(std::numeric_limits<std::size_t>::max()) ||
+        raw_size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()))
+    {
+        throw std::runtime_error("file exceeds maximum supported size (" +
+                                 std::to_string(max_bytes) + " bytes): " + path);
+    }
+
+    const std::size_t size = static_cast<std::size_t>(raw_size);
+    std::string contents(size, '\0');
+    file.seekg(0, std::ios::beg);
+    if (size > 0 && !file.read(&contents[0], static_cast<std::streamsize>(size)))
+        throw std::runtime_error("failed to read file: " + path);
+
+    return contents;
+}
+
+} // namespace detail
+
+/// Kind of multimodal payload carried in a `ContentPart`.
+enum class ContentPartType
+{
+    Text = 0,
+    ImageBytes,
+    ImageUrl,
+    AudioBytes,
+    DocumentBytes,
+    DocumentUrl,
+    FileUri
+};
+
+/// A single text, image, audio, or document part inside a multimodal message.
+struct ContentPart
+{
+    ContentPartType type = ContentPartType::Text;
+    std::string text;
+    std::string mime_type;
+    std::string data_base64;
+    std::string url;
+    std::string filename;
+    std::string detail;
+
+    static ContentPart make_text(std::string value)
+    {
+        ContentPart part;
+        part.type = ContentPartType::Text;
+        part.text = std::move(value);
+        return part;
+    }
+
+    static ContentPart image_bytes(const std::string &raw_bytes,
+                                   std::string mime,
+                                   std::string image_detail = {})
+    {
+        return image_base64(detail::base64_encode(raw_bytes), std::move(mime),
+                            std::move(image_detail));
+    }
+
+    static ContentPart image_base64(std::string base64_data,
+                                    std::string mime,
+                                    std::string image_detail = {})
+    {
+        if (mime.empty())
+            throw std::invalid_argument("image_base64 requires a non-empty mime_type");
+        if (base64_data.empty())
+            throw std::invalid_argument("image_base64 requires non-empty data");
+
+        ContentPart part;
+        part.type = ContentPartType::ImageBytes;
+        part.mime_type = std::move(mime);
+        part.data_base64 = std::move(base64_data);
+        part.detail = std::move(image_detail);
+        return part;
+    }
+
+    static ContentPart image_file(const std::string &path,
+                                  std::string mime = {},
+                                  std::string image_detail = {})
+    {
+        if (mime.empty())
+            mime = detail::infer_mime_type_from_path(path);
+        if (mime.empty())
+            throw std::invalid_argument("could not infer image MIME type from path: " + path);
+
+        return image_bytes(detail::read_binary_file(path), std::move(mime),
+                           std::move(image_detail));
+    }
+
+    static ContentPart image_url(std::string target_url, std::string image_detail = {})
+    {
+        if (target_url.empty())
+            throw std::invalid_argument("image_url requires a non-empty URL");
+
+        ContentPart part;
+        part.type = ContentPartType::ImageUrl;
+        part.url = std::move(target_url);
+        part.detail = std::move(image_detail);
+        return part;
+    }
+
+    static ContentPart audio_bytes(const std::string &raw_bytes, std::string mime)
+    {
+        return audio_base64(detail::base64_encode(raw_bytes), std::move(mime));
+    }
+
+    static ContentPart audio_base64(std::string base64_data, std::string mime)
+    {
+        if (mime.empty())
+            throw std::invalid_argument("audio_base64 requires a non-empty mime_type");
+        if (base64_data.empty())
+            throw std::invalid_argument("audio_base64 requires non-empty data");
+
+        ContentPart part;
+        part.type = ContentPartType::AudioBytes;
+        part.mime_type = std::move(mime);
+        part.data_base64 = std::move(base64_data);
+        return part;
+    }
+
+    static ContentPart audio_file(const std::string &path, std::string mime = {})
+    {
+        if (mime.empty())
+            mime = detail::infer_mime_type_from_path(path);
+        if (mime.empty())
+            throw std::invalid_argument("could not infer audio MIME type from path: " + path);
+
+        return audio_bytes(detail::read_binary_file(path), std::move(mime));
+    }
+
+    static ContentPart document_bytes(const std::string &raw_bytes,
+                                      std::string mime,
+                                      std::string doc_filename = {})
+    {
+        return document_base64(detail::base64_encode(raw_bytes), std::move(mime),
+                               std::move(doc_filename));
+    }
+
+    static ContentPart document_base64(std::string base64_data,
+                                       std::string mime,
+                                       std::string doc_filename = {})
+    {
+        if (mime.empty())
+            throw std::invalid_argument("document_base64 requires a non-empty mime_type");
+        if (base64_data.empty())
+            throw std::invalid_argument("document_base64 requires non-empty data");
+
+        ContentPart part;
+        part.type = ContentPartType::DocumentBytes;
+        part.mime_type = std::move(mime);
+        part.data_base64 = std::move(base64_data);
+        part.filename = std::move(doc_filename);
+        return part;
+    }
+
+    static ContentPart document_url(std::string target_url,
+                                    std::string mime = "application/pdf",
+                                    std::string doc_filename = {})
+    {
+        if (target_url.empty())
+            throw std::invalid_argument("document_url requires a non-empty URL");
+
+        ContentPart part;
+        part.type = ContentPartType::DocumentUrl;
+        part.url = std::move(target_url);
+        part.mime_type = std::move(mime);
+        part.filename = std::move(doc_filename);
+        return part;
+    }
+
+    static ContentPart pdf_bytes(const std::string &raw_bytes,
+                                 std::string doc_filename = "document.pdf")
+    {
+        return document_bytes(raw_bytes, "application/pdf", std::move(doc_filename));
+    }
+
+    static ContentPart pdf_file(const std::string &path, std::string doc_filename = {})
+    {
+        if (doc_filename.empty())
+            doc_filename = detail::path_basename(path);
+        return pdf_bytes(detail::read_binary_file(path), std::move(doc_filename));
+    }
+
+    static ContentPart file_uri(std::string target_uri, std::string mime = {})
+    {
+        if (target_uri.empty())
+            throw std::invalid_argument("file_uri requires a non-empty URI");
+
+        ContentPart part;
+        part.type = ContentPartType::FileUri;
+        part.url = std::move(target_uri);
+        part.mime_type = std::move(mime);
+        return part;
+    }
+
+    bool is_text() const { return type == ContentPartType::Text; }
+
+    std::string describe_text() const
+    {
+        switch (type)
+        {
+        case ContentPartType::Text:
+            return text;
+        case ContentPartType::ImageBytes:
+            return "[image: " + (mime_type.empty() ? std::string("binary") : mime_type) + "]";
+        case ContentPartType::ImageUrl:
+            return "[image_url: " + url + "]";
+        case ContentPartType::AudioBytes:
+            return "[audio: " + (mime_type.empty() ? std::string("binary") : mime_type) + "]";
+        case ContentPartType::DocumentBytes:
+            return "[document: " + (!filename.empty() ? filename : mime_type) + "]";
+        case ContentPartType::DocumentUrl:
+            return "[document_url: " + url + "]";
+        case ContentPartType::FileUri:
+            return "[file_uri: " + url + "]";
+        }
+        return {};
+    }
+
+    nlohmann::json to_json() const
+    {
+        switch (type)
+        {
+        case ContentPartType::Text:
+            return {{"type", "text"}, {"text", text}};
+        case ContentPartType::ImageBytes:
+        {
+            nlohmann::json out = {
+                {"type", "image"},
+                {"mime_type", mime_type},
+                {"data", data_base64}};
+            if (!detail.empty())
+                out["detail"] = detail;
+            return out;
+        }
+        case ContentPartType::ImageUrl:
+        {
+            nlohmann::json out = {{"type", "image_url"}, {"url", url}};
+            if (!detail.empty())
+                out["detail"] = detail;
+            return out;
+        }
+        case ContentPartType::AudioBytes:
+            return {{"type", "audio"}, {"mime_type", mime_type}, {"data", data_base64}};
+        case ContentPartType::DocumentBytes:
+        {
+            nlohmann::json out = {
+                {"type", "document"},
+                {"mime_type", mime_type},
+                {"data", data_base64}};
+            if (!filename.empty())
+                out["filename"] = filename;
+            return out;
+        }
+        case ContentPartType::DocumentUrl:
+        {
+            nlohmann::json out = {
+                {"type", "document_url"},
+                {"url", url}};
+            if (!mime_type.empty())
+                out["mime_type"] = mime_type;
+            if (!filename.empty())
+                out["filename"] = filename;
+            return out;
+        }
+        case ContentPartType::FileUri:
+        {
+            nlohmann::json out = {{"type", "file_uri"}, {"uri", url}};
+            if (!mime_type.empty())
+                out["mime_type"] = mime_type;
+            return out;
+        }
+        }
+        return {{"type", "text"}, {"text", text}};
+    }
+
+    static bool from_json(const nlohmann::json &value, ContentPart &out)
+    {
+        if (!value.is_object())
+            return false;
+
+        out = ContentPart{};
+        const std::string kind = detail::json_string_or(value, "type");
+        if (kind == "text" || kind == "input_text")
+        {
+            out.type = ContentPartType::Text;
+            out.text = detail::json_string_or(value, "text");
+            return true;
+        }
+
+        if (kind == "image")
+        {
+            const std::string data = detail::json_string_or(value, "data");
+            const std::string mime = detail::json_string_or(value, "mime_type");
+            if (data.empty() || mime.empty())
+                return false;
+            out.type = ContentPartType::ImageBytes;
+            out.data_base64 = data;
+            out.mime_type = mime;
+            out.detail = detail::json_string_or(value, "detail");
+            return true;
+        }
+
+        if (kind == "image_url")
+        {
+            std::string target_url = detail::json_string_or(value, "url");
+            std::string img_detail = detail::json_string_or(value, "detail");
+            if (target_url.empty() && value.contains("image_url"))
+            {
+                if (value["image_url"].is_string())
+                {
+                    target_url = value["image_url"].get<std::string>();
+                }
+                else if (value["image_url"].is_object())
+                {
+                    target_url = detail::json_string_or(value["image_url"], "url");
+                    if (img_detail.empty())
+                        img_detail = detail::json_string_or(value["image_url"], "detail");
+                }
+            }
+            if (target_url.empty())
+                return false;
+
+            std::string data_mime;
+            std::string data_b64;
+            if (detail::parse_data_uri(target_url, data_mime, data_b64))
+            {
+                out.type = ContentPartType::ImageBytes;
+                out.mime_type = std::move(data_mime);
+                out.data_base64 = std::move(data_b64);
+                out.detail = std::move(img_detail);
+                return true;
+            }
+
+            out.type = ContentPartType::ImageUrl;
+            out.url = std::move(target_url);
+            out.detail = std::move(img_detail);
+            return true;
+        }
+
+        if (kind == "audio")
+        {
+            const std::string data = detail::json_string_or(value, "data");
+            const std::string mime = detail::json_string_or(value, "mime_type");
+            if (data.empty() || mime.empty())
+                return false;
+            out.type = ContentPartType::AudioBytes;
+            out.data_base64 = data;
+            out.mime_type = mime;
+            return true;
+        }
+
+        if (kind == "document")
+        {
+            const std::string data = detail::json_string_or(value, "data");
+            const std::string mime = detail::json_string_or(value, "mime_type");
+            if (data.empty() || mime.empty())
+                return false;
+            out.type = ContentPartType::DocumentBytes;
+            out.data_base64 = data;
+            out.mime_type = mime;
+            out.filename = detail::json_string_or(value, "filename");
+            return true;
+        }
+
+        if (kind == "document_url")
+        {
+            const std::string target_url = detail::json_string_or(value, "url");
+            if (target_url.empty())
+                return false;
+            out.type = ContentPartType::DocumentUrl;
+            out.url = target_url;
+            out.mime_type = detail::json_string_or(value, "mime_type", "application/pdf");
+            out.filename = detail::json_string_or(value, "filename");
+            return true;
+        }
+
+        if (kind == "file_uri")
+        {
+            const std::string uri = detail::json_string_or(value, "uri",
+                                                           detail::json_string_or(value, "url"));
+            if (uri.empty())
+                return false;
+            out.type = ContentPartType::FileUri;
+            out.url = uri;
+            out.mime_type = detail::json_string_or(value, "mime_type");
+            return true;
+        }
+
+        return false;
+    }
+};
+
+inline nlohmann::json content_parts_to_json(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json result = nlohmann::json::array();
+    for (const auto &part : parts)
+        result.push_back(part.to_json());
+    return result;
+}
+
+inline std::vector<ContentPart> content_parts_from_json(const nlohmann::json &value)
+{
+    std::vector<ContentPart> parts;
+    if (!value.is_array())
+        return parts;
+
+    for (const auto &item : value)
+    {
+        ContentPart parsed;
+        if (ContentPart::from_json(item, parsed))
+            parts.push_back(std::move(parsed));
+    }
+    return parts;
+}
+
+inline bool has_non_text_parts(const nlohmann::json &content_array)
+{
+    if (!content_array.is_array())
+        return false;
+    for (const auto &item : content_array)
+    {
+        ContentPart parsed;
+        if (ContentPart::from_json(item, parsed) && !parsed.is_text())
+            return true;
+    }
+    return false;
+}
+
+inline nlohmann::json make_multimodal_tool_result(
+    const std::vector<ContentPart> &parts,
+    bool ok = true,
+    nlohmann::json metadata = nlohmann::json::object())
+{
+    nlohmann::json out = metadata.is_object() ? std::move(metadata) : nlohmann::json::object();
+    out["ok"] = ok;
+
+    std::string part_text;
+    for (const auto &part : parts)
+    {
+        if (!part.is_text() || part.text.empty())
+            continue;
+        if (!part_text.empty())
+            part_text.push_back('\n');
+        part_text += part.text;
+    }
+
+    if (!out.contains("text"))
+    {
+        out["text"] = !part_text.empty()
+                          ? std::move(part_text)
+                          : (!parts.empty() ? std::string("[multimodal tool output]") : std::string{});
+    }
+    else if (out["text"].is_string())
+    {
+        std::string existing = out["text"].get<std::string>();
+        if (existing.empty())
+        {
+            out["text"] = !part_text.empty()
+                              ? std::move(part_text)
+                              : (!parts.empty() ? std::string("[multimodal tool output]") : std::string{});
+        }
+        else if (!part_text.empty() && existing != part_text)
+        {
+            out["text"] = existing + "\n" + part_text;
+        }
+    }
+
+    out["_agent_sdk_content"] = content_parts_to_json(parts);
+    return out;
+}
+
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_MULTIMODAL
+
+// ---------------------------------------------------------------------------
 // agent_sdk/detail/redaction.hpp
 // ---------------------------------------------------------------------------
 #include <algorithm>
@@ -369,6 +1547,7 @@ inline IntT require_json_int(const nlohmann::json &object, const char *key)
 #include <set>
 #include <string>
 #include <vector>
+
 
 namespace agent_sdk
 {
@@ -474,15 +1653,26 @@ inline void register_secret(const std::string &secret)
     SecretRegistry::instance().add(secret);
 }
 
+inline bool is_sensitive_header_name(const std::string &header_name)
+{
+    const std::string key = to_lower_ascii(header_name);
+    if (key == "authorization" || key == "proxy-authorization" ||
+        key == "cookie" || key == "set-cookie" ||
+        key == "x-api-key" || key == "x-goog-api-key" ||
+        key == "x-amz-security-token" || key == "api-key" ||
+        key == "api_key")
+    {
+        return true;
+    }
+    return key.find("token") != std::string::npos ||
+           key.find("secret") != std::string::npos ||
+           key.find("key") != std::string::npos ||
+           key.find("auth") != std::string::npos ||
+           key.find("password") != std::string::npos;
+}
+
 inline void register_header_secrets(const std::map<std::string, std::string> &headers)
 {
-    auto to_lower = [](std::string text)
-    {
-        for (char &c : text)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return text;
-    };
-
     auto trim = [](const std::string &text) -> std::string
     {
         std::size_t begin = 0;
@@ -496,13 +1686,9 @@ inline void register_header_secrets(const std::map<std::string, std::string> &he
 
     for (const auto &entry : headers)
     {
-        const std::string key = to_lower(entry.first);
-        if (key != "authorization" && key != "x-api-key" &&
-            key != "x-goog-api-key" && key != "x-amz-security-token" &&
-            key != "api-key" && key != "api_key")
-        {
+        const std::string key = to_lower_ascii(entry.first);
+        if (!is_sensitive_header_name(key))
             continue;
-        }
 
         const std::string value = trim(entry.second);
         if (value.empty())
@@ -512,7 +1698,7 @@ inline void register_header_secrets(const std::map<std::string, std::string> &he
         while (pos < value.size() && !std::isspace(static_cast<unsigned char>(value[pos])))
             ++pos;
         const std::string scheme =
-            pos < value.size() ? to_lower(value.substr(0, pos)) : std::string{};
+            pos < value.size() ? to_lower_ascii(value.substr(0, pos)) : std::string{};
         if (key == "authorization" && scheme == "aws4-hmac-sha256")
             continue;
 
@@ -1401,6 +2587,974 @@ inline void logf(LogLevel level, const char *format, Args &&...args)
 } // namespace agent_sdk
 
 // ---------------------------------------------------------------------------
+// agent_sdk/mcp/protocol.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MCP
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+namespace mcp
+{
+
+inline constexpr const char *kMcpProtocolVersion = "2025-06-18";
+inline constexpr const char *kMcpLegacyProtocolVersion = "2024-11-05";
+
+inline constexpr int kRpcParseError = -32700;
+inline constexpr int kRpcInvalidRequest = -32600;
+inline constexpr int kRpcMethodNotFound = -32601;
+inline constexpr int kRpcInvalidParams = -32602;
+inline constexpr int kRpcInternalError = -32603;
+
+struct McpImplementation
+{
+    std::string name = "agent-sdk-cpp";
+    std::string version = "1.0.0";
+
+    nlohmann::json to_json() const
+    {
+        return {{"name", name}, {"version", version}};
+    }
+
+    static McpImplementation from_json(const nlohmann::json &value)
+    {
+        McpImplementation impl;
+        impl.name = detail::json_string_or(value, "name");
+        impl.version = detail::json_string_or(value, "version");
+        return impl;
+    }
+};
+
+struct McpServerCapabilities
+{
+    bool tools = false;
+    bool tools_list_changed = false;
+    bool resources = false;
+    bool resources_subscribe = false;
+    bool resources_list_changed = false;
+    bool prompts = false;
+    bool prompts_list_changed = false;
+    nlohmann::json raw = nlohmann::json::object();
+
+    static McpServerCapabilities from_json(const nlohmann::json &value)
+    {
+        McpServerCapabilities caps;
+        if (!value.is_object())
+            return caps;
+        caps.raw = value;
+
+        if (value.contains("tools") && value["tools"].is_object())
+        {
+            caps.tools = true;
+            caps.tools_list_changed =
+                detail::json_bool_or(value["tools"], "listChanged", false);
+        }
+        if (value.contains("resources") && value["resources"].is_object())
+        {
+            caps.resources = true;
+            caps.resources_subscribe =
+                detail::json_bool_or(value["resources"], "subscribe", false);
+            caps.resources_list_changed =
+                detail::json_bool_or(value["resources"], "listChanged", false);
+        }
+        if (value.contains("prompts") && value["prompts"].is_object())
+        {
+            caps.prompts = true;
+            caps.prompts_list_changed =
+                detail::json_bool_or(value["prompts"], "listChanged", false);
+        }
+        return caps;
+    }
+};
+
+struct McpInitializeResult
+{
+    std::string protocol_version;
+    McpServerCapabilities capabilities;
+    McpImplementation server_info;
+    std::string instructions;
+
+    static McpInitializeResult from_json(const nlohmann::json &value)
+    {
+        McpInitializeResult out;
+        out.protocol_version = detail::json_string_or(value, "protocolVersion");
+        if (value.is_object() && value.contains("capabilities"))
+            out.capabilities = McpServerCapabilities::from_json(value["capabilities"]);
+        if (value.is_object() && value.contains("serverInfo"))
+            out.server_info = McpImplementation::from_json(value["serverInfo"]);
+        out.instructions = detail::json_string_or(value, "instructions");
+        return out;
+    }
+};
+
+struct McpToolInfo
+{
+    std::string name;
+    std::string description;
+    nlohmann::json input_schema = {{"type", "object"}, {"properties", nlohmann::json::object()}};
+    nlohmann::json annotations = nlohmann::json::object();
+
+    nlohmann::json to_json() const
+    {
+        nlohmann::json out = {
+            {"name", name},
+            {"description", description},
+            {"inputSchema", input_schema.is_object()
+                                ? input_schema
+                                : nlohmann::json{{"type", "object"}}}};
+        if (annotations.is_object() && !annotations.empty())
+            out["annotations"] = annotations;
+        return out;
+    }
+
+    static McpToolInfo from_json(const nlohmann::json &value)
+    {
+        McpToolInfo tool;
+        tool.name = detail::json_string_or(value, "name");
+        tool.description = detail::json_string_or(value, "description");
+        if (value.is_object() && value.contains("inputSchema") &&
+            value["inputSchema"].is_object())
+        {
+            tool.input_schema = value["inputSchema"];
+        }
+        if (value.is_object() && value.contains("annotations") &&
+            value["annotations"].is_object())
+        {
+            tool.annotations = value["annotations"];
+        }
+        return tool;
+    }
+};
+
+struct McpContentBlock
+{
+    std::string type = "text";
+    std::string text;
+    std::string data;
+    std::string mime_type;
+    std::string uri;
+    nlohmann::json resource = nlohmann::json::object();
+
+    static McpContentBlock make_text(std::string value)
+    {
+        McpContentBlock block;
+        block.type = "text";
+        block.text = std::move(value);
+        return block;
+    }
+
+    static McpContentBlock make_image(std::string base64_data, std::string mime)
+    {
+        McpContentBlock block;
+        block.type = "image";
+        block.data = std::move(base64_data);
+        block.mime_type = std::move(mime);
+        return block;
+    }
+
+    static McpContentBlock make_audio(std::string base64_data, std::string mime)
+    {
+        McpContentBlock block;
+        block.type = "audio";
+        block.data = std::move(base64_data);
+        block.mime_type = std::move(mime);
+        return block;
+    }
+
+    nlohmann::json to_json() const
+    {
+        if (type == "text")
+            return {{"type", "text"}, {"text", text}};
+        if (type == "image" || type == "audio")
+            return {{"type", type}, {"data", data}, {"mimeType", mime_type}};
+        if (type == "resource_link")
+        {
+            nlohmann::json out = {
+                {"type", "resource_link"},
+                {"uri", uri},
+                {"name", text.empty() ? uri : text}};
+            if (!mime_type.empty())
+                out["mimeType"] = mime_type;
+            return out;
+        }
+        if (type == "resource")
+        {
+            return {{"type", "resource"},
+                    {"resource", resource.is_object() ? resource : nlohmann::json::object()}};
+        }
+        return {{"type", type}, {"text", text}};
+    }
+
+    static McpContentBlock from_json(const nlohmann::json &value)
+    {
+        McpContentBlock block;
+        if (!value.is_object())
+            return block;
+        block.type = detail::json_string_or(value, "type", "text");
+        block.text = detail::json_string_or(
+            value, "text", detail::json_string_or(value, "name"));
+        block.data = detail::json_string_or(value, "data");
+        block.mime_type = detail::json_string_or(
+            value, "mimeType", detail::json_string_or(value, "mime_type"));
+        block.uri = detail::json_string_or(value, "uri");
+        if (value.contains("resource") && value["resource"].is_object())
+            block.resource = value["resource"];
+        return block;
+    }
+
+#if AGENT_SDK_HAS_MULTIMODAL
+    std::optional<ContentPart> to_content_part() const
+    {
+        if (type == "text")
+            return ContentPart::make_text(text);
+        if (type == "image" && !data.empty() && !mime_type.empty())
+            return ContentPart::image_base64(data, mime_type);
+        if (type == "audio" && !data.empty() && !mime_type.empty())
+            return ContentPart::audio_base64(data, mime_type);
+        if (type == "resource_link" && !uri.empty())
+            return ContentPart::file_uri(uri, mime_type);
+        if (type == "resource" && resource.is_object())
+        {
+            if (resource.contains("text") && resource["text"].is_string())
+                return ContentPart::make_text(resource["text"].get<std::string>());
+            const std::string res_blob = detail::json_string_or(resource, "blob");
+            const std::string res_mime = detail::json_string_or(resource, "mimeType");
+            const std::string res_uri = detail::json_string_or(resource, "uri");
+            if (!res_blob.empty() && !res_mime.empty())
+            {
+                if (res_mime.rfind("image/", 0) == 0)
+                    return ContentPart::image_base64(res_blob, res_mime);
+                if (res_mime.rfind("audio/", 0) == 0)
+                    return ContentPart::audio_base64(res_blob, res_mime);
+                return ContentPart::document_base64(
+                    res_blob, res_mime, detail::path_basename(res_uri));
+            }
+            if (!res_uri.empty())
+                return ContentPart::file_uri(res_uri, res_mime);
+        }
+        return std::nullopt;
+    }
+
+    static McpContentBlock from_content_part(const ContentPart &part)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            return make_text(part.text);
+        case ContentPartType::ImageBytes:
+            return make_image(part.data_base64, part.mime_type);
+        case ContentPartType::AudioBytes:
+            return make_audio(part.data_base64, part.mime_type);
+        case ContentPartType::DocumentBytes:
+        {
+            McpContentBlock block;
+            block.type = "resource";
+            block.resource = {
+                {"uri", part.filename.empty() ? "urn:document" : ("file:///" + part.filename)},
+                {"mimeType", part.mime_type},
+                {"blob", part.data_base64}};
+            return block;
+        }
+        case ContentPartType::ImageUrl:
+        case ContentPartType::DocumentUrl:
+        case ContentPartType::FileUri:
+        {
+            McpContentBlock block;
+            block.type = "resource_link";
+            block.uri = part.url;
+            block.mime_type = part.mime_type;
+            block.text = part.filename;
+            return block;
+        }
+        }
+        return make_text(part.describe_text());
+    }
+#endif
+};
+
+struct McpToolResult
+{
+    std::vector<McpContentBlock> content;
+    bool is_error = false;
+    nlohmann::json structured_content = nlohmann::json::object();
+
+    std::string text_summary() const
+    {
+        std::string out;
+        for (const auto &block : content)
+        {
+            std::string piece;
+            if (block.type == "text")
+                piece = block.text;
+            else if (block.type == "resource" && block.resource.is_object())
+                piece = detail::json_string_or(block.resource, "text");
+
+            if (piece.empty())
+                continue;
+            if (!out.empty())
+                out.push_back('\n');
+            out += piece;
+        }
+        if (out.empty() && structured_content.is_object() && !structured_content.empty())
+            out = detail::safe_json_dump(structured_content);
+        return out;
+    }
+
+    nlohmann::json to_json() const
+    {
+        nlohmann::json blocks = nlohmann::json::array();
+        for (const auto &block : content)
+            blocks.push_back(block.to_json());
+        nlohmann::json out = {
+            {"content", std::move(blocks)},
+            {"isError", is_error}};
+        if (structured_content.is_object() && !structured_content.empty())
+            out["structuredContent"] = structured_content;
+        return out;
+    }
+
+    static McpToolResult from_json(const nlohmann::json &value)
+    {
+        McpToolResult result;
+        if (!value.is_object())
+            return result;
+        result.is_error = detail::json_bool_or(value, "isError", false);
+        if (value.contains("content") && value["content"].is_array())
+        {
+            for (const auto &item : value["content"])
+                result.content.push_back(McpContentBlock::from_json(item));
+        }
+        if (value.contains("structuredContent") && value["structuredContent"].is_object())
+            result.structured_content = value["structuredContent"];
+        return result;
+    }
+};
+
+struct McpResource
+{
+    std::string uri;
+    std::string name;
+    std::string description;
+    std::string mime_type;
+
+    nlohmann::json to_json() const
+    {
+        nlohmann::json out = {{"uri", uri}, {"name", name}};
+        if (!description.empty())
+            out["description"] = description;
+        if (!mime_type.empty())
+            out["mimeType"] = mime_type;
+        return out;
+    }
+
+    static McpResource from_json(const nlohmann::json &value)
+    {
+        McpResource res;
+        res.uri = detail::json_string_or(value, "uri");
+        res.name = detail::json_string_or(value, "name");
+        res.description = detail::json_string_or(value, "description");
+        res.mime_type = detail::json_string_or(value, "mimeType");
+        return res;
+    }
+};
+
+struct McpResourceTemplate
+{
+    std::string uri_template;
+    std::string name;
+    std::string description;
+    std::string mime_type;
+
+    nlohmann::json to_json() const
+    {
+        nlohmann::json out = {{"uriTemplate", uri_template}, {"name", name}};
+        if (!description.empty())
+            out["description"] = description;
+        if (!mime_type.empty())
+            out["mimeType"] = mime_type;
+        return out;
+    }
+
+    static McpResourceTemplate from_json(const nlohmann::json &value)
+    {
+        McpResourceTemplate tpl;
+        tpl.uri_template = detail::json_string_or(value, "uriTemplate");
+        tpl.name = detail::json_string_or(value, "name");
+        tpl.description = detail::json_string_or(value, "description");
+        tpl.mime_type = detail::json_string_or(value, "mimeType");
+        return tpl;
+    }
+};
+
+struct McpResourceContents
+{
+    std::string uri;
+    std::string mime_type;
+    std::string text;
+    std::string blob;
+
+    nlohmann::json to_json() const
+    {
+        nlohmann::json out = {{"uri", uri}};
+        if (!mime_type.empty())
+            out["mimeType"] = mime_type;
+        if (!blob.empty())
+            out["blob"] = blob;
+        else
+            out["text"] = text;
+        return out;
+    }
+
+    static McpResourceContents from_json(const nlohmann::json &value)
+    {
+        McpResourceContents contents;
+        contents.uri = detail::json_string_or(value, "uri");
+        contents.mime_type = detail::json_string_or(value, "mimeType");
+        contents.text = detail::json_string_or(value, "text");
+        contents.blob = detail::json_string_or(value, "blob");
+        return contents;
+    }
+};
+
+struct McpPromptArgument
+{
+    std::string name;
+    std::string description;
+    bool required = false;
+
+    nlohmann::json to_json() const
+    {
+        nlohmann::json out = {{"name", name}, {"required", required}};
+        if (!description.empty())
+            out["description"] = description;
+        return out;
+    }
+
+    static McpPromptArgument from_json(const nlohmann::json &value)
+    {
+        McpPromptArgument arg;
+        arg.name = detail::json_string_or(value, "name");
+        arg.description = detail::json_string_or(value, "description");
+        arg.required = detail::json_bool_or(value, "required", false);
+        return arg;
+    }
+};
+
+struct McpPrompt
+{
+    std::string name;
+    std::string description;
+    std::vector<McpPromptArgument> arguments;
+
+    nlohmann::json to_json() const
+    {
+        nlohmann::json out = {{"name", name}};
+        if (!description.empty())
+            out["description"] = description;
+        if (!arguments.empty())
+        {
+            nlohmann::json args = nlohmann::json::array();
+            for (const auto &arg : arguments)
+                args.push_back(arg.to_json());
+            out["arguments"] = std::move(args);
+        }
+        return out;
+    }
+
+    static McpPrompt from_json(const nlohmann::json &value)
+    {
+        McpPrompt prompt;
+        prompt.name = detail::json_string_or(value, "name");
+        prompt.description = detail::json_string_or(value, "description");
+        if (value.is_object() && value.contains("arguments") && value["arguments"].is_array())
+        {
+            for (const auto &item : value["arguments"])
+                prompt.arguments.push_back(McpPromptArgument::from_json(item));
+        }
+        return prompt;
+    }
+};
+
+struct McpPromptMessage
+{
+    std::string role = "user";
+    McpContentBlock content;
+
+    nlohmann::json to_json() const
+    {
+        return {{"role", role}, {"content", content.to_json()}};
+    }
+
+    static McpPromptMessage from_json(const nlohmann::json &value)
+    {
+        McpPromptMessage msg;
+        msg.role = detail::json_string_or(value, "role", "user");
+        if (value.is_object() && value.contains("content"))
+            msg.content = McpContentBlock::from_json(value["content"]);
+        return msg;
+    }
+};
+
+struct McpPromptResult
+{
+    std::string description;
+    std::vector<McpPromptMessage> messages;
+
+    nlohmann::json to_json() const
+    {
+        nlohmann::json msgs = nlohmann::json::array();
+        for (const auto &msg : messages)
+            msgs.push_back(msg.to_json());
+        nlohmann::json out = {{"messages", std::move(msgs)}};
+        if (!description.empty())
+            out["description"] = description;
+        return out;
+    }
+
+    static McpPromptResult from_json(const nlohmann::json &value)
+    {
+        McpPromptResult result;
+        result.description = detail::json_string_or(value, "description");
+        if (value.is_object() && value.contains("messages") && value["messages"].is_array())
+        {
+            for (const auto &item : value["messages"])
+                result.messages.push_back(McpPromptMessage::from_json(item));
+        }
+        return result;
+    }
+};
+
+struct McpRpcError
+{
+    int code = 0;
+    std::string message;
+    nlohmann::json data = nullptr;
+};
+
+template <typename T>
+struct McpResult
+{
+    bool ok = false;
+    T value{};
+    McpRpcError error;
+
+    explicit operator bool() const { return ok; }
+};
+
+inline nlohmann::json make_rpc_request(const nlohmann::json &id,
+                                       const std::string &method,
+                                       const nlohmann::json &params = nullptr)
+{
+    nlohmann::json req = {
+        {"jsonrpc", "2.0"},
+        {"id", id},
+        {"method", method}};
+    if (!params.is_null())
+        req["params"] = params;
+    return req;
+}
+
+inline nlohmann::json make_rpc_notification(const std::string &method,
+                                            const nlohmann::json &params = nullptr)
+{
+    nlohmann::json note = {
+        {"jsonrpc", "2.0"},
+        {"method", method}};
+    if (!params.is_null())
+        note["params"] = params;
+    return note;
+}
+
+inline nlohmann::json make_rpc_response(const nlohmann::json &id,
+                                        const nlohmann::json &result)
+{
+    return {
+        {"jsonrpc", "2.0"},
+        {"id", id},
+        {"result", result}};
+}
+
+inline nlohmann::json make_rpc_error_response(const nlohmann::json &id,
+                                              int code,
+                                              const std::string &message,
+                                              const nlohmann::json &data = nullptr)
+{
+    nlohmann::json err = {{"code", code}, {"message", message}};
+    if (!data.is_null())
+        err["data"] = data;
+    return {
+        {"jsonrpc", "2.0"},
+        {"id", id},
+        {"error", std::move(err)}};
+}
+
+inline std::string rpc_id_key(const nlohmann::json &id)
+{
+    if (id.is_number_float())
+    {
+        const double value = id.get<double>();
+        if (std::isfinite(value) && std::trunc(value) == value &&
+            value >= -9007199254740992.0 && value <= 9007199254740992.0)
+        {
+            return std::to_string(static_cast<std::int64_t>(value));
+        }
+    }
+    return detail::safe_json_dump(id);
+}
+
+inline bool rpc_id_matches(const nlohmann::json &lhs, const nlohmann::json &rhs)
+{
+    if (lhs.is_null() || rhs.is_null())
+        return false;
+    return lhs == rhs;
+}
+
+} // namespace mcp
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_MCP
+
+// ---------------------------------------------------------------------------
+// agent_sdk/detail/line_buffer.hpp
+// ---------------------------------------------------------------------------
+#include <string>
+
+namespace agent_sdk
+{
+namespace detail
+{
+
+/**
+ * Re-entrant line splitter for streamed byte data.
+ *
+ * The buffer is a member, never thread-local, so independent streams on the
+ * same thread cannot corrupt one another. Every instance owns its state.
+ */
+class LineBuffer
+{
+public:
+    template <typename OnLine>
+    void feed(const char *data, std::size_t size, OnLine &&on_line)
+    {
+        if (data != nullptr && size > 0)
+        {
+            buffer_.append(data, size);
+        }
+
+        std::size_t start = 0;
+        for (;;)
+        {
+            const auto pos = buffer_.find('\n', start);
+            if (pos == std::string::npos)
+                break;
+
+            std::string line = buffer_.substr(start, pos - start);
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+
+            on_line(line);
+            start = pos + 1;
+        }
+
+        if (start > 0)
+        {
+            buffer_.erase(0, start);
+        }
+    }
+
+    template <typename OnLine>
+    void flush(OnLine &&on_line)
+    {
+        if (buffer_.empty())
+            return;
+
+        std::string line = std::move(buffer_);
+        buffer_.clear();
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (!line.empty())
+            on_line(line);
+    }
+
+    void clear() { buffer_.clear(); }
+    bool empty() const { return buffer_.empty(); }
+    const std::string &remainder() const { return buffer_; }
+
+private:
+    std::string buffer_;
+};
+
+} // namespace detail
+} // namespace agent_sdk
+
+// ---------------------------------------------------------------------------
+// agent_sdk/detail/sse.hpp
+// ---------------------------------------------------------------------------
+#include <functional>
+#include <string>
+
+
+namespace agent_sdk
+{
+namespace detail
+{
+
+/**
+ * Minimal Server-Sent Events decoder.
+ *
+ * Provider streams used by this SDK emit one JSON payload per `data:` line.
+ * Comment/keep-alive lines (`: ping`) are ignored. Bare JSON lines are
+ * accepted as a pragmatic fallback for compatible servers.
+ */
+class SseParser
+{
+public:
+    using Handler = std::function<void(const std::string &)>;
+
+    explicit SseParser(Handler handler) : handler_(std::move(handler)) {}
+
+    void feed(const char *data, std::size_t size)
+    {
+        lines_.feed(data, size, [this](const std::string &line) { on_line(line); });
+    }
+
+    void flush()
+    {
+        lines_.flush([this](const std::string &line) { on_line(line); });
+    }
+
+    void reset() { lines_.clear(); }
+
+private:
+    void on_line(const std::string &line)
+    {
+        if (line.empty() || line.front() == ':')
+            return;
+
+        if (line.rfind("data:", 0) == 0)
+        {
+            std::string payload = line.substr(5);
+            if (!payload.empty() && payload.front() == ' ')
+                payload.erase(payload.begin());
+            if (!payload.empty())
+                handler_(payload);
+            return;
+        }
+
+        if (!line.empty() && (line.front() == '{' || line.front() == '['))
+        {
+            handler_(line);
+        }
+    }
+
+    LineBuffer lines_;
+    Handler handler_;
+};
+
+/// Full Server-Sent Events payload preserving `event`, `data`, and `id` fields.
+struct SseEvent
+{
+    std::string event;
+    std::string data;
+    std::string id;
+};
+
+/**
+ * W3C Server-Sent Events parser used by MCP Streamable HTTP and legacy SSE.
+ *
+ * Events are dispatched on blank lines (and on `flush()` if a trailing event has
+ * accumulated `data:` lines). Multi-line `data:` fields are joined with `\n`.
+ */
+class SseEventParser
+{
+public:
+    using Handler = std::function<void(const SseEvent &)>;
+
+    explicit SseEventParser(Handler handler,
+                            std::size_t max_event_bytes = 32ULL * 1024ULL * 1024ULL)
+        : handler_(std::move(handler)), max_event_bytes_(max_event_bytes)
+    {
+    }
+
+    bool feed(const char *data, std::size_t size)
+    {
+        if (overflowed_)
+            return false;
+        if (data == nullptr || size == 0)
+            return true;
+
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            const char c = data[i];
+            if (c == '\r')
+            {
+                saw_cr_ = true;
+                if (!process_line(pending_line_))
+                    return false;
+                pending_line_.clear();
+                continue;
+            }
+            if (c == '\n')
+            {
+                if (saw_cr_)
+                {
+                    saw_cr_ = false;
+                    continue;
+                }
+                if (!process_line(pending_line_))
+                    return false;
+                pending_line_.clear();
+                continue;
+            }
+            saw_cr_ = false;
+            if (max_event_bytes_ > 0 && pending_line_.size() >= max_event_bytes_)
+            {
+                fail_overflow();
+                return false;
+            }
+            pending_line_.push_back(c);
+        }
+        return true;
+    }
+
+    void flush()
+    {
+        if (overflowed_)
+            return;
+        if (!pending_line_.empty())
+        {
+            const bool ok = process_line(pending_line_);
+            pending_line_.clear();
+            if (!ok)
+                return;
+        }
+        saw_cr_ = false;
+        dispatch();
+    }
+
+    void reset()
+    {
+        pending_line_.clear();
+        saw_cr_ = false;
+        current_ = SseEvent{};
+        has_data_ = false;
+        overflowed_ = false;
+    }
+
+    bool overflowed() const { return overflowed_; }
+
+private:
+    std::size_t current_event_bytes() const
+    {
+        return current_.event.size() + current_.data.size() + current_.id.size();
+    }
+
+    bool exceeds_limit(std::size_t existing, std::size_t add) const
+    {
+        return max_event_bytes_ > 0 &&
+               (existing > max_event_bytes_ || add > max_event_bytes_ - existing);
+    }
+
+    void fail_overflow()
+    {
+        overflowed_ = true;
+        pending_line_.clear();
+        current_ = SseEvent{};
+        has_data_ = false;
+    }
+
+    bool process_line(const std::string &line)
+    {
+        if (line.empty())
+        {
+            dispatch();
+            return true;
+        }
+        if (line.front() == ':')
+            return true;
+
+        const auto colon = line.find(':');
+        const std::string field = colon == std::string::npos ? line : line.substr(0, colon);
+        std::string value;
+        if (colon != std::string::npos)
+        {
+            value = line.substr(colon + 1);
+            if (!value.empty() && value.front() == ' ')
+                value.erase(value.begin());
+        }
+
+        if (field == "event")
+        {
+            const std::size_t other_bytes = current_.data.size() + current_.id.size();
+            if (exceeds_limit(other_bytes, value.size()))
+            {
+                fail_overflow();
+                return false;
+            }
+            current_.event = std::move(value);
+        }
+        else if (field == "data")
+        {
+            const std::size_t extra = value.size() + (has_data_ ? 1U : 0U);
+            if (exceeds_limit(current_event_bytes(), extra))
+            {
+                fail_overflow();
+                return false;
+            }
+            if (has_data_)
+                current_.data.push_back('\n');
+            current_.data += value;
+            has_data_ = true;
+        }
+        else if (field == "id" && value.find('\0') == std::string::npos)
+        {
+            const std::size_t other_bytes = current_.event.size() + current_.data.size();
+            if (exceeds_limit(other_bytes, value.size()))
+            {
+                fail_overflow();
+                return false;
+            }
+            current_.id = std::move(value);
+        }
+        return true;
+    }
+
+    void dispatch()
+    {
+        if (!has_data_)
+        {
+            current_.event.clear();
+            return;
+        }
+        if (handler_)
+            handler_(current_);
+        current_.event.clear();
+        current_.data.clear();
+        has_data_ = false;
+    }
+
+    Handler handler_;
+    std::size_t max_event_bytes_ = 32ULL * 1024ULL * 1024ULL;
+    std::string pending_line_;
+    bool saw_cr_ = false;
+    SseEvent current_;
+    bool has_data_ = false;
+    bool overflowed_ = false;
+};
+
+} // namespace detail
+} // namespace agent_sdk
+
+// ---------------------------------------------------------------------------
 // agent_sdk/options.hpp
 // ---------------------------------------------------------------------------
 #include <atomic>
@@ -1535,367 +3689,17 @@ struct RunOptions
 #endif
 
 // ---------------------------------------------------------------------------
-// agent_sdk/detail/line_buffer.hpp
-// ---------------------------------------------------------------------------
-#include <string>
-
-namespace agent_sdk
-{
-namespace detail
-{
-
-/**
- * Re-entrant line splitter for streamed byte data.
- *
- * The buffer is a member, never thread-local, so independent streams on the
- * same thread cannot corrupt one another. Every instance owns its state.
- */
-class LineBuffer
-{
-public:
-    template <typename OnLine>
-    void feed(const char *data, std::size_t size, OnLine &&on_line)
-    {
-        if (data != nullptr && size > 0)
-        {
-            buffer_.append(data, size);
-        }
-
-        std::size_t start = 0;
-        for (;;)
-        {
-            const auto pos = buffer_.find('\n', start);
-            if (pos == std::string::npos)
-                break;
-
-            std::string line = buffer_.substr(start, pos - start);
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-
-            on_line(line);
-            start = pos + 1;
-        }
-
-        if (start > 0)
-        {
-            buffer_.erase(0, start);
-        }
-    }
-
-    template <typename OnLine>
-    void flush(OnLine &&on_line)
-    {
-        if (buffer_.empty())
-            return;
-
-        std::string line = std::move(buffer_);
-        buffer_.clear();
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        if (!line.empty())
-            on_line(line);
-    }
-
-    void clear() { buffer_.clear(); }
-    bool empty() const { return buffer_.empty(); }
-    const std::string &remainder() const { return buffer_; }
-
-private:
-    std::string buffer_;
-};
-
-} // namespace detail
-} // namespace agent_sdk
-
-// ---------------------------------------------------------------------------
-// agent_sdk/detail/url.hpp
-// ---------------------------------------------------------------------------
-#include <cctype>
-#include <cstdlib>
-#include <iomanip>
-#include <sstream>
-#include <string>
-
-namespace agent_sdk
-{
-namespace detail
-{
-
-struct ParsedUrl
-{
-    std::string scheme;
-    std::string host;   ///< Host without IPv6 brackets.
-    std::string port;   ///< Numeric port as text.
-    std::string path;   ///< Path including the query string, never empty.
-    bool secure = false;
-    int port_number = 0;
-};
-
-inline std::string to_lower_ascii(std::string value)
-{
-    for (char &c : value)
-    {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return value;
-}
-
-inline bool parse_url(const std::string &url, ParsedUrl &out, std::string *error = nullptr)
-{
-    out = ParsedUrl{};
-
-    const auto scheme_end = url.find("://");
-    if (scheme_end == std::string::npos)
-    {
-        if (error)
-            *error = "URL is missing a scheme (expected http:// or https://)";
-        return false;
-    }
-
-    out.scheme = to_lower_ascii(url.substr(0, scheme_end));
-    if (out.scheme != "http" && out.scheme != "https")
-    {
-        if (error)
-            *error = "unsupported URL scheme '" + out.scheme + "' (expected http or https)";
-        return false;
-    }
-    out.secure = (out.scheme == "https");
-
-    const std::size_t authority_start = scheme_end + 3;
-    const std::size_t authority_end = url.find_first_of("/?#", authority_start);
-    std::string authority = url.substr(
-        authority_start,
-        authority_end == std::string::npos ? std::string::npos : authority_end - authority_start);
-
-    // Strip optional userinfo. Credentials in URLs are not supported for requests.
-    const auto at = authority.rfind('@');
-    if (at != std::string::npos)
-    {
-        authority = authority.substr(at + 1);
-    }
-
-    if (authority.empty())
-    {
-        if (error)
-            *error = "URL is missing a host";
-        return false;
-    }
-
-    if (authority.front() == '[')
-    {
-        const auto close = authority.find(']');
-        if (close == std::string::npos)
-        {
-            if (error)
-                *error = "malformed IPv6 host (missing ']')";
-            return false;
-        }
-        out.host = authority.substr(1, close - 1);
-        if (close + 1 < authority.size())
-        {
-            if (authority[close + 1] != ':')
-            {
-                if (error)
-                    *error = "malformed IPv6 host (expected ':' after ']')";
-                return false;
-            }
-            out.port = authority.substr(close + 2);
-        }
-    }
-    else
-    {
-        const auto colon = authority.rfind(':');
-        const auto first_colon = authority.find(':');
-        if (colon != first_colon)
-        {
-            if (error)
-                *error = "invalid host (multiple ':' without IPv6 brackets)";
-            return false;
-        }
-        if (colon != std::string::npos)
-        {
-            out.host = authority.substr(0, colon);
-            out.port = authority.substr(colon + 1);
-        }
-        else
-        {
-            out.host = authority;
-        }
-    }
-
-    if (out.host.empty())
-    {
-        if (error)
-            *error = "URL is missing a host";
-        return false;
-    }
-
-    if (out.port.empty())
-    {
-        out.port = out.secure ? "443" : "80";
-    }
-
-    for (const char c : out.port)
-    {
-        if (!std::isdigit(static_cast<unsigned char>(c)))
-        {
-            if (error)
-                *error = "invalid port '" + out.port + "'";
-            return false;
-        }
-    }
-
-    char *end_ptr = nullptr;
-    const long parsed_port = std::strtol(out.port.c_str(), &end_ptr, 10);
-    if (end_ptr == nullptr || *end_ptr != '\0' || parsed_port <= 0 || parsed_port > 65535)
-    {
-        if (error)
-            *error = "invalid port '" + out.port + "'";
-        return false;
-    }
-    out.port_number = static_cast<int>(parsed_port);
-
-    if (authority_end == std::string::npos)
-    {
-        out.path = "/";
-    }
-    else
-    {
-        out.path = url.substr(authority_end);
-        if (out.path.empty() || out.path.front() == '?' || out.path.front() == '#')
-        {
-            out.path = "/" + out.path;
-        }
-        const auto fragment = out.path.find('#');
-        if (fragment != std::string::npos)
-        {
-            out.path.erase(fragment);
-        }
-    }
-
-    return true;
-}
-
-inline std::string url_encode(const std::string &value)
-{
-    std::ostringstream escaped;
-    escaped.fill('0');
-    escaped << std::hex << std::uppercase;
-
-    for (const char c : value)
-    {
-        const unsigned char byte = static_cast<unsigned char>(c);
-        if (std::isalnum(byte) || c == '-' || c == '_' || c == '.' || c == '~')
-        {
-            escaped << c;
-            continue;
-        }
-        escaped << '%' << std::setw(2) << static_cast<int>(byte);
-    }
-
-    return escaped.str();
-}
-
-/// Percent-encode a single URI path segment while preserving RFC 3986 `@` (used by Vertex publisher IDs).
-inline std::string url_encode_path_segment(const std::string &value)
-{
-    std::ostringstream escaped;
-    escaped.fill('0');
-    escaped << std::hex << std::uppercase;
-
-    for (const char c : value)
-    {
-        const unsigned char byte = static_cast<unsigned char>(c);
-        if (std::isalnum(byte) || c == '-' || c == '_' || c == '.' || c == '~' || c == '@')
-        {
-            escaped << c;
-            continue;
-        }
-        escaped << '%' << std::setw(2) << static_cast<int>(byte);
-    }
-
-    return escaped.str();
-}
-
-/// Join a base URL and a suffix without producing a doubled or missing slash.
-inline std::string join_url(const std::string &base, const std::string &suffix)
-{
-    if (base.empty())
-        return suffix;
-    if (suffix.empty())
-        return base;
-
-    const bool base_slash = base.back() == '/';
-    const bool suffix_slash = suffix.front() == '/';
-
-    if (base_slash && suffix_slash)
-        return base + suffix.substr(1);
-    if (!base_slash && !suffix_slash)
-        return base + "/" + suffix;
-    return base + suffix;
-}
-
-/// Remove a single trailing slash, unless the value is only a scheme root.
-inline std::string trim_trailing_slash(std::string value)
-{
-    while (value.size() > 1 && value.back() == '/')
-        value.pop_back();
-    return value;
-}
-
-/// Strip `#fragment` and split `url` into its path prefix and `?query` suffix.
-inline void split_url_query(const std::string &url,
-                            std::string &base,
-                            std::string &query)
-{
-    const auto hash = url.find('#');
-    const std::string clean = hash == std::string::npos ? url : url.substr(0, hash);
-    const auto question = clean.find('?');
-    if (question == std::string::npos)
-    {
-        base = clean;
-        query.clear();
-        return;
-    }
-    base = clean.substr(0, question);
-    query = clean.substr(question);
-}
-
-inline bool has_query_param(const std::string &query, const std::string &name)
-{
-    if (query.empty() || name.empty())
-        return false;
-
-    std::size_t pos = query.front() == '?' ? 1 : 0;
-    while (pos <= query.size())
-    {
-        const auto amp = query.find('&', pos);
-        const std::string token =
-            amp == std::string::npos ? query.substr(pos) : query.substr(pos, amp - pos);
-        const auto eq = token.find('=');
-        const std::string key = eq == std::string::npos ? token : token.substr(0, eq);
-        if (key == name)
-            return true;
-        if (amp == std::string::npos)
-            break;
-        pos = amp + 1;
-    }
-    return false;
-}
-
-} // namespace detail
-} // namespace agent_sdk
-
-// ---------------------------------------------------------------------------
 // agent_sdk/transport.hpp
 // ---------------------------------------------------------------------------
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -1924,6 +3728,39 @@ struct HttpResponse
     bool ok() const { return transport_ok && status >= 200 && status < 300; }
 };
 
+class HttpStreamCancel
+{
+public:
+    void cancel()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cancelled_.store(true);
+        if (stop_fn_)
+            stop_fn_();
+    }
+
+    bool is_cancelled() const { return cancelled_.load(); }
+
+    void set_stopper(std::function<void()> fn)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_fn_ = std::move(fn);
+        if (cancelled_.load() && stop_fn_)
+            stop_fn_();
+    }
+
+    void clear_stopper()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_fn_ = nullptr;
+    }
+
+private:
+    std::atomic<bool> cancelled_{false};
+    std::mutex mutex_;
+    std::function<void()> stop_fn_;
+};
+
 class HttpTransport
 {
 public:
@@ -1936,6 +3773,22 @@ public:
                         const HttpOptions &options,
                         const std::function<bool(const char *, std::size_t)> &on_data,
                         HttpResponse &out) = 0;
+
+    /// Stream with an optional external cancellation handle that interrupts in-flight socket reads.
+    virtual bool stream(const HttpRequest &request,
+                        const HttpOptions &options,
+                        const std::function<bool(const char *, std::size_t)> &on_data,
+                        HttpResponse &out,
+                        const std::shared_ptr<HttpStreamCancel> &cancel)
+    {
+        if (cancel && cancel->is_cancelled())
+        {
+            out = HttpResponse{};
+            out.error = "stream cancelled";
+            return false;
+        }
+        return stream(request, options, on_data, out);
+    }
 };
 
 namespace detail
@@ -2063,11 +3916,40 @@ bool perform_stream(ClientT &client,
                     const ParsedUrl &parsed,
                     const HttpOptions &options,
                     const std::function<bool(const char *, std::size_t)> &on_data,
-                    HttpResponse &out)
+                    HttpResponse &out,
+                    const std::shared_ptr<HttpStreamCancel> &cancel = nullptr)
 {
+    if (cancel && cancel->is_cancelled())
+    {
+        out = make_transport_error("stream cancelled");
+        return false;
+    }
+
     int response_status = 0;
     auto last_activity = std::chrono::steady_clock::now();
     std::string captured;
+
+    struct CancelGuard
+    {
+        std::shared_ptr<HttpStreamCancel> handle;
+        explicit CancelGuard(const std::shared_ptr<HttpStreamCancel> &h, ClientT &c)
+            : handle(h)
+        {
+            if (handle)
+                handle->set_stopper([&c]() { c.stop(); });
+        }
+        ~CancelGuard()
+        {
+            if (handle)
+                handle->clear_stopper();
+        }
+    } cancel_guard(cancel, client);
+
+    if (cancel && cancel->is_cancelled())
+    {
+        out = make_transport_error("stream cancelled");
+        return false;
+    }
 
     httplib::Request req;
     req.method = request.method.empty() ? "POST" : request.method;
@@ -2079,6 +3961,8 @@ bool perform_stream(ClientT &client,
 
     req.response_handler = [&](const httplib::Response &res) -> bool
     {
+        if (cancel && cancel->is_cancelled())
+            return false;
         response_status = res.status;
         captured.clear();
         last_activity = std::chrono::steady_clock::now();
@@ -2090,6 +3974,8 @@ bool perform_stream(ClientT &client,
                                std::size_t /*offset*/,
                                std::size_t /*total_length*/) -> bool
     {
+        if (cancel && cancel->is_cancelled())
+            return false;
         last_activity = std::chrono::steady_clock::now();
         constexpr std::size_t kCaptureLimit = 64 * 1024;
         if (captured.size() < kCaptureLimit)
@@ -2160,6 +4046,15 @@ public:
                 const std::function<bool(const char *, std::size_t)> &on_data,
                 HttpResponse &out) override
     {
+        return stream(request, options, on_data, out, nullptr);
+    }
+
+    bool stream(const HttpRequest &request,
+                const HttpOptions &options,
+                const std::function<bool(const char *, std::size_t)> &on_data,
+                HttpResponse &out,
+                const std::shared_ptr<HttpStreamCancel> &cancel) override
+    {
         out = HttpResponse{};
 
         detail::ParsedUrl parsed;
@@ -2175,7 +4070,7 @@ public:
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
             httplib::SSLClient client(parsed.host, parsed.port_number);
             detail::configure_client(client, options);
-            return detail::perform_stream(client, request, parsed, options, on_data, out);
+            return detail::perform_stream(client, request, parsed, options, on_data, out, cancel);
 #else
             out.error = "HTTPS support is not compiled in; define CPPHTTPLIB_OPENSSL_SUPPORT";
             return false;
@@ -2184,7 +4079,7 @@ public:
 
         httplib::Client client(parsed.host, parsed.port_number);
         detail::configure_client(client, options);
-        return detail::perform_stream(client, request, parsed, options, on_data, out);
+        return detail::perform_stream(client, request, parsed, options, on_data, out, cancel);
     }
 };
 
@@ -2297,6 +4192,2722 @@ private:
 } // namespace agent_sdk
 
 // ---------------------------------------------------------------------------
+// agent_sdk/mcp/transport.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MCP
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+
+
+namespace agent_sdk
+{
+namespace mcp
+{
+
+class McpTransport
+{
+public:
+    using NotificationHandler =
+        std::function<void(const std::string &method, const nlohmann::json &params)>;
+
+    virtual ~McpTransport() = default;
+
+    virtual bool connect(std::string &error) = 0;
+
+    virtual bool request(const nlohmann::json &rpc_request,
+                         nlohmann::json &rpc_response,
+                         std::chrono::milliseconds timeout,
+                         std::string &error) = 0;
+
+    virtual bool notify(const nlohmann::json &rpc_notification,
+                        std::chrono::milliseconds timeout,
+                        std::string &error) = 0;
+
+    virtual void close() = 0;
+    virtual bool is_connected() const = 0;
+    virtual void set_notification_handler(NotificationHandler handler) = 0;
+    virtual void set_negotiated_protocol_version(const std::string &) {}
+};
+
+namespace detail_mcp
+{
+
+inline bool is_sensitive_env_name(const std::string &name)
+{
+    const std::string upper = [&]()
+    {
+        std::string out = name;
+        for (char &c : out)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return out;
+    }();
+    return upper.find("KEY") != std::string::npos ||
+           upper.find("TOKEN") != std::string::npos ||
+           upper.find("SECRET") != std::string::npos ||
+           upper.find("PASSWORD") != std::string::npos ||
+           upper.find("AUTH") != std::string::npos;
+}
+
+inline bool is_same_origin(const agent_sdk::detail::ParsedUrl &lhs,
+                           const agent_sdk::detail::ParsedUrl &rhs)
+{
+    return lhs.scheme == rhs.scheme &&
+           agent_sdk::detail::to_lower_ascii(lhs.host) ==
+               agent_sdk::detail::to_lower_ascii(rhs.host) &&
+           lhs.port_number == rhs.port_number;
+}
+
+inline std::string quote_windows_arg(const std::string &arg)
+{
+    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos)
+        return arg;
+
+    std::string quoted = "\"";
+    std::size_t backslashes = 0;
+    for (const char c : arg)
+    {
+        if (c == '\\')
+        {
+            ++backslashes;
+        }
+        else if (c == '"')
+        {
+            quoted.append(backslashes * 2 + 1, '\\');
+            quoted.push_back('"');
+            backslashes = 0;
+        }
+        else
+        {
+            quoted.append(backslashes, '\\');
+            quoted.push_back(c);
+            backslashes = 0;
+        }
+    }
+    quoted.append(backslashes * 2, '\\');
+    quoted.push_back('"');
+    return quoted;
+}
+
+inline std::string resolve_relative_url(const std::string &base_url, const std::string &target)
+{
+    agent_sdk::detail::ParsedUrl base;
+    if (!agent_sdk::detail::parse_url(base_url, base))
+        return {};
+
+    const std::string lower_prefix = agent_sdk::detail::to_lower_ascii(target.substr(0, 8));
+    if (lower_prefix.rfind("http://", 0) == 0 || lower_prefix.rfind("https://", 0) == 0)
+        return target;
+    if (target.rfind("//", 0) == 0)
+        return base.scheme + ":" + target;
+    if (target.find("://") != std::string::npos)
+        return {};
+
+    const bool default_port =
+        (base.secure && base.port_number == 443) ||
+        (!base.secure && base.port_number == 80);
+    std::string origin = base.scheme + "://" +
+                         (base.host.find(':') != std::string::npos ? ("[" + base.host + "]") : base.host);
+    if (!default_port)
+        origin += ":" + std::to_string(base.port_number);
+
+    if (target.empty())
+        return origin + base.path;
+    if (target.front() == '/')
+        return origin + target;
+
+    std::string path_only = base.path;
+    const auto q = path_only.find('?');
+    if (q != std::string::npos)
+        path_only.erase(q);
+    if (target.front() == '?')
+        return origin + path_only + target;
+
+    const auto slash = path_only.rfind('/');
+    const std::string dir = slash == std::string::npos ? std::string("/") : path_only.substr(0, slash + 1);
+    return origin + dir + target;
+}
+
+} // namespace detail_mcp
+
+struct StdioMcpOptions
+{
+    std::string command;
+    std::vector<std::string> args;
+    std::map<std::string, std::string> env;
+    std::string working_directory;
+    bool inherit_environment = true;
+    std::chrono::milliseconds shutdown_timeout{2000};
+    std::size_t max_line_bytes = 16ULL * 1024ULL * 1024ULL;
+};
+
+class StdioMcpTransport : public McpTransport
+{
+public:
+    explicit StdioMcpTransport(StdioMcpOptions options)
+        : options_(std::move(options))
+    {
+        for (const auto &entry : options_.env)
+        {
+            if (detail_mcp::is_sensitive_env_name(entry.first) && !entry.second.empty())
+                agent_sdk::detail::register_secret(entry.second);
+        }
+    }
+
+    ~StdioMcpTransport() override { close(); }
+
+    StdioMcpTransport(const StdioMcpTransport &) = delete;
+    StdioMcpTransport &operator=(const StdioMcpTransport &) = delete;
+
+    void set_notification_handler(NotificationHandler handler) override
+    {
+        std::lock_guard<std::mutex> lock(notify_mutex_);
+        notification_handler_ = std::move(handler);
+    }
+
+    bool is_connected() const override
+    {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        return connected_;
+    }
+
+    bool connect(std::string &error) override
+    {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        error.clear();
+        if (connected_)
+            return true;
+        if (options_.command.empty())
+        {
+            error = "stdio MCP command must not be empty";
+            return false;
+        }
+        return start_process_locked(error);
+    }
+
+    bool request(const nlohmann::json &rpc_request,
+                 nlohmann::json &rpc_response,
+                 std::chrono::milliseconds timeout,
+                 std::string &error) override
+    {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        rpc_response = nlohmann::json();
+        error.clear();
+        if (!connected_)
+        {
+            error = "stdio MCP transport is not connected";
+            return false;
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::max(timeout, std::chrono::milliseconds(1));
+        const std::string line = agent_sdk::detail::safe_json_dump(rpc_request) + "\n";
+        if (!write_line_locked(line, deadline, error))
+        {
+            close_locked();
+            return false;
+        }
+
+        const nlohmann::json expected_id =
+            rpc_request.is_object() && rpc_request.contains("id")
+                ? rpc_request["id"]
+                : nlohmann::json();
+        return read_response_locked(expected_id, rpc_response, deadline, error);
+    }
+
+    bool notify(const nlohmann::json &rpc_notification,
+                std::chrono::milliseconds timeout,
+                std::string &error) override
+    {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        error.clear();
+        if (!connected_)
+        {
+            error = "stdio MCP transport is not connected";
+            return false;
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::max(timeout, std::chrono::milliseconds(1));
+        const std::string line = agent_sdk::detail::safe_json_dump(rpc_notification) + "\n";
+        if (!write_line_locked(line, deadline, error))
+        {
+            close_locked();
+            return false;
+        }
+        return true;
+    }
+
+    void close() override
+    {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        close_locked();
+    }
+
+private:
+    void emit_notification(const nlohmann::json &msg)
+    {
+        NotificationHandler handler;
+        {
+            std::lock_guard<std::mutex> lock(notify_mutex_);
+            handler = notification_handler_;
+        }
+        if (!handler)
+            return;
+        const std::string method = agent_sdk::detail::json_string_or(msg, "method");
+        const nlohmann::json params =
+            msg.contains("params") ? msg["params"] : nlohmann::json::object();
+        handler(method, params);
+    }
+
+    bool process_stdout_line(const std::string &line,
+                             const nlohmann::json &expected_id,
+                             nlohmann::json &rpc_response,
+                             bool &got_response)
+    {
+        if (line.empty())
+            return true;
+
+        nlohmann::json msg;
+        try
+        {
+            msg = nlohmann::json::parse(line);
+        }
+        catch (const std::exception &e)
+        {
+            logf(LogLevel::Warning, "ignoring malformed MCP stdio line: {}", e.what());
+            return true;
+        }
+
+        if (!msg.is_object())
+        {
+            logf(LogLevel::Warning, "ignoring non-object JSON on MCP stdio stdout");
+            return true;
+        }
+
+        if (msg.contains("method") && !msg.contains("id"))
+        {
+            emit_notification(msg);
+            return true;
+        }
+
+        if (msg.contains("id") && rpc_id_matches(msg["id"], expected_id))
+        {
+            rpc_response = std::move(msg);
+            got_response = true;
+            return true;
+        }
+
+        logf(LogLevel::Debug, "ignoring unexpected MCP JSON-RPC message id");
+        return true;
+    }
+
+    bool consume_queued_line(const nlohmann::json &expected_id,
+                             nlohmann::json &rpc_response,
+                             bool &got_response)
+    {
+        got_response = false;
+        while (!queued_lines_.empty())
+        {
+            std::string line = std::move(queued_lines_.front());
+            queued_lines_.pop_front();
+            process_stdout_line(line, expected_id, rpc_response, got_response);
+            if (got_response)
+                return true;
+        }
+        return false;
+    }
+
+#ifndef _WIN32
+    static void set_cloexec(int fd)
+    {
+        const int flags = ::fcntl(fd, F_GETFD);
+        if (flags >= 0)
+            ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+
+    static void set_nonblock(int fd)
+    {
+        const int flags = ::fcntl(fd, F_GETFL);
+        if (flags >= 0)
+            ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    static void close_fd(int &fd)
+    {
+        if (fd >= 0)
+        {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+
+    static std::string resolve_executable_posix(
+        const std::string &command,
+        const std::map<std::string, std::string> &env_map)
+    {
+        if (command.empty())
+            return {};
+        if (command.find('/') != std::string::npos)
+            return command;
+
+        std::string path_env;
+        const auto env_it = env_map.find("PATH");
+        if (env_it != env_map.end() && !env_it->second.empty())
+        {
+            path_env = env_it->second;
+        }
+        else if (const char *sys_path = std::getenv("PATH"))
+        {
+            path_env = sys_path;
+        }
+        else
+        {
+            path_env = "/bin:/usr/bin";
+        }
+
+        std::size_t start = 0;
+        while (start <= path_env.size())
+        {
+            const auto colon = path_env.find(':', start);
+            const std::size_t end = colon == std::string::npos ? path_env.size() : colon;
+            std::string dir = path_env.substr(start, end - start);
+            if (dir.empty())
+                dir = ".";
+            if (dir.back() != '/')
+                dir.push_back('/');
+            const std::string candidate = dir + command;
+            struct stat st{};
+            if (::stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+                ::access(candidate.c_str(), X_OK) == 0)
+            {
+                return candidate;
+            }
+            if (colon == std::string::npos)
+                break;
+            start = colon + 1;
+        }
+        return {};
+    }
+
+    static ssize_t write_no_sigpipe(int fd, const char *buf, std::size_t len)
+    {
+#ifdef F_SETNOSIGPIPE
+        return ::write(fd, buf, len);
+#elif defined(__linux__) || defined(_POSIX_REALTIME_SIGNALS)
+        sigset_t pipe_set;
+        sigemptyset(&pipe_set);
+        sigaddset(&pipe_set, SIGPIPE);
+        sigset_t old_mask;
+        sigemptyset(&old_mask);
+        bool unblocked_initially = false;
+        const bool mask_ok = (::pthread_sigmask(SIG_BLOCK, &pipe_set, &old_mask) == 0);
+        if (mask_ok)
+            unblocked_initially = (::sigismember(&old_mask, SIGPIPE) == 0);
+
+        sigset_t pending_before;
+        sigemptyset(&pending_before);
+        bool had_pending = false;
+        if (mask_ok && ::sigpending(&pending_before) == 0)
+            had_pending = (::sigismember(&pending_before, SIGPIPE) == 1);
+
+        const ssize_t n = ::write(fd, buf, len);
+        const int saved_errno = errno;
+
+        if (mask_ok && unblocked_initially)
+        {
+            if (n < 0 && saved_errno == EPIPE && !had_pending)
+            {
+                struct timespec zero{};
+                while (::sigtimedwait(&pipe_set, nullptr, &zero) < 0 && errno == EINTR)
+                {
+                }
+            }
+            ::pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+        }
+        errno = saved_errno;
+        return n;
+#else
+        return ::write(fd, buf, len);
+#endif
+    }
+
+    bool start_process_locked(std::string &error)
+    {
+        // Build argv, envp, and resolved binary path before fork() so the child calls
+        // strictly async-signal-safe primitives between fork() and execve().
+        std::map<std::string, std::string> env_map;
+        if (options_.inherit_environment && ::environ != nullptr)
+        {
+            for (char **entry = ::environ; *entry != nullptr; ++entry)
+            {
+                const std::string raw(*entry);
+                const auto eq = raw.find('=');
+                if (eq != std::string::npos)
+                    env_map[raw.substr(0, eq)] = raw.substr(eq + 1);
+            }
+        }
+        for (const auto &kv : options_.env)
+            env_map[kv.first] = kv.second;
+
+        const std::string resolved_exec = resolve_executable_posix(options_.command, env_map);
+        if (resolved_exec.empty())
+        {
+            error = "executable not found in PATH: " + options_.command;
+            return false;
+        }
+
+        std::vector<std::string> argv_storage;
+        argv_storage.reserve(options_.args.size() + 1);
+        argv_storage.push_back(options_.command);
+        for (const auto &arg : options_.args)
+            argv_storage.push_back(arg);
+
+        std::vector<char *> argv;
+        argv.reserve(argv_storage.size() + 1);
+        for (auto &s : argv_storage)
+            argv.push_back(&s[0]);
+        argv.push_back(nullptr);
+
+        std::vector<std::string> env_storage;
+        env_storage.reserve(env_map.size());
+        for (const auto &kv : env_map)
+            env_storage.push_back(kv.first + "=" + kv.second);
+
+        std::vector<char *> envp;
+        envp.reserve(env_storage.size() + 1);
+        for (auto &s : env_storage)
+            envp.push_back(&s[0]);
+        envp.push_back(nullptr);
+
+        const char *wd_ptr =
+            options_.working_directory.empty() ? nullptr : options_.working_directory.c_str();
+
+        int in_pipe[2] = {-1, -1};
+        int out_pipe[2] = {-1, -1};
+        int err_pipe[2] = {-1, -1};
+
+        auto cleanup_pipes = [&]()
+        {
+            close_fd(in_pipe[0]);
+            close_fd(in_pipe[1]);
+            close_fd(out_pipe[0]);
+            close_fd(out_pipe[1]);
+            close_fd(err_pipe[0]);
+            close_fd(err_pipe[1]);
+        };
+
+        auto make_cloexec_pipe = [](int fds[2]) -> bool
+        {
+#if defined(__linux__) && defined(O_CLOEXEC)
+            if (::pipe2(fds, O_CLOEXEC) == 0)
+                return true;
+            if (errno != ENOSYS)
+                return false;
+#endif
+            if (::pipe(fds) != 0)
+                return false;
+            set_cloexec(fds[0]);
+            set_cloexec(fds[1]);
+            return true;
+        };
+
+        if (!make_cloexec_pipe(in_pipe) ||
+            !make_cloexec_pipe(out_pipe) ||
+            !make_cloexec_pipe(err_pipe))
+        {
+            error = "failed to create stdio pipes: " + std::string(std::strerror(errno));
+            cleanup_pipes();
+            return false;
+        }
+
+        const pid_t pid = ::fork();
+        if (pid < 0)
+        {
+            error = "failed to fork stdio MCP process: " + std::string(std::strerror(errno));
+            cleanup_pipes();
+            return false;
+        }
+
+        if (pid == 0)
+        {
+            ::close(in_pipe[1]);
+            ::close(out_pipe[0]);
+            ::close(err_pipe[0]);
+
+            auto ensure_above_stdio = [](int &fd) -> bool
+            {
+                if (fd > STDERR_FILENO || fd < 0)
+                    return true;
+#ifdef F_DUPFD_CLOEXEC
+                const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+#else
+                const int moved = ::fcntl(fd, F_DUPFD, STDERR_FILENO + 1);
+                if (moved >= 0)
+                    set_cloexec(moved);
+#endif
+                if (moved < 0)
+                    return false;
+                ::close(fd);
+                fd = moved;
+                return true;
+            };
+
+            auto safe_dup2 = [](int src, int dst) -> bool
+            {
+                while (::dup2(src, dst) < 0)
+                {
+                    if (errno != EINTR)
+                        return false;
+                }
+                return true;
+            };
+
+            if (!ensure_above_stdio(in_pipe[0]) ||
+                !ensure_above_stdio(out_pipe[1]) ||
+                !ensure_above_stdio(err_pipe[1]))
+            {
+                ::_exit(127);
+            }
+
+            if (!safe_dup2(in_pipe[0], STDIN_FILENO) ||
+                !safe_dup2(out_pipe[1], STDOUT_FILENO) ||
+                !safe_dup2(err_pipe[1], STDERR_FILENO))
+            {
+                ::_exit(127);
+            }
+
+            ::close(in_pipe[0]);
+            ::close(out_pipe[1]);
+            ::close(err_pipe[1]);
+
+            if (wd_ptr != nullptr && ::chdir(wd_ptr) != 0)
+                ::_exit(127);
+
+            ::execve(resolved_exec.c_str(), argv.data(), envp.data());
+            ::_exit(127);
+        }
+
+        close_fd(in_pipe[0]);
+        close_fd(out_pipe[1]);
+        close_fd(err_pipe[1]);
+
+        set_cloexec(in_pipe[1]);
+        set_cloexec(out_pipe[0]);
+        set_cloexec(err_pipe[0]);
+        set_nonblock(in_pipe[1]);
+        set_nonblock(out_pipe[0]);
+        set_nonblock(err_pipe[0]);
+#ifdef F_SETNOSIGPIPE
+        ::fcntl(in_pipe[1], F_SETNOSIGPIPE, 1);
+#endif
+
+        pid_ = pid;
+        stdin_fd_ = in_pipe[1];
+        stdout_fd_ = out_pipe[0];
+        stderr_fd_ = err_pipe[0];
+        stdout_buffer_.clear();
+        stderr_buffer_.clear();
+        queued_lines_.clear();
+        connected_ = true;
+        return true;
+    }
+
+    std::size_t max_stderr_line_bytes() const
+    {
+        return options_.max_line_bytes > 0
+                   ? std::min<std::size_t>(options_.max_line_bytes, 65536U)
+                   : 65536U;
+    }
+
+    void flush_stderr_locked()
+    {
+        const std::size_t cap = max_stderr_line_bytes();
+        stderr_buffer_.flush([cap](const std::string &line)
+        {
+            if (!line.empty())
+                logf(LogLevel::Debug, "mcp stdio stderr: {}", line.substr(0, cap));
+        });
+    }
+
+    void drain_stderr_locked()
+    {
+        if (stderr_fd_ < 0)
+            return;
+        const std::size_t cap = max_stderr_line_bytes();
+        char buf[4096];
+        for (;;)
+        {
+            const ssize_t n = ::read(stderr_fd_, buf, sizeof(buf));
+            if (n > 0)
+            {
+                stderr_buffer_.feed(buf, static_cast<std::size_t>(n), [cap](const std::string &line)
+                {
+                    if (!line.empty())
+                        logf(LogLevel::Debug, "mcp stdio stderr: {}", line.substr(0, cap));
+                });
+                if (stderr_buffer_.remainder().size() > cap)
+                {
+                    logf(LogLevel::Debug, "mcp stdio stderr (truncated): {}",
+                         stderr_buffer_.remainder().substr(0, cap));
+                    stderr_buffer_.clear();
+                }
+                continue;
+            }
+            if (n == 0)
+            {
+                flush_stderr_locked();
+                close_fd(stderr_fd_);
+                break;
+            }
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+    }
+
+    bool write_line_locked(const std::string &data,
+                           std::chrono::steady_clock::time_point deadline,
+                           std::string &error)
+    {
+        std::size_t sent = 0;
+        while (sent < data.size())
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+            {
+                error = "timed out writing to stdio MCP server";
+                return false;
+            }
+            const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            const int poll_ms = static_cast<int>(std::max<long long>(1, std::min<long long>(rem_ms, 60000)));
+
+            pollfd pfd{};
+            pfd.fd = stdin_fd_;
+            pfd.events = POLLOUT;
+            const int rc = ::poll(&pfd, 1, poll_ms);
+            if (rc < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                error = "poll failed writing to stdio MCP server: " + std::string(std::strerror(errno));
+                return false;
+            }
+            if (rc == 0)
+                continue;
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+            {
+                error = "stdio MCP server closed stdin pipe";
+                return false;
+            }
+
+            const ssize_t n = write_no_sigpipe(
+                stdin_fd_, data.data() + sent, data.size() - sent);
+            if (n > 0)
+            {
+                sent += static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+                continue;
+
+            error = "failed writing to stdio MCP server: " + std::string(std::strerror(errno));
+            return false;
+        }
+        return true;
+    }
+
+    bool read_response_locked(const nlohmann::json &expected_id,
+                              nlohmann::json &rpc_response,
+                              std::chrono::steady_clock::time_point deadline,
+                              std::string &error)
+    {
+        bool line_too_long = false;
+        auto enqueue = [&](const std::string &line)
+        {
+            if (options_.max_line_bytes > 0 && line.size() > options_.max_line_bytes)
+            {
+                line_too_long = true;
+                return;
+            }
+            if (queued_lines_.size() < 65536)
+                queued_lines_.push_back(line);
+        };
+
+        for (;;)
+        {
+            drain_stderr_locked();
+
+            bool got_response = false;
+            if (consume_queued_line(expected_id, rpc_response, got_response))
+                return true;
+
+            if (stdout_fd_ < 0)
+            {
+                error = "stdio MCP server exited before replying";
+                close_locked();
+                return false;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+            {
+                error = "timed out waiting for stdio MCP response";
+                return false;
+            }
+            const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            const int poll_ms = static_cast<int>(std::max<long long>(1, std::min<long long>(rem_ms, 60000)));
+
+            pollfd pfds[2]{};
+            nfds_t nfds = 0;
+            pfds[nfds].fd = stdout_fd_;
+            pfds[nfds].events = POLLIN;
+            ++nfds;
+            if (stderr_fd_ >= 0)
+            {
+                pfds[nfds].fd = stderr_fd_;
+                pfds[nfds].events = POLLIN;
+                ++nfds;
+            }
+
+            const int rc = ::poll(pfds, nfds, poll_ms);
+            if (rc < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                error = "poll failed reading stdio MCP server: " + std::string(std::strerror(errno));
+                close_locked();
+                return false;
+            }
+            if (rc == 0)
+                continue;
+
+            char buf[8192];
+            for (;;)
+            {
+                const ssize_t n = ::read(stdout_fd_, buf, sizeof(buf));
+                if (n > 0)
+                {
+                    stdout_buffer_.feed(buf, static_cast<std::size_t>(n), enqueue);
+                    if (line_too_long ||
+                        (options_.max_line_bytes > 0 &&
+                         stdout_buffer_.remainder().size() > options_.max_line_bytes))
+                    {
+                        error = "stdio MCP server line exceeded max_line_bytes";
+                        close_locked();
+                        return false;
+                    }
+                    continue;
+                }
+                if (n == 0)
+                {
+                    stdout_buffer_.flush(enqueue);
+                    close_fd(stdout_fd_);
+                    if (line_too_long)
+                    {
+                        error = "stdio MCP server line exceeded max_line_bytes";
+                        close_locked();
+                        return false;
+                    }
+                    if (consume_queued_line(expected_id, rpc_response, got_response))
+                        return true;
+                    error = "stdio MCP server closed stdout before replying";
+                    close_locked();
+                    return false;
+                }
+                if (errno == EINTR)
+                    continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK)
+                    break;
+                error = "read failed from stdio MCP server: " + std::string(std::strerror(errno));
+                close_locked();
+                return false;
+            }
+        }
+    }
+
+    void close_locked()
+    {
+        connected_ = false;
+        close_fd(stdin_fd_);
+        close_fd(stdout_fd_);
+        drain_stderr_locked();
+        flush_stderr_locked();
+        close_fd(stderr_fd_);
+        queued_lines_.clear();
+        stdout_buffer_.clear();
+        stderr_buffer_.clear();
+
+        if (pid_ > 0)
+        {
+            const auto wait_exit = [&](std::chrono::milliseconds budget) -> bool
+            {
+                const auto end = std::chrono::steady_clock::now() + budget;
+                for (;;)
+                {
+                    int status = 0;
+                    const pid_t res = ::waitpid(pid_, &status, WNOHANG);
+                    if (res == pid_ || res < 0)
+                        return true;
+                    if (std::chrono::steady_clock::now() >= end)
+                        return false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            };
+
+            if (!wait_exit(options_.shutdown_timeout))
+            {
+                ::kill(pid_, SIGTERM);
+                if (!wait_exit(std::chrono::milliseconds(200)))
+                {
+                    ::kill(pid_, SIGKILL);
+                    int status = 0;
+                    while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR)
+                    {
+                    }
+                }
+            }
+            pid_ = -1;
+        }
+    }
+
+    pid_t pid_ = -1;
+    int stdin_fd_ = -1;
+    int stdout_fd_ = -1;
+    int stderr_fd_ = -1;
+#else
+    static std::string build_windows_env_block(
+        bool inherit_env,
+        const std::map<std::string, std::string> &overrides)
+    {
+        std::map<std::string, std::string> merged;
+        std::map<std::string, std::string> lower_to_key;
+
+        auto insert_var = [&](const std::string &key, const std::string &val)
+        {
+            const std::string lower = agent_sdk::detail::to_lower_ascii(key);
+            const auto existing = lower_to_key.find(lower);
+            if (existing != lower_to_key.end())
+            {
+                merged.erase(existing->second);
+            }
+            lower_to_key[lower] = key;
+            merged[key] = val;
+        };
+
+        if (inherit_env)
+        {
+            LPCH env_strings = GetEnvironmentStringsA();
+            if (env_strings != nullptr)
+            {
+                for (const char *p = env_strings; *p != '\0'; p += std::strlen(p) + 1)
+                {
+                    const std::string entry(p);
+                    const auto eq = entry.find('=', entry.front() == '=' ? 1 : 0);
+                    if (eq != std::string::npos)
+                        insert_var(entry.substr(0, eq), entry.substr(eq + 1));
+                }
+                FreeEnvironmentStringsA(env_strings);
+            }
+        }
+
+        for (const auto &kv : overrides)
+            insert_var(kv.first, kv.second);
+
+        std::string block;
+        for (const auto &kv : merged)
+        {
+            block += kv.first;
+            block.push_back('=');
+            block += kv.second;
+            block.push_back('\0');
+        }
+        block.push_back('\0');
+        if (block.size() == 1)
+            block.push_back('\0');
+        return block;
+    }
+
+    bool start_process_locked(std::string &error)
+    {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE in_read = nullptr;
+        HANDLE in_write = nullptr;
+        HANDLE out_read = nullptr;
+        HANDLE out_write = nullptr;
+        if (!CreatePipe(&in_read, &in_write, &sa, 0) ||
+            !CreatePipe(&out_read, &out_write, &sa, 0))
+        {
+            error = "failed to create Windows stdio pipes";
+            if (in_read) CloseHandle(in_read);
+            if (in_write) CloseHandle(in_write);
+            if (out_read) CloseHandle(out_read);
+            if (out_write) CloseHandle(out_write);
+            return false;
+        }
+
+        SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+
+        std::string cmdline = detail_mcp::quote_windows_arg(options_.command);
+        for (const auto &arg : options_.args)
+        {
+            cmdline.push_back(' ');
+            cmdline += detail_mcp::quote_windows_arg(arg);
+        }
+
+        std::string env_block;
+        LPVOID env_ptr = nullptr;
+        if (!options_.inherit_environment || !options_.env.empty())
+        {
+            env_block = build_windows_env_block(options_.inherit_environment, options_.env);
+            env_ptr = &env_block[0];
+        }
+
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = in_read;
+        si.hStdOutput = out_write;
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+        PROCESS_INFORMATION pi{};
+        const char *wd =
+            options_.working_directory.empty() ? nullptr : options_.working_directory.c_str();
+        const BOOL ok = CreateProcessA(
+            nullptr, &cmdline[0], nullptr, nullptr, TRUE, 0, env_ptr, wd, &si, &pi);
+
+        CloseHandle(in_read);
+        CloseHandle(out_write);
+
+        if (!ok)
+        {
+            CloseHandle(in_write);
+            CloseHandle(out_read);
+            error = "CreateProcessA failed for command: " + options_.command;
+            return false;
+        }
+
+        CloseHandle(pi.hThread);
+        process_handle_ = pi.hProcess;
+        stdin_handle_ = in_write;
+        stdout_handle_ = out_read;
+        stdout_buffer_.clear();
+        stderr_buffer_.clear();
+        queued_lines_.clear();
+        connected_ = true;
+        return true;
+    }
+
+    bool write_line_locked(const std::string &data,
+                           std::chrono::steady_clock::time_point deadline,
+                           std::string &error)
+    {
+        std::size_t total = 0;
+        while (total < data.size())
+        {
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                error = "timed out writing to stdio MCP server";
+                return false;
+            }
+            const DWORD chunk = static_cast<DWORD>(
+                std::min<std::size_t>(data.size() - total, 65536U));
+            DWORD written = 0;
+            if (!WriteFile(stdin_handle_, data.data() + total, chunk, &written, nullptr))
+            {
+                error = "WriteFile failed writing to stdio MCP server";
+                return false;
+            }
+            total += static_cast<std::size_t>(written);
+        }
+        return true;
+    }
+
+    bool read_response_locked(const nlohmann::json &expected_id,
+                              nlohmann::json &rpc_response,
+                              std::chrono::steady_clock::time_point deadline,
+                              std::string &error)
+    {
+        bool line_too_long = false;
+        auto enqueue = [&](const std::string &line)
+        {
+            if (options_.max_line_bytes > 0 && line.size() > options_.max_line_bytes)
+            {
+                line_too_long = true;
+                return;
+            }
+            if (queued_lines_.size() < 65536)
+                queued_lines_.push_back(line);
+        };
+        for (;;)
+        {
+            bool got_response = false;
+            if (consume_queued_line(expected_id, rpc_response, got_response))
+                return true;
+
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                error = "timed out waiting for stdio MCP response";
+                return false;
+            }
+
+            DWORD avail = 0;
+            if (!PeekNamedPipe(stdout_handle_, nullptr, 0, nullptr, &avail, nullptr))
+            {
+                stdout_buffer_.flush(enqueue);
+                if (!line_too_long &&
+                    consume_queued_line(expected_id, rpc_response, got_response))
+                {
+                    return true;
+                }
+                error = line_too_long ? "stdio MCP server line exceeded max_line_bytes"
+                                      : "stdio MCP server closed stdout";
+                close_locked();
+                return false;
+            }
+            if (avail == 0)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+
+            char buf[8192];
+            DWORD got = 0;
+            if (!ReadFile(stdout_handle_, buf, sizeof(buf), &got, nullptr) || got == 0)
+            {
+                stdout_buffer_.flush(enqueue);
+                if (!line_too_long &&
+                    consume_queued_line(expected_id, rpc_response, got_response))
+                {
+                    return true;
+                }
+                error = line_too_long ? "stdio MCP server line exceeded max_line_bytes"
+                                      : "stdio MCP server closed stdout";
+                close_locked();
+                return false;
+            }
+            stdout_buffer_.feed(buf, static_cast<std::size_t>(got), enqueue);
+            if (line_too_long ||
+                (options_.max_line_bytes > 0 &&
+                 stdout_buffer_.remainder().size() > options_.max_line_bytes))
+            {
+                error = "stdio MCP server line exceeded max_line_bytes";
+                close_locked();
+                return false;
+            }
+        }
+    }
+
+    void close_locked()
+    {
+        connected_ = false;
+        queued_lines_.clear();
+        stdout_buffer_.clear();
+        stderr_buffer_.clear();
+        if (stdin_handle_)
+        {
+            CloseHandle(stdin_handle_);
+            stdin_handle_ = nullptr;
+        }
+        if (stdout_handle_)
+        {
+            CloseHandle(stdout_handle_);
+            stdout_handle_ = nullptr;
+        }
+        if (process_handle_)
+        {
+            const DWORD ms = static_cast<DWORD>(std::max<long long>(0, options_.shutdown_timeout.count()));
+            if (WaitForSingleObject(process_handle_, ms) != WAIT_OBJECT_0)
+            {
+                TerminateProcess(process_handle_, 1);
+                WaitForSingleObject(process_handle_, 1000);
+            }
+            CloseHandle(process_handle_);
+            process_handle_ = nullptr;
+        }
+    }
+
+    HANDLE process_handle_ = nullptr;
+    HANDLE stdin_handle_ = nullptr;
+    HANDLE stdout_handle_ = nullptr;
+#endif
+
+    StdioMcpOptions options_;
+    mutable std::mutex io_mutex_;
+    std::mutex notify_mutex_;
+    NotificationHandler notification_handler_;
+    agent_sdk::detail::LineBuffer stdout_buffer_;
+    agent_sdk::detail::LineBuffer stderr_buffer_;
+    std::deque<std::string> queued_lines_;
+    bool connected_ = false;
+};
+
+struct StreamableHttpMcpOptions
+{
+    std::string endpoint_url;
+    std::map<std::string, std::string> headers;
+    HttpOptions http;
+    std::string protocol_version = kMcpProtocolVersion;
+    std::size_t max_response_bytes = 32ULL * 1024ULL * 1024ULL;
+};
+
+class StreamableHttpMcpTransport : public McpTransport
+{
+public:
+    explicit StreamableHttpMcpTransport(StreamableHttpMcpOptions options,
+                                        std::unique_ptr<HttpTransport> http_transport = nullptr)
+        : options_(std::move(options)),
+          http_(http_transport ? std::move(http_transport) : std::make_unique<HttplibTransport>()),
+          protocol_version_(options_.protocol_version)
+    {
+        agent_sdk::detail::register_header_secrets(options_.headers);
+    }
+
+    void set_notification_handler(NotificationHandler handler) override
+    {
+        std::lock_guard<std::mutex> lock(notify_mutex_);
+        notification_handler_ = std::move(handler);
+    }
+
+    void set_negotiated_protocol_version(const std::string &version) override
+    {
+        if (version.empty())
+            return;
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        protocol_version_ = version;
+    }
+
+    bool is_connected() const override { return connected_.load(); }
+
+    bool connect(std::string &error) override
+    {
+        error.clear();
+        agent_sdk::detail::ParsedUrl parsed;
+        if (!agent_sdk::detail::parse_url(options_.endpoint_url, parsed, &error))
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            protocol_version_ = options_.protocol_version;
+            session_id_.clear();
+        }
+        connected_.store(true);
+        return true;
+    }
+
+    bool request(const nlohmann::json &rpc_request,
+                 nlohmann::json &rpc_response,
+                 std::chrono::milliseconds timeout,
+                 std::string &error) override
+    {
+        rpc_response = nlohmann::json();
+        error.clear();
+        if (!connected_.load())
+        {
+            error = "Streamable HTTP MCP transport is not connected";
+            return false;
+        }
+
+        HttpRequest req = make_post_request(rpc_request);
+        HttpOptions http_opts = options_.http;
+        http_opts.read_timeout = std::max(timeout, std::chrono::milliseconds(1));
+
+        const nlohmann::json expected_id =
+            rpc_request.is_object() && rpc_request.contains("id")
+                ? rpc_request["id"]
+                : nlohmann::json();
+
+        enum class WireMode
+        {
+            Unknown,
+            Json,
+            Sse
+        };
+        WireMode mode = WireMode::Unknown;
+        std::string full_body;
+        std::size_t total_bytes = 0;
+        bool exceeded = false;
+        std::optional<nlohmann::json> sse_response;
+        agent_sdk::detail::SseEventParser sse_parser(
+            [&](const agent_sdk::detail::SseEvent &ev)
+            {
+                if (ev.data.empty())
+                    return;
+                const nlohmann::json parsed = nlohmann::json::parse(ev.data, nullptr, false);
+                if (!parsed.is_object())
+                    return;
+                if (parsed.contains("method") && !parsed.contains("id"))
+                {
+                    emit_notification(parsed);
+                    return;
+                }
+                if (parsed.contains("id") && rpc_id_matches(parsed["id"], expected_id))
+                    sse_response = parsed;
+            },
+            options_.max_response_bytes);
+
+        HttpResponse resp;
+        const bool ok = http_->stream(
+            req, http_opts,
+            [&](const char *data, std::size_t size) -> bool
+            {
+                if (options_.max_response_bytes > 0 &&
+                    (total_bytes > options_.max_response_bytes ||
+                     size > options_.max_response_bytes - total_bytes))
+                {
+                    exceeded = true;
+                    return false;
+                }
+                total_bytes += size;
+
+                if (mode == WireMode::Unknown)
+                {
+                    for (std::size_t i = 0; i < size; ++i)
+                    {
+                        const unsigned char ch = static_cast<unsigned char>(data[i]);
+                        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
+                            continue;
+                        mode = (ch == '{' || ch == '[') ? WireMode::Json : WireMode::Sse;
+                        break;
+                    }
+                }
+
+                if (mode == WireMode::Json)
+                {
+                    full_body.append(data, size);
+                }
+                else if (mode == WireMode::Sse)
+                {
+                    if (!sse_parser.feed(data, size))
+                    {
+                        exceeded = true;
+                        return false;
+                    }
+                }
+                return true;
+            },
+            resp);
+
+        sse_parser.flush();
+        if (sse_parser.overflowed())
+            exceeded = true;
+        capture_session_id(resp.headers);
+
+        if (exceeded)
+        {
+            error = "MCP Streamable HTTP response exceeded max_response_bytes";
+            return false;
+        }
+
+        if (!ok)
+        {
+            const std::string body = full_body.empty() ? resp.body : full_body;
+            const nlohmann::json err_json = nlohmann::json::parse(body, nullptr, false);
+            if (err_json.is_object() && err_json.contains("error") &&
+                err_json["error"].is_object())
+            {
+                rpc_response = err_json;
+                error = agent_sdk::detail::redact_secrets(
+                    "HTTP " + std::to_string(resp.status) + ": " +
+                    agent_sdk::detail::json_string_or(err_json["error"], "message", "MCP error"));
+                return false;
+            }
+            if (!resp.transport_ok)
+            {
+                error = agent_sdk::detail::redact_secrets(
+                    resp.error.empty() ? "MCP HTTP transport failed" : resp.error);
+            }
+            else
+            {
+                error = "MCP HTTP status " + std::to_string(resp.status);
+            }
+            return false;
+        }
+
+        const std::string content_type = agent_sdk::detail::to_lower_ascii(
+            agent_sdk::detail::find_header_ci(resp.headers, "content-type"));
+        const bool is_sse = content_type.find("text/event-stream") != std::string::npos;
+
+        if ((is_sse && mode != WireMode::Json) || sse_response.has_value())
+        {
+            if (!sse_response.has_value())
+            {
+                error = "MCP SSE response ended without matching JSON-RPC id";
+                return false;
+            }
+            rpc_response = std::move(*sse_response);
+            return true;
+        }
+
+        const std::string &payload = full_body.empty() ? resp.body : full_body;
+        try
+        {
+            rpc_response = nlohmann::json::parse(payload);
+        }
+        catch (const std::exception &e)
+        {
+            error = std::string("invalid JSON-RPC response from MCP server: ") + e.what();
+            return false;
+        }
+
+        if (!rpc_response.is_object())
+        {
+            error = "MCP JSON-RPC response must be an object";
+            return false;
+        }
+        return true;
+    }
+
+    bool notify(const nlohmann::json &rpc_notification,
+                std::chrono::milliseconds timeout,
+                std::string &error) override
+    {
+        error.clear();
+        if (!connected_.load())
+        {
+            error = "Streamable HTTP MCP transport is not connected";
+            return false;
+        }
+
+        HttpRequest req = make_post_request(rpc_notification);
+        HttpOptions http_opts = options_.http;
+        http_opts.read_timeout = std::max(timeout, std::chrono::milliseconds(1));
+        const HttpResponse resp = http_->send(req, http_opts);
+        capture_session_id(resp.headers);
+        if (!resp.ok())
+        {
+            error = resp.transport_ok
+                        ? ("MCP notification failed with HTTP status " + std::to_string(resp.status))
+                        : agent_sdk::detail::redact_secrets(resp.error);
+            return false;
+        }
+        return true;
+    }
+
+    void close() override
+    {
+        const bool was_connected = connected_.exchange(false);
+        std::string sid;
+        std::string proto_ver;
+        {
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            sid.swap(session_id_);
+            proto_ver = protocol_version_.empty() ? options_.protocol_version : protocol_version_;
+        }
+        if (was_connected && !sid.empty())
+        {
+            HttpRequest del;
+            del.method = "DELETE";
+            del.url = options_.endpoint_url;
+            del.headers = options_.headers;
+            del.headers["Mcp-Session-Id"] = sid;
+            if (!proto_ver.empty())
+                del.headers["MCP-Protocol-Version"] = proto_ver;
+            del.content_type.clear();
+            http_->send(del, options_.http);
+        }
+    }
+
+    std::string session_id() const
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        return session_id_;
+    }
+
+    std::string protocol_version() const
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        return protocol_version_;
+    }
+
+private:
+    HttpRequest make_post_request(const nlohmann::json &payload) const
+    {
+        HttpRequest req;
+        req.method = "POST";
+        req.url = options_.endpoint_url;
+        req.headers = options_.headers;
+        req.headers["Content-Type"] = "application/json";
+        req.headers["Accept"] = "application/json, text/event-stream";
+        {
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            const std::string &ver =
+                protocol_version_.empty() ? options_.protocol_version : protocol_version_;
+            if (!ver.empty())
+                req.headers["MCP-Protocol-Version"] = ver;
+            if (!session_id_.empty())
+                req.headers["Mcp-Session-Id"] = session_id_;
+        }
+        req.body = agent_sdk::detail::safe_json_dump(payload);
+        req.content_type = "application/json";
+        return req;
+    }
+
+    void capture_session_id(const std::map<std::string, std::string> &headers)
+    {
+        const std::string sid = agent_sdk::detail::find_header_ci(headers, "mcp-session-id");
+        if (!sid.empty())
+        {
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            session_id_ = sid;
+        }
+    }
+
+    void emit_notification(const nlohmann::json &msg)
+    {
+        NotificationHandler handler;
+        {
+            std::lock_guard<std::mutex> lock(notify_mutex_);
+            handler = notification_handler_;
+        }
+        if (!handler)
+            return;
+        handler(agent_sdk::detail::json_string_or(msg, "method"),
+                msg.contains("params") ? msg["params"] : nlohmann::json::object());
+    }
+
+    StreamableHttpMcpOptions options_;
+    std::unique_ptr<HttpTransport> http_;
+    std::atomic<bool> connected_{false};
+    mutable std::mutex session_mutex_;
+    std::string session_id_;
+    std::string protocol_version_;
+    std::mutex notify_mutex_;
+    NotificationHandler notification_handler_;
+};
+
+struct LegacySseMcpOptions
+{
+    std::string sse_url;
+    std::map<std::string, std::string> headers;
+    HttpOptions http;
+    std::chrono::milliseconds connect_timeout{5000};
+    std::chrono::milliseconds sse_read_timeout{0};
+    std::size_t max_event_bytes = 16ULL * 1024ULL * 1024ULL;
+    std::size_t max_pending_responses = 1024;
+};
+
+class LegacySseMcpTransport : public McpTransport
+{
+public:
+    explicit LegacySseMcpTransport(LegacySseMcpOptions options,
+                                   std::unique_ptr<HttpTransport> http_transport = nullptr)
+        : options_(std::move(options)),
+          http_(http_transport ? std::move(http_transport) : std::make_unique<HttplibTransport>())
+    {
+        agent_sdk::detail::register_header_secrets(options_.headers);
+    }
+
+    ~LegacySseMcpTransport() override { close(); }
+
+    LegacySseMcpTransport(const LegacySseMcpTransport &) = delete;
+    LegacySseMcpTransport &operator=(const LegacySseMcpTransport &) = delete;
+
+    void set_notification_handler(NotificationHandler handler) override
+    {
+        std::lock_guard<std::mutex> lock(notify_mutex_);
+        notification_handler_ = std::move(handler);
+    }
+
+    bool is_connected() const override
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return connected_ && !stream_ended_;
+    }
+
+    bool connect(std::string &error) override
+    {
+        error.clear();
+        agent_sdk::detail::ParsedUrl parsed;
+        if (!agent_sdk::detail::parse_url(options_.sse_url, parsed, &error))
+            return false;
+
+        close();
+        std::shared_ptr<HttpStreamCancel> cancel = std::make_shared<HttpStreamCancel>();
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            stop_requested_ = false;
+            stream_ended_ = false;
+            connected_ = false;
+            post_url_.clear();
+            stream_error_.clear();
+            responses_.clear();
+            response_order_.clear();
+            stream_cancel_ = cancel;
+        }
+
+        reader_thread_ = std::thread([this, parsed, cancel]() { run_sse_loop(parsed, cancel); });
+
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        const bool ready = cv_.wait_for(
+            lock, options_.connect_timeout,
+            [&]() { return !post_url_.empty() || stream_ended_ || stop_requested_; });
+
+        if (!ready)
+        {
+            error = "timed out waiting for MCP legacy SSE endpoint event";
+            lock.unlock();
+            close();
+            return false;
+        }
+        if (post_url_.empty())
+        {
+            error = stream_error_.empty()
+                        ? "legacy SSE stream ended before sending endpoint event"
+                        : stream_error_;
+            lock.unlock();
+            close();
+            return false;
+        }
+        connected_ = true;
+        return true;
+    }
+
+    bool request(const nlohmann::json &rpc_request,
+                 nlohmann::json &rpc_response,
+                 std::chrono::milliseconds timeout,
+                 std::string &error) override
+    {
+        rpc_response = nlohmann::json();
+        error.clear();
+
+        HttpResponse resp;
+        if (!send_post(rpc_request, timeout, "MCP POST", resp, error))
+            return false;
+
+        const nlohmann::json expected_id =
+            rpc_request.is_object() && rpc_request.contains("id")
+                ? rpc_request["id"]
+                : nlohmann::json();
+        const std::string key = rpc_id_key(expected_id);
+
+        // Some legacy bridges echo the JSON-RPC response synchronously on POST.
+        if (!resp.body.empty())
+        {
+            const nlohmann::json direct = nlohmann::json::parse(resp.body, nullptr, false);
+            if (direct.is_object() && direct.contains("id") &&
+                rpc_id_matches(direct["id"], expected_id))
+            {
+                rpc_response = direct;
+                return true;
+            }
+        }
+
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        const bool got = cv_.wait_for(
+            lock, std::max(timeout, std::chrono::milliseconds(1)),
+            [&]() {
+                return responses_.count(key) != 0 || stream_ended_ || stop_requested_;
+            });
+
+        const auto it = responses_.find(key);
+        if (it != responses_.end())
+        {
+            rpc_response = std::move(it->second);
+            responses_.erase(it);
+            return true;
+        }
+
+        if (!got)
+            error = "timed out waiting for MCP legacy SSE response";
+        else
+            error = stream_error_.empty() ? "legacy SSE stream closed" : stream_error_;
+        return false;
+    }
+
+    bool notify(const nlohmann::json &rpc_notification,
+                std::chrono::milliseconds timeout,
+                std::string &error) override
+    {
+        HttpResponse ignored;
+        return send_post(rpc_notification, timeout, "MCP notification", ignored, error);
+    }
+
+    void close() override
+    {
+        std::shared_ptr<HttpStreamCancel> cancel;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            stop_requested_ = true;
+            connected_ = false;
+            cancel = stream_cancel_;
+        }
+        cv_.notify_all();
+        if (cancel)
+            cancel->cancel();
+
+        if (reader_thread_.joinable())
+        {
+            // Keep nudging cancel in case the reader thread was between stream() setup and send().
+            std::unique_lock<std::mutex> lock(state_mutex_);
+            while (!stream_ended_)
+            {
+                lock.unlock();
+                if (cancel)
+                    cancel->cancel();
+                lock.lock();
+                if (stream_ended_)
+                    break;
+                cv_.wait_for(lock, std::chrono::milliseconds(10), [&]() { return stream_ended_; });
+            }
+            lock.unlock();
+            reader_thread_.join();
+        }
+    }
+
+private:
+    bool send_post(const nlohmann::json &payload,
+                   std::chrono::milliseconds timeout,
+                   const char *op_label,
+                   HttpResponse &resp_out,
+                   std::string &error)
+    {
+        error.clear();
+        std::string post_url;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!connected_ || post_url_.empty())
+            {
+                error = "legacy SSE MCP transport is not connected";
+                return false;
+            }
+            post_url = post_url_;
+        }
+
+        HttpRequest req;
+        req.method = "POST";
+        req.url = post_url;
+        req.headers = options_.headers;
+        req.headers["Content-Type"] = "application/json";
+        req.body = agent_sdk::detail::safe_json_dump(payload);
+        req.content_type = "application/json";
+
+        HttpOptions post_opts = options_.http;
+        post_opts.read_timeout = std::max(timeout, std::chrono::milliseconds(1));
+        resp_out = http_->send(req, post_opts);
+        if (!resp_out.ok())
+        {
+            error = resp_out.transport_ok
+                        ? (std::string(op_label) + " failed with HTTP status " +
+                           std::to_string(resp_out.status))
+                        : agent_sdk::detail::redact_secrets(resp_out.error);
+            return false;
+        }
+        return true;
+    }
+
+    void run_sse_loop(agent_sdk::detail::ParsedUrl base_parsed,
+                      std::shared_ptr<HttpStreamCancel> cancel)
+    {
+        HttpRequest get_req;
+        get_req.method = "GET";
+        get_req.url = options_.sse_url;
+        get_req.headers = options_.headers;
+        get_req.headers["Accept"] = "text/event-stream";
+        get_req.content_type.clear();
+
+        HttpOptions sse_opts = options_.http;
+        if (options_.sse_read_timeout.count() > 0)
+            sse_opts.read_timeout = options_.sse_read_timeout;
+
+        bool abort_stream = false;
+        agent_sdk::detail::SseEventParser parser(
+            [&](const agent_sdk::detail::SseEvent &ev)
+            {
+                if (ev.event == "endpoint")
+                {
+                    const std::string trimmed = agent_sdk::detail::trim_copy(ev.data);
+                    std::string resolved = detail_mcp::resolve_relative_url(options_.sse_url, trimmed);
+                    agent_sdk::detail::ParsedUrl check;
+                    if (resolved.empty() ||
+                        !agent_sdk::detail::parse_url(resolved, check) ||
+                        !detail_mcp::is_same_origin(base_parsed, check))
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex_);
+                            if (post_url_.empty())
+                                stream_error_ = "rejected cross-origin or invalid MCP SSE endpoint";
+                        }
+                        abort_stream = true;
+                        cv_.notify_all();
+                        return;
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        if (post_url_.empty())
+                            post_url_ = std::move(resolved);
+                    }
+                    cv_.notify_all();
+                    return;
+                }
+
+                if ((ev.event.empty() || ev.event == "message") && !ev.data.empty())
+                {
+                    const nlohmann::json msg = nlohmann::json::parse(ev.data, nullptr, false);
+                    if (!msg.is_object())
+                        return;
+                    if (msg.contains("method") && !msg.contains("id"))
+                    {
+                        NotificationHandler handler;
+                        {
+                            std::lock_guard<std::mutex> lock(notify_mutex_);
+                            handler = notification_handler_;
+                        }
+                        if (handler)
+                        {
+                            handler(agent_sdk::detail::json_string_or(msg, "method"),
+                                    msg.contains("params") ? msg["params"] : nlohmann::json::object());
+                        }
+                        return;
+                    }
+                    if (msg.contains("id"))
+                    {
+                        const std::string key = rpc_id_key(msg["id"]);
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        if (responses_.count(key) == 0)
+                        {
+                            if (options_.max_pending_responses > 0 &&
+                                response_order_.size() >= options_.max_pending_responses)
+                            {
+                                responses_.erase(response_order_.front());
+                                response_order_.pop_front();
+                            }
+                            response_order_.push_back(key);
+                        }
+                        responses_[key] = msg;
+                        cv_.notify_all();
+                    }
+                }
+            },
+            options_.max_event_bytes);
+
+        HttpResponse resp;
+        const bool ok = http_->stream(
+            get_req, sse_opts,
+            [&](const char *data, std::size_t size) -> bool
+            {
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    if (stop_requested_)
+                        return false;
+                }
+                if (!parser.feed(data, size))
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        if (stream_error_.empty())
+                            stream_error_ = "legacy SSE event exceeded max_event_bytes";
+                    }
+                    return false;
+                }
+                if (abort_stream)
+                    return false;
+                return true;
+            },
+            resp, cancel);
+
+        parser.flush();
+        if (parser.overflowed())
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (stream_error_.empty())
+                stream_error_ = "legacy SSE event exceeded max_event_bytes";
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            stream_ended_ = true;
+            if (!ok && !stop_requested_ && stream_error_.empty())
+            {
+                stream_error_ = resp.transport_ok
+                                    ? ("legacy SSE HTTP status " + std::to_string(resp.status))
+                                    : agent_sdk::detail::redact_secrets(resp.error);
+            }
+        }
+        cv_.notify_all();
+    }
+
+    LegacySseMcpOptions options_;
+    std::unique_ptr<HttpTransport> http_;
+    mutable std::mutex state_mutex_;
+    std::condition_variable cv_;
+    std::thread reader_thread_;
+    std::shared_ptr<HttpStreamCancel> stream_cancel_;
+    bool stop_requested_ = false;
+    bool stream_ended_ = false;
+    bool connected_ = false;
+    std::string post_url_;
+    std::string stream_error_;
+    std::map<std::string, nlohmann::json> responses_;
+    std::deque<std::string> response_order_;
+    std::mutex notify_mutex_;
+    NotificationHandler notification_handler_;
+};
+
+class InProcessMcpTransport : public McpTransport
+{
+public:
+    using Handler = std::function<std::optional<nlohmann::json>(const nlohmann::json &)>;
+
+    explicit InProcessMcpTransport(Handler handler) : handler_(std::move(handler)) {}
+
+    void set_notification_handler(NotificationHandler) override {}
+
+    bool connect(std::string &error) override
+    {
+        error.clear();
+        if (!handler_)
+        {
+            error = "in-process MCP handler must not be null";
+            return false;
+        }
+        connected_ = true;
+        return true;
+    }
+
+    bool request(const nlohmann::json &rpc_request,
+                 nlohmann::json &rpc_response,
+                 std::chrono::milliseconds,
+                 std::string &error) override
+    {
+        rpc_response = nlohmann::json();
+        error.clear();
+        if (!connected_ || !handler_)
+        {
+            error = "in-process MCP transport is not connected";
+            return false;
+        }
+        try
+        {
+            auto reply = handler_(rpc_request);
+            if (!reply.has_value())
+            {
+                error = "in-process MCP handler returned no response";
+                return false;
+            }
+            rpc_response = std::move(*reply);
+            return true;
+        }
+        catch (const std::exception &e)
+        {
+            error = agent_sdk::detail::redact_secrets(e.what());
+            return false;
+        }
+        catch (...)
+        {
+            error = "in-process MCP handler threw an unknown exception";
+            return false;
+        }
+    }
+
+    bool notify(const nlohmann::json &rpc_notification,
+                std::chrono::milliseconds,
+                std::string &error) override
+    {
+        error.clear();
+        if (!connected_ || !handler_)
+        {
+            error = "in-process MCP transport is not connected";
+            return false;
+        }
+        try
+        {
+            handler_(rpc_notification);
+            return true;
+        }
+        catch (const std::exception &e)
+        {
+            error = agent_sdk::detail::redact_secrets(e.what());
+            return false;
+        }
+        catch (...)
+        {
+            error = "in-process MCP handler threw an unknown exception";
+            return false;
+        }
+    }
+
+    void close() override { connected_ = false; }
+    bool is_connected() const override { return connected_; }
+
+private:
+    Handler handler_;
+    std::atomic<bool> connected_{false};
+};
+
+} // namespace mcp
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_MCP
+
+// ---------------------------------------------------------------------------
+// agent_sdk/tool.hpp
+// ---------------------------------------------------------------------------
+#include <functional>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+
+class Tool
+{
+public:
+    virtual ~Tool() = default;
+
+    virtual std::string getName() const = 0;
+    virtual std::string getDescription() const = 0;
+    virtual nlohmann::json getSchema() const = 0;
+    virtual nlohmann::json execute(const nlohmann::json &parameters) = 0;
+
+    /// A successful call to a terminal tool completes the agent turn.
+    virtual bool isTerminal() const { return false; }
+
+    /**
+     * Decide whether a result from this tool ends the turn.
+     *
+     * By default a terminal tool is successful unless the result is an object
+     * with `"ok": false`, a non-empty `"error"`, or `"success": false`.
+     */
+    virtual bool isTerminalResult(const nlohmann::json &result) const
+    {
+        if (!isTerminal())
+            return false;
+
+        if (result.is_object())
+        {
+            if (result.contains("ok") && result["ok"].is_boolean())
+                return result["ok"].get<bool>();
+
+            if (result.contains("success") && result["success"].is_boolean())
+                return result["success"].get<bool>();
+
+            if (result.contains("error"))
+            {
+                const auto &error = result["error"];
+                if (error.is_boolean())
+                    return !error.get<bool>();
+                if (!error.is_null())
+                {
+                    if (error.is_string() && error.get<std::string>().empty())
+                        return true;
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+};
+
+/// Convenience tool built from a lambda instead of a subclass.
+class FunctionTool : public Tool
+{
+public:
+    using Function = std::function<nlohmann::json(const nlohmann::json &)>;
+
+    FunctionTool(std::string name,
+                 std::string description,
+                 nlohmann::json parameters_schema,
+                 Function function,
+                 bool terminal = false)
+        : name_(std::move(name)),
+          description_(std::move(description)),
+          parameters_(std::move(parameters_schema)),
+          function_(std::move(function)),
+          terminal_(terminal)
+    {
+        if (!function_)
+            throw std::invalid_argument("FunctionTool requires a callable");
+    }
+
+    std::string getName() const override { return name_; }
+    std::string getDescription() const override { return description_; }
+
+    nlohmann::json getSchema() const override
+    {
+        return {
+            {"type", "function"},
+            {"function",
+             {{"name", name_},
+              {"description", description_},
+              {"parameters", parameters_}}}};
+    }
+
+    nlohmann::json execute(const nlohmann::json &parameters) override
+    {
+        return function_(parameters);
+    }
+
+    bool isTerminal() const override { return terminal_; }
+
+private:
+    std::string name_;
+    std::string description_;
+    nlohmann::json parameters_;
+    Function function_;
+    bool terminal_ = false;
+};
+
+inline std::shared_ptr<Tool> makeTool(std::string name,
+                                      std::string description,
+                                      nlohmann::json parameters_schema,
+                                      FunctionTool::Function function,
+                                      bool terminal = false)
+{
+    return std::make_shared<FunctionTool>(
+        std::move(name), std::move(description), std::move(parameters_schema),
+        std::move(function), terminal);
+}
+
+inline nlohmann::json make_schema(std::map<std::string, nlohmann::json> properties,
+                                  std::vector<std::string> required = {})
+{
+    nlohmann::json property_object = nlohmann::json::object();
+    for (auto &entry : properties)
+        property_object[entry.first] = std::move(entry.second);
+
+    nlohmann::json schema = {
+        {"type", "object"},
+        {"properties", std::move(property_object)}};
+
+    if (!required.empty())
+        schema["required"] = std::move(required);
+
+    return schema;
+}
+
+/// Owns tools, rejects null/duplicate/empty names, and generates wire schemas.
+class ToolRegistry
+{
+public:
+    void add(std::shared_ptr<Tool> tool)
+    {
+        if (!tool)
+            throw std::invalid_argument("tool must not be null");
+
+        std::string name = tool->getName();
+        if (name.empty())
+            throw std::invalid_argument("tool name must not be empty");
+
+        if (tools_.count(name) != 0)
+            throw std::invalid_argument("duplicate tool name: " + name);
+
+        tools_.emplace(std::move(name), std::move(tool));
+    }
+
+    void add_all(const std::vector<std::shared_ptr<Tool>> &tools)
+    {
+        for (const auto &tool : tools)
+            add(tool);
+    }
+
+    bool contains(const std::string &name) const { return tools_.count(name) != 0; }
+
+    std::shared_ptr<Tool> find(const std::string &name) const
+    {
+        const auto it = tools_.find(name);
+        return it == tools_.end() ? nullptr : it->second;
+    }
+
+    const std::map<std::string, std::shared_ptr<Tool>> &all() const { return tools_; }
+    std::size_t size() const { return tools_.size(); }
+    bool empty() const { return tools_.empty(); }
+
+    nlohmann::json schemas() const
+    {
+        nlohmann::json result = nlohmann::json::array();
+        for (const auto &entry : tools_)
+            result.push_back(entry.second->getSchema());
+        return result;
+    }
+
+private:
+    std::map<std::string, std::shared_ptr<Tool>> tools_;
+};
+
+} // namespace agent_sdk
+
+// ---------------------------------------------------------------------------
+// agent_sdk/mcp/client.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MCP
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+namespace mcp
+{
+
+namespace detail_mcp
+{
+
+inline nlohmann::json redact_json_value(const nlohmann::json &value)
+{
+    if (value.is_string())
+        return nlohmann::json(agent_sdk::detail::redact_secrets(value.get<std::string>()));
+    if (value.is_array())
+    {
+        nlohmann::json out = nlohmann::json::array();
+        for (const auto &item : value)
+            out.push_back(redact_json_value(item));
+        return out;
+    }
+    if (value.is_object())
+    {
+        nlohmann::json out = nlohmann::json::object();
+        for (auto it = value.begin(); it != value.end(); ++it)
+            out[it.key()] = redact_json_value(it.value());
+        return out;
+    }
+    return value;
+}
+
+} // namespace detail_mcp
+
+struct McpClientOptions
+{
+    McpImplementation client_info;
+    std::chrono::milliseconds request_timeout{30000};
+    std::size_t max_pagination_pages = 256;
+};
+
+struct McpToolFilter
+{
+    std::vector<std::string> allow_list;
+    std::vector<std::string> deny_list;
+    std::string name_prefix;
+
+    bool matches(const std::string &tool_name) const
+    {
+        if (!allow_list.empty())
+        {
+            if (std::find(allow_list.begin(), allow_list.end(), tool_name) == allow_list.end())
+                return false;
+        }
+        if (std::find(deny_list.begin(), deny_list.end(), tool_name) != deny_list.end())
+            return false;
+        return true;
+    }
+
+    std::string exposed_name(const std::string &tool_name) const
+    {
+        return name_prefix.empty() ? tool_name : (name_prefix + tool_name);
+    }
+};
+
+class McpClient;
+
+class McpToolAdapter : public Tool
+{
+public:
+    McpToolAdapter(std::shared_ptr<McpClient> client,
+                   McpToolInfo info,
+                   std::string exposed_name = {})
+        : client_(std::move(client)),
+          exposed_name_(exposed_name.empty() ? info.name : std::move(exposed_name)),
+          info_(std::move(info))
+    {
+        if (!client_)
+            throw std::invalid_argument("McpToolAdapter requires a non-null McpClient");
+        if (exposed_name_.empty())
+            throw std::invalid_argument("McpToolAdapter requires a non-empty tool name");
+    }
+
+    std::string getName() const override { return exposed_name_; }
+    std::string getDescription() const override { return info_.description; }
+
+    nlohmann::json getSchema() const override
+    {
+        nlohmann::json params = info_.input_schema;
+        if (!params.is_object())
+            params = {{"type", "object"}, {"properties", nlohmann::json::object()}};
+        else if (!params.contains("type"))
+            params["type"] = "object";
+
+        return {
+            {"type", "function"},
+            {"function",
+             {{"name", exposed_name_},
+              {"description", info_.description},
+              {"parameters", std::move(params)}}}};
+    }
+
+    inline nlohmann::json execute(const nlohmann::json &parameters) override;
+
+private:
+    std::shared_ptr<McpClient> client_;
+    std::string exposed_name_;
+    McpToolInfo info_;
+};
+
+class McpClient : public std::enable_shared_from_this<McpClient>
+{
+public:
+    explicit McpClient(std::unique_ptr<McpTransport> transport,
+                       McpClientOptions options = {})
+        : transport_(std::move(transport)), options_(std::move(options))
+    {
+        if (!transport_)
+            throw std::invalid_argument("McpClient requires a non-null McpTransport");
+    }
+
+    ~McpClient() { close(); }
+
+    McpClient(const McpClient &) = delete;
+    McpClient &operator=(const McpClient &) = delete;
+
+    static std::shared_ptr<McpClient> stdio(StdioMcpOptions stdio_opts,
+                                            McpClientOptions client_opts = {})
+    {
+        return std::make_shared<McpClient>(
+            std::make_unique<StdioMcpTransport>(std::move(stdio_opts)),
+            std::move(client_opts));
+    }
+
+    static std::shared_ptr<McpClient> streamable_http(
+        StreamableHttpMcpOptions http_opts,
+        McpClientOptions client_opts = {},
+        std::unique_ptr<HttpTransport> http_transport = nullptr)
+    {
+        return std::make_shared<McpClient>(
+            std::make_unique<StreamableHttpMcpTransport>(
+                std::move(http_opts), std::move(http_transport)),
+            std::move(client_opts));
+    }
+
+    static std::shared_ptr<McpClient> legacy_sse(
+        LegacySseMcpOptions sse_opts,
+        McpClientOptions client_opts = {},
+        std::unique_ptr<HttpTransport> http_transport = nullptr)
+    {
+        return std::make_shared<McpClient>(
+            std::make_unique<LegacySseMcpTransport>(
+                std::move(sse_opts), std::move(http_transport)),
+            std::move(client_opts));
+    }
+
+    static std::shared_ptr<McpClient> in_process(
+        InProcessMcpTransport::Handler handler,
+        McpClientOptions client_opts = {})
+    {
+        return std::make_shared<McpClient>(
+            std::make_unique<InProcessMcpTransport>(std::move(handler)),
+            std::move(client_opts));
+    }
+
+    void set_notification_handler(McpTransport::NotificationHandler handler)
+    {
+        transport_->set_notification_handler(std::move(handler));
+    }
+
+    bool is_connected() const
+    {
+        return initialized_.load() && transport_->is_connected();
+    }
+
+    McpResult<McpInitializeResult> connect()
+    {
+        std::lock_guard<std::mutex> lock(rpc_mutex_);
+        McpResult<McpInitializeResult> out;
+        if (initialized_.load() && transport_->is_connected())
+        {
+            out.ok = true;
+            out.value = init_result_;
+            return out;
+        }
+
+        std::string transport_error;
+        if (!transport_->connect(transport_error))
+        {
+            out.error = {kRpcInternalError,
+                         agent_sdk::detail::redact_secrets(transport_error), nullptr};
+            return out;
+        }
+
+        const nlohmann::json params = {
+            {"protocolVersion", kMcpProtocolVersion},
+            {"capabilities", nlohmann::json::object()},
+            {"clientInfo", options_.client_info.to_json()}};
+
+        nlohmann::json result_json;
+        if (!send_rpc_locked("initialize", params, result_json, out.error))
+        {
+            transport_->close();
+            return out;
+        }
+
+        init_result_ = McpInitializeResult::from_json(result_json);
+        if (!init_result_.protocol_version.empty())
+            transport_->set_negotiated_protocol_version(init_result_.protocol_version);
+
+        std::string notify_error;
+        const nlohmann::json initialized_note =
+            make_rpc_notification("notifications/initialized", nlohmann::json::object());
+        if (!transport_->notify(initialized_note, options_.request_timeout, notify_error))
+        {
+            transport_->close();
+            out.error = {kRpcInternalError,
+                         agent_sdk::detail::redact_secrets(notify_error), nullptr};
+            return out;
+        }
+
+        initialized_.store(true);
+        out.ok = true;
+        out.value = init_result_;
+        return out;
+    }
+
+    void close()
+    {
+        std::lock_guard<std::mutex> lock(rpc_mutex_);
+        initialized_.store(false);
+        transport_->close();
+    }
+
+    McpResult<bool> ping()
+    {
+        McpResult<bool> out;
+        nlohmann::json result;
+        std::lock_guard<std::mutex> lock(rpc_mutex_);
+        if (!send_rpc_locked("ping", nlohmann::json::object(), result, out.error))
+            return out;
+        out.ok = true;
+        out.value = true;
+        return out;
+    }
+
+    McpResult<std::vector<McpToolInfo>> list_tools()
+    {
+        return list_paginated<McpToolInfo>("tools/list", "tools");
+    }
+
+    McpResult<McpToolResult> call_tool(
+        const std::string &name,
+        const nlohmann::json &arguments = nlohmann::json::object())
+    {
+        McpResult<McpToolResult> out;
+        if (name.empty())
+        {
+            out.error = {kRpcInvalidParams, "MCP tool name must not be empty", nullptr};
+            return out;
+        }
+        const nlohmann::json params = {
+            {"name", name},
+            {"arguments", arguments.is_object() ? arguments : nlohmann::json::object()}};
+        nlohmann::json result;
+        std::lock_guard<std::mutex> lock(rpc_mutex_);
+        if (!send_rpc_locked("tools/call", params, result, out.error))
+            return out;
+        out.ok = true;
+        out.value = McpToolResult::from_json(result);
+        return out;
+    }
+
+    McpResult<std::vector<McpResource>> list_resources()
+    {
+        return list_paginated<McpResource>("resources/list", "resources");
+    }
+
+    McpResult<std::vector<McpResourceTemplate>> list_resource_templates()
+    {
+        return list_paginated<McpResourceTemplate>(
+            "resources/templates/list", "resourceTemplates");
+    }
+
+    McpResult<std::vector<McpResourceContents>> read_resource(const std::string &uri)
+    {
+        McpResult<std::vector<McpResourceContents>> out;
+        nlohmann::json result;
+        std::lock_guard<std::mutex> lock(rpc_mutex_);
+        if (!send_rpc_locked("resources/read", {{"uri", uri}}, result, out.error))
+            return out;
+        if (result.is_object() && result.contains("contents") && result["contents"].is_array())
+        {
+            for (const auto &item : result["contents"])
+                out.value.push_back(McpResourceContents::from_json(item));
+        }
+        out.ok = true;
+        return out;
+    }
+
+    McpResult<std::vector<McpPrompt>> list_prompts()
+    {
+        return list_paginated<McpPrompt>("prompts/list", "prompts");
+    }
+
+    McpResult<McpPromptResult> get_prompt(
+        const std::string &name,
+        const std::map<std::string, std::string> &arguments = {})
+    {
+        McpResult<McpPromptResult> out;
+        nlohmann::json params = {{"name", name}};
+        if (!arguments.empty())
+            params["arguments"] = arguments;
+        nlohmann::json result;
+        std::lock_guard<std::mutex> lock(rpc_mutex_);
+        if (!send_rpc_locked("prompts/get", params, result, out.error))
+            return out;
+        out.ok = true;
+        out.value = McpPromptResult::from_json(result);
+        return out;
+    }
+
+    std::vector<std::shared_ptr<Tool>> as_tools(const McpToolFilter &filter = {})
+    {
+        if (!is_connected())
+        {
+            const auto conn = connect();
+            if (!conn)
+            {
+                throw std::runtime_error(
+                    "failed to connect MCP client: " +
+                    agent_sdk::detail::redact_secrets(conn.error.message));
+            }
+        }
+
+        const auto listed = list_tools();
+        if (!listed)
+        {
+            throw std::runtime_error(
+                "failed to list MCP tools: " +
+                agent_sdk::detail::redact_secrets(listed.error.message));
+        }
+
+        std::vector<std::shared_ptr<Tool>> tools;
+        auto self = shared_from_this();
+        for (const auto &info : listed.value)
+        {
+            if (!filter.matches(info.name))
+                continue;
+            tools.push_back(std::make_shared<McpToolAdapter>(
+                self, info, filter.exposed_name(info.name)));
+        }
+        return tools;
+    }
+
+    McpInitializeResult initialize_result() const
+    {
+        std::lock_guard<std::mutex> lock(rpc_mutex_);
+        return init_result_;
+    }
+
+private:
+    template <typename ItemT>
+    McpResult<std::vector<ItemT>> list_paginated(const std::string &method,
+                                                 const char *array_key)
+    {
+        McpResult<std::vector<ItemT>> out;
+        std::string cursor;
+        std::set<std::string> seen_cursors;
+
+        std::lock_guard<std::mutex> lock(rpc_mutex_);
+        for (std::size_t page = 0; page < options_.max_pagination_pages; ++page)
+        {
+            nlohmann::json params = nlohmann::json::object();
+            if (!cursor.empty())
+                params["cursor"] = cursor;
+
+            nlohmann::json result;
+            if (!send_rpc_locked(method, params, result, out.error))
+                return out;
+
+            if (result.is_object() && result.contains(array_key) &&
+                result[array_key].is_array())
+            {
+                for (const auto &item : result[array_key])
+                    out.value.push_back(ItemT::from_json(item));
+            }
+
+            const std::string next =
+                result.is_object() ? agent_sdk::detail::json_string_or(result, "nextCursor")
+                                   : std::string{};
+            if (next.empty() || seen_cursors.count(next) != 0)
+            {
+                out.ok = true;
+                return out;
+            }
+            seen_cursors.insert(next);
+            cursor = next;
+        }
+
+        out.error = {kRpcInternalError, "MCP pagination exceeded max_pagination_pages", nullptr};
+        return out;
+    }
+
+    bool send_rpc_locked(const std::string &method,
+                         const nlohmann::json &params,
+                         nlohmann::json &result_out,
+                         McpRpcError &error_out)
+    {
+        const std::uint64_t id = next_id_.fetch_add(1);
+        const nlohmann::json req = make_rpc_request(id, method, params);
+        nlohmann::json resp;
+        std::string transport_error;
+        if (!transport_->request(req, resp, options_.request_timeout, transport_error))
+        {
+            if (resp.is_object() && resp.contains("error") && resp["error"].is_object())
+            {
+                error_out.code = agent_sdk::detail::json_int_or(
+                    resp["error"], "code", kRpcInternalError);
+                error_out.message = agent_sdk::detail::redact_secrets(
+                    agent_sdk::detail::json_string_or(resp["error"], "message", transport_error));
+                if (resp["error"].contains("data"))
+                    error_out.data = detail_mcp::redact_json_value(resp["error"]["data"]);
+                return false;
+            }
+            error_out = {kRpcInternalError,
+                         agent_sdk::detail::redact_secrets(transport_error), nullptr};
+            return false;
+        }
+
+        if (!resp.is_object())
+        {
+            error_out = {kRpcInternalError, "invalid MCP JSON-RPC response", nullptr};
+            return false;
+        }
+
+        if (resp.contains("error") && resp["error"].is_object())
+        {
+            error_out.code = agent_sdk::detail::json_int_or(
+                resp["error"], "code", kRpcInternalError);
+            error_out.message = agent_sdk::detail::redact_secrets(
+                agent_sdk::detail::json_string_or(resp["error"], "message", "MCP RPC error"));
+            if (resp["error"].contains("data"))
+                error_out.data = detail_mcp::redact_json_value(resp["error"]["data"]);
+            return false;
+        }
+
+        result_out = resp.contains("result") ? resp["result"] : nlohmann::json::object();
+        return true;
+    }
+
+    std::unique_ptr<McpTransport> transport_;
+    McpClientOptions options_;
+    std::atomic<std::uint64_t> next_id_{1};
+    std::atomic<bool> initialized_{false};
+    McpInitializeResult init_result_;
+    mutable std::mutex rpc_mutex_;
+};
+
+inline nlohmann::json McpToolAdapter::execute(const nlohmann::json &parameters)
+{
+    const auto result = client_->call_tool(info_.name, parameters);
+    if (!result)
+    {
+        return {
+            {"ok", false},
+            {"error", agent_sdk::detail::redact_secrets(result.error.message)}};
+    }
+
+    if (result.value.is_error)
+    {
+        const std::string err_text = result.value.text_summary();
+        return {
+            {"ok", false},
+            {"error", agent_sdk::detail::redact_secrets(
+                          err_text.empty() ? std::string("MCP tool returned an error") : err_text)}};
+    }
+
+#if AGENT_SDK_HAS_MULTIMODAL
+    std::vector<ContentPart> parts;
+    bool has_non_text = false;
+    for (const auto &block : result.value.content)
+    {
+        if (const auto converted = block.to_content_part())
+        {
+            if (!converted->is_text())
+                has_non_text = true;
+            parts.push_back(*converted);
+        }
+    }
+    if (has_non_text)
+    {
+        nlohmann::json meta = nlohmann::json::object();
+        if (result.value.structured_content.is_object() &&
+            !result.value.structured_content.empty())
+        {
+            meta["structured_content"] = result.value.structured_content;
+        }
+        return make_multimodal_tool_result(parts, true, std::move(meta));
+    }
+#endif
+
+    nlohmann::json out = {{"ok", true}, {"text", result.value.text_summary()}};
+    if (result.value.structured_content.is_object() &&
+        !result.value.structured_content.empty())
+    {
+        out["structured_content"] = result.value.structured_content;
+    }
+    return out;
+}
+
+} // namespace mcp
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_MCP
+
+// ---------------------------------------------------------------------------
 // agent_sdk/provider.hpp
 // ---------------------------------------------------------------------------
 #include <functional>
@@ -2377,6 +6988,8 @@ public:
 // ---------------------------------------------------------------------------
 #include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 
 
@@ -2443,75 +7056,241 @@ inline std::string message_content_text(const nlohmann::json &message)
         return content.get<std::string>();
     if (content.is_null())
         return {};
+    if (content.is_array())
+    {
+        std::string joined;
+        bool all_block_objects = !content.empty();
+        for (const auto &item : content)
+        {
+            if (!item.is_object())
+            {
+                all_block_objects = false;
+                continue;
+            }
+            const std::string type = json_string_or(item, "type");
+            if ((type == "text" || type == "input_text" || type.empty()) &&
+                item.contains("text") && item["text"].is_string())
+            {
+                const std::string text = item["text"].get<std::string>();
+                if (!text.empty())
+                {
+                    if (!joined.empty())
+                        joined.push_back('\n');
+                    joined += text;
+                }
+            }
+        }
+        if (all_block_objects)
+            return joined;
+    }
     return safe_json_dump(content);
 }
 
-} // namespace detail
-} // namespace agent_sdk
+#if AGENT_SDK_HAS_MULTIMODAL
 
-// ---------------------------------------------------------------------------
-// agent_sdk/detail/sse.hpp
-// ---------------------------------------------------------------------------
-#include <functional>
-#include <string>
-
-
-namespace agent_sdk
+inline bool looks_like_openai_file_id(const std::string &value)
 {
-namespace detail
+    return !value.empty() &&
+           value.find(':') == std::string::npos &&
+           value.find('/') == std::string::npos &&
+           value.find('\\') == std::string::npos;
+}
+
+inline std::vector<ContentPart> extract_non_text_parts(const nlohmann::json &content_array)
 {
-
-/**
- * Minimal Server-Sent Events decoder.
- *
- * Provider streams used by this SDK emit one JSON payload per `data:` line.
- * Comment/keep-alive lines (`: ping`) are ignored. Bare JSON lines are
- * accepted as a pragmatic fallback for compatible servers.
- */
-class SseParser
-{
-public:
-    using Handler = std::function<void(const std::string &)>;
-
-    explicit SseParser(Handler handler) : handler_(std::move(handler)) {}
-
-    void feed(const char *data, std::size_t size)
+    std::vector<ContentPart> media;
+    if (!content_array.is_array())
+        return media;
+    for (const auto &part : content_parts_from_json(content_array))
     {
-        lines_.feed(data, size, [this](const std::string &line) { on_line(line); });
+        if (!part.is_text())
+            media.push_back(part);
     }
+    return media;
+}
 
-    void flush()
+inline std::vector<ContentPart> extract_tool_media_parts(const nlohmann::json &message)
+{
+    if (!message.is_object() || !message.contains("content_parts"))
+        return {};
+    return extract_non_text_parts(message["content_parts"]);
+}
+
+inline nlohmann::json openai_chat_content_blocks(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto &part : parts)
     {
-        lines_.flush([this](const std::string &line) { on_line(line); });
-    }
-
-    void reset() { lines_.clear(); }
-
-private:
-    void on_line(const std::string &line)
-    {
-        if (line.empty() || line.front() == ':')
-            return;
-
-        if (line.rfind("data:", 0) == 0)
+        switch (part.type)
         {
-            std::string payload = line.substr(5);
-            if (!payload.empty() && payload.front() == ' ')
-                payload.erase(payload.begin());
-            if (!payload.empty())
-                handler_(payload);
+        case ContentPartType::Text:
+            blocks.push_back({{"type", "text"}, {"text", part.text}});
+            break;
+        case ContentPartType::ImageBytes:
+        {
+            nlohmann::json image_url = {
+                {"url", "data:" + part.mime_type + ";base64," + part.data_base64}};
+            if (!part.detail.empty())
+                image_url["detail"] = part.detail;
+            blocks.push_back({{"type", "image_url"}, {"image_url", std::move(image_url)}});
+            break;
+        }
+        case ContentPartType::ImageUrl:
+        {
+            nlohmann::json image_url = {{"url", part.url}};
+            if (!part.detail.empty())
+                image_url["detail"] = part.detail;
+            blocks.push_back({{"type", "image_url"}, {"image_url", std::move(image_url)}});
+            break;
+        }
+        case ContentPartType::AudioBytes:
+        {
+            const std::string format = mime_to_openai_audio_format(part.mime_type);
+            if (!format.empty())
+            {
+                blocks.push_back({
+                    {"type", "input_audio"},
+                    {"input_audio", {{"data", part.data_base64}, {"format", format}}}});
+            }
+            else
+            {
+                blocks.push_back({{"type", "text"}, {"text", part.describe_text()}});
+            }
+            break;
+        }
+        case ContentPartType::DocumentBytes:
+        {
+            const std::string fname = part.filename.empty() ? std::string("document") : part.filename;
+            blocks.push_back({
+                {"type", "file"},
+                {"file",
+                 {{"filename", fname},
+                  {"file_data", "data:" + part.mime_type + ";base64," + part.data_base64}}}});
+            break;
+        }
+        case ContentPartType::DocumentUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                const std::string fname = part.filename.empty() ? std::string("document") : part.filename;
+                blocks.push_back({
+                    {"type", "file"},
+                    {"file",
+                     {{"filename", fname},
+                      {"file_data", "data:" + data_mime + ";base64," + data_b64}}}});
+            }
+            else
+            {
+                blocks.push_back({{"type", "text"}, {"text", part.describe_text()}});
+            }
+            break;
+        }
+        case ContentPartType::FileUri:
+        {
+            if (looks_like_openai_file_id(part.url))
+                blocks.push_back({{"type", "file"}, {"file", {{"file_id", part.url}}}});
+            else
+                blocks.push_back({{"type", "text"}, {"text", part.describe_text()}});
+            break;
+        }
+        }
+    }
+    return blocks;
+}
+
+#endif // AGENT_SDK_HAS_MULTIMODAL
+
+inline nlohmann::json prepare_openai_chat_messages(
+    const std::vector<nlohmann::json> &messages,
+    const std::map<std::string, std::string> *mistral_ids = nullptr)
+{
+    nlohmann::json sanitized = nlohmann::json::array();
+#if AGENT_SDK_HAS_MULTIMODAL
+    std::vector<ContentPart> pending_tool_media;
+    auto flush_tool_media = [&]()
+    {
+        if (pending_tool_media.empty())
             return;
+        std::vector<ContentPart> companion;
+        companion.reserve(pending_tool_media.size() + 1);
+        companion.push_back(ContentPart::make_text("Attached media returned by tool call(s):"));
+        for (auto &part : pending_tool_media)
+            companion.push_back(std::move(part));
+        pending_tool_media.clear();
+        sanitized.push_back({{"role", "user"},
+                             {"content", openai_chat_content_blocks(companion)}});
+    };
+#endif
+
+    for (const auto &message : messages)
+    {
+        if (!message.is_object())
+        {
+#if AGENT_SDK_HAS_MULTIMODAL
+            flush_tool_media();
+#endif
+            sanitized.push_back(message);
+            continue;
         }
 
-        if (!line.empty() && (line.front() == '{' || line.front() == '['))
+        const std::string role = json_string_or(message, "role");
+#if AGENT_SDK_HAS_MULTIMODAL
+        if (role != "tool")
+            flush_tool_media();
+#endif
+
+        nlohmann::json copy = message;
+        copy.erase("thinking_blocks");
+
+        if (mistral_ids != nullptr && !mistral_ids->empty())
         {
-            handler_(line);
+            if (copy.contains("tool_calls") && copy["tool_calls"].is_array())
+            {
+                for (auto &call : copy["tool_calls"])
+                {
+                    if (!call.is_object())
+                        continue;
+                    const std::string id = json_string_or(call, "id");
+                    const auto it = mistral_ids->find(id);
+                    if (it != mistral_ids->end())
+                        call["id"] = it->second;
+                }
+            }
+            const std::string tool_call_id = json_string_or(copy, "tool_call_id");
+            const auto it = mistral_ids->find(tool_call_id);
+            if (it != mistral_ids->end())
+                copy["tool_call_id"] = it->second;
         }
+
+#if AGENT_SDK_HAS_MULTIMODAL
+        if (role == "user" && copy.contains("content") && copy["content"].is_array())
+        {
+            const auto parts = content_parts_from_json(copy["content"]);
+            if (!parts.empty())
+                copy["content"] = openai_chat_content_blocks(parts);
+        }
+        else if (role == "tool")
+        {
+            auto media = extract_tool_media_parts(copy);
+            for (auto &part : media)
+                pending_tool_media.push_back(std::move(part));
+            copy.erase("content_parts");
+        }
+#else
+        if (role == "tool")
+            copy.erase("content_parts");
+#endif
+
+        sanitized.push_back(std::move(copy));
     }
 
-    LineBuffer lines_;
-    Handler handler_;
-};
+#if AGENT_SDK_HAS_MULTIMODAL
+    flush_tool_media();
+#endif
+    return sanitized;
+}
 
 } // namespace detail
 } // namespace agent_sdk
@@ -2585,11 +7364,169 @@ inline nlohmann::json anthropic_tool_use_block(const nlohmann::json &tool_call)
         {"input", std::move(input)}};
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline std::string normalize_anthropic_image_mime(const std::string &mime)
+{
+    std::string clean = normalize_mime_type(mime);
+    if (clean == "image/jpg")
+        clean = "image/jpeg";
+    if (clean == "image/jpeg" || clean == "image/png" ||
+        clean == "image/gif" || clean == "image/webp")
+    {
+        return clean;
+    }
+    return {};
+}
+
+inline nlohmann::json anthropic_document_from_base64(const std::string &mime,
+                                                     const std::string &b64,
+                                                     const ContentPart &part)
+{
+    const std::string clean = normalize_mime_type(mime);
+    if (clean == "application/pdf")
+    {
+        nlohmann::json doc = {
+            {"type", "document"},
+            {"source",
+             {{"type", "base64"},
+              {"media_type", "application/pdf"},
+              {"data", b64}}}};
+        if (!part.filename.empty())
+            doc["title"] = part.filename;
+        return doc;
+    }
+    if (clean == "text/plain")
+    {
+        std::string decoded;
+        if (base64_decode(b64, decoded) && !decoded.empty())
+        {
+            nlohmann::json doc = {
+                {"type", "document"},
+                {"source",
+                 {{"type", "text"},
+                  {"media_type", "text/plain"},
+                  {"data", std::move(decoded)}}}};
+            if (!part.filename.empty())
+                doc["title"] = part.filename;
+            return doc;
+        }
+    }
+    return anthropic_text_block(part.describe_text());
+}
+
+inline nlohmann::json anthropic_content_blocks(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            if (!part.text.empty())
+                blocks.push_back(anthropic_text_block(part.text));
+            break;
+        case ContentPartType::ImageBytes:
+        {
+            const std::string media = normalize_anthropic_image_mime(part.mime_type);
+            if (!media.empty())
+            {
+                blocks.push_back({
+                    {"type", "image"},
+                    {"source",
+                     {{"type", "base64"},
+                      {"media_type", media},
+                      {"data", part.data_base64}}}});
+            }
+            else
+            {
+                blocks.push_back(anthropic_text_block(part.describe_text()));
+            }
+            break;
+        }
+        case ContentPartType::ImageUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                const std::string media = normalize_anthropic_image_mime(data_mime);
+                if (!media.empty())
+                {
+                    blocks.push_back({
+                        {"type", "image"},
+                        {"source",
+                         {{"type", "base64"},
+                          {"media_type", media},
+                          {"data", data_b64}}}});
+                }
+                else
+                {
+                    blocks.push_back(anthropic_text_block(part.describe_text()));
+                }
+            }
+            else
+            {
+                blocks.push_back({
+                    {"type", "image"},
+                    {"source", {{"type", "url"}, {"url", part.url}}}});
+            }
+            break;
+        }
+        case ContentPartType::DocumentBytes:
+            blocks.push_back(
+                anthropic_document_from_base64(part.mime_type, part.data_base64, part));
+            break;
+        case ContentPartType::DocumentUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                blocks.push_back(anthropic_document_from_base64(data_mime, data_b64, part));
+            }
+            else
+            {
+                nlohmann::json doc = {
+                    {"type", "document"},
+                    {"source", {{"type", "url"}, {"url", part.url}}}};
+                if (!part.filename.empty())
+                    doc["title"] = part.filename;
+                blocks.push_back(std::move(doc));
+            }
+            break;
+        }
+        case ContentPartType::AudioBytes:
+        case ContentPartType::FileUri:
+            blocks.push_back(anthropic_text_block(part.describe_text()));
+            break;
+        }
+    }
+    return blocks;
+}
+#endif
+
 inline nlohmann::json anthropic_tool_result_block(const nlohmann::json &message)
 {
     std::string id = json_string_or(message, "tool_call_id");
     if (id.empty())
         id = "tool_call";
+
+#if AGENT_SDK_HAS_MULTIMODAL
+    const auto media = extract_tool_media_parts(message);
+    if (!media.empty())
+    {
+        nlohmann::json blocks = nlohmann::json::array();
+        const std::string text = message_content_text(message);
+        if (!text.empty())
+            blocks.push_back(anthropic_text_block(text));
+        for (auto &block : anthropic_content_blocks(media))
+            blocks.push_back(std::move(block));
+        return {
+            {"type", "tool_result"},
+            {"tool_use_id", std::move(id)},
+            {"content", std::move(blocks)}};
+    }
+#endif
 
     return {
         {"type", "tool_result"},
@@ -2642,6 +7579,21 @@ inline nlohmann::json anthropic_messages(const std::vector<nlohmann::json> &mess
 
         if (role == "user")
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (message.contains("content") && message["content"].is_array())
+            {
+                const auto parts = content_parts_from_json(message["content"]);
+                if (!parts.empty())
+                {
+                    nlohmann::json blocks = anthropic_content_blocks(parts);
+                    if (!blocks.empty())
+                    {
+                        append_anthropic_message(converted, "user", std::move(blocks));
+                        continue;
+                    }
+                }
+            }
+#endif
             nlohmann::json blocks = nlohmann::json::array();
             blocks.push_back(anthropic_text_block(message_content_text(message)));
             append_anthropic_message(converted, "user", std::move(blocks));
@@ -3327,41 +8279,9 @@ public:
         if (adapter_options_.normalize_mistral_tool_ids)
             mistral_ids = build_mistral_tool_id_map(messages);
 
-        nlohmann::json sanitized_messages = nlohmann::json::array();
-        for (const auto &message : messages)
-        {
-            if (message.is_object() &&
-                (message.contains("thinking_blocks") ||
-                 adapter_options_.normalize_mistral_tool_ids))
-            {
-                nlohmann::json copy = message;
-                copy.erase("thinking_blocks");
-                if (adapter_options_.normalize_mistral_tool_ids)
-                {
-                    if (copy.contains("tool_calls") && copy["tool_calls"].is_array())
-                    {
-                        for (auto &call : copy["tool_calls"])
-                        {
-                            if (!call.is_object())
-                                continue;
-                            const std::string id = json_string_or(call, "id");
-                            const auto it = mistral_ids.find(id);
-                            if (it != mistral_ids.end())
-                                call["id"] = it->second;
-                        }
-                    }
-                    const std::string tool_call_id = json_string_or(copy, "tool_call_id");
-                    const auto it = mistral_ids.find(tool_call_id);
-                    if (it != mistral_ids.end())
-                        copy["tool_call_id"] = it->second;
-                }
-                sanitized_messages.push_back(std::move(copy));
-            }
-            else
-            {
-                sanitized_messages.push_back(message);
-            }
-        }
+        nlohmann::json sanitized_messages = prepare_openai_chat_messages(
+            messages,
+            adapter_options_.normalize_mistral_tool_ids ? &mistral_ids : nullptr);
 
         nlohmann::json body = nlohmann::json::object();
         body["model"] = model_;
@@ -3742,20 +8662,7 @@ public:
         ProviderRequest request;
         request.url = azure_openai_endpoint(base_url_, model_, api_version_);
 
-        nlohmann::json sanitized_messages = nlohmann::json::array();
-        for (const auto &message : messages)
-        {
-            if (message.is_object() && message.contains("thinking_blocks"))
-            {
-                nlohmann::json copy = message;
-                copy.erase("thinking_blocks");
-                sanitized_messages.push_back(std::move(copy));
-            }
-            else
-            {
-                sanitized_messages.push_back(message);
-            }
-        }
+        nlohmann::json sanitized_messages = prepare_openai_chat_messages(messages);
 
         nlohmann::json body = nlohmann::json::object();
         body["model"] = model_;
@@ -4670,11 +9577,172 @@ inline void append_bedrock_message(nlohmann::json &converted,
     converted.push_back({{"role", role}, {"content", std::move(content_blocks)}});
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline std::string unique_bedrock_doc_name(const std::string &raw_name,
+                                           std::map<std::string, int> *counts)
+{
+    const std::string base = sanitize_bedrock_doc_name(raw_name);
+    if (counts == nullptr)
+        return base;
+
+    auto build_suffixed = [&](int n) -> std::string
+    {
+        const std::string suffix = "-" + std::to_string(n);
+        std::string prefix = base;
+        if (prefix.size() + suffix.size() > 200)
+            prefix.resize(200 - suffix.size());
+        while (!prefix.empty() && prefix.back() == ' ')
+            prefix.pop_back();
+        if (prefix.empty())
+            prefix = "doc";
+        return prefix + suffix;
+    };
+
+    int &seen = (*counts)[base];
+    ++seen;
+    if (seen == 1)
+        return base;
+
+    std::string candidate = build_suffixed(seen);
+    while (counts->count(candidate) != 0)
+    {
+        ++seen;
+        candidate = build_suffixed(seen);
+    }
+    (*counts)[candidate] = 1;
+    return candidate;
+}
+
+inline nlohmann::json bedrock_content_blocks(const std::vector<ContentPart> &parts,
+                                             std::map<std::string, int> *doc_name_counts = nullptr)
+{
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            if (!part.text.empty())
+                blocks.push_back({{"text", part.text}});
+            break;
+        case ContentPartType::ImageBytes:
+        {
+            const std::string fmt = mime_to_bedrock_image_format(part.mime_type);
+            if (!fmt.empty())
+            {
+                blocks.push_back({
+                    {"image",
+                     {{"format", fmt},
+                      {"source", {{"bytes", part.data_base64}}}}}});
+            }
+            else
+            {
+                blocks.push_back({{"text", part.describe_text()}});
+            }
+            break;
+        }
+        case ContentPartType::ImageUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                const std::string fmt = mime_to_bedrock_image_format(data_mime);
+                if (!fmt.empty())
+                {
+                    blocks.push_back({
+                        {"image",
+                         {{"format", fmt},
+                          {"source", {{"bytes", data_b64}}}}}});
+                    break;
+                }
+            }
+            blocks.push_back({{"text", part.describe_text()}});
+            break;
+        }
+        case ContentPartType::DocumentBytes:
+        {
+            const std::string fmt = mime_to_bedrock_doc_format(part.mime_type);
+            if (!fmt.empty())
+            {
+                blocks.push_back({
+                    {"document",
+                     {{"format", fmt},
+                      {"name", unique_bedrock_doc_name(part.filename, doc_name_counts)},
+                      {"source", {{"bytes", part.data_base64}}}}}});
+            }
+            else
+            {
+                blocks.push_back({{"text", part.describe_text()}});
+            }
+            break;
+        }
+        case ContentPartType::DocumentUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                const std::string fmt = mime_to_bedrock_doc_format(data_mime);
+                if (!fmt.empty())
+                {
+                    blocks.push_back({
+                        {"document",
+                         {{"format", fmt},
+                          {"name", unique_bedrock_doc_name(part.filename, doc_name_counts)},
+                          {"source", {{"bytes", data_b64}}}}}});
+                    break;
+                }
+            }
+            blocks.push_back({{"text", part.describe_text()}});
+            break;
+        }
+        case ContentPartType::FileUri:
+        {
+            if (part.url.rfind("s3://", 0) == 0)
+            {
+                const std::string mime =
+                    part.mime_type.empty() ? infer_mime_type_from_path(part.url) : part.mime_type;
+                const std::string img_fmt = mime_to_bedrock_image_format(mime);
+                if (!img_fmt.empty())
+                {
+                    blocks.push_back({
+                        {"image",
+                         {{"format", img_fmt},
+                          {"source", {{"s3Location", {{"uri", part.url}}}}}}}});
+                    break;
+                }
+                const std::string doc_fmt = mime_to_bedrock_doc_format(mime);
+                if (!doc_fmt.empty())
+                {
+                    blocks.push_back({
+                        {"document",
+                         {{"format", doc_fmt},
+                          {"name", unique_bedrock_doc_name(part.url, doc_name_counts)},
+                          {"source", {{"s3Location", {{"uri", part.url}}}}}}}});
+                    break;
+                }
+            }
+            blocks.push_back({{"text", part.describe_text()}});
+            break;
+        }
+        case ContentPartType::AudioBytes:
+            blocks.push_back({{"text", part.describe_text()}});
+            break;
+        }
+    }
+    return blocks;
+}
+#endif
+
 inline nlohmann::json bedrock_messages(const std::vector<nlohmann::json> &messages,
                                        nlohmann::json &system_blocks)
 {
     system_blocks = nlohmann::json::array();
     nlohmann::json converted = nlohmann::json::array();
+#if AGENT_SDK_HAS_MULTIMODAL
+    std::map<std::string, int> doc_name_counts;
+#endif
 
     for (const auto &message : messages)
     {
@@ -4692,6 +9760,21 @@ inline nlohmann::json bedrock_messages(const std::vector<nlohmann::json> &messag
 
         if (role == "user")
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (message.contains("content") && message["content"].is_array())
+            {
+                const auto parts = content_parts_from_json(message["content"]);
+                if (!parts.empty())
+                {
+                    nlohmann::json blocks = bedrock_content_blocks(parts, &doc_name_counts);
+                    if (!blocks.empty())
+                    {
+                        append_bedrock_message(converted, "user", std::move(blocks));
+                        continue;
+                    }
+                }
+            }
+#endif
             nlohmann::json blocks = nlohmann::json::array();
             blocks.push_back({{"text", message_content_text(message)}});
             append_bedrock_message(converted, "user", std::move(blocks));
@@ -4774,10 +9857,23 @@ inline nlohmann::json bedrock_messages(const std::vector<nlohmann::json> &messag
             nlohmann::json result_content = nlohmann::json::array();
             nlohmann::json parsed;
             std::string ignored;
-            if (!raw.empty() && parse_json_object(raw, parsed, ignored))
-                result_content.push_back({{"json", std::move(parsed)}});
-            else
-                result_content.push_back({{"text", raw}});
+            if (!raw.empty())
+            {
+                if (parse_json_object(raw, parsed, ignored))
+                    result_content.push_back({{"json", std::move(parsed)}});
+                else
+                    result_content.push_back({{"text", raw}});
+            }
+#if AGENT_SDK_HAS_MULTIMODAL
+            const auto media = extract_tool_media_parts(message);
+            if (!media.empty())
+            {
+                for (auto &media_block : bedrock_content_blocks(media, &doc_name_counts))
+                    result_content.push_back(std::move(media_block));
+            }
+#endif
+            if (result_content.empty())
+                result_content.push_back({{"json", nlohmann::json::object()}});
 
             nlohmann::json blocks = nlohmann::json::array();
             blocks.push_back({
@@ -5325,16 +10421,82 @@ inline std::string cohere_endpoint(const std::string &base_url)
     return join_url(base, "v2/chat") + query;
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline nlohmann::json cohere_content_blocks(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            blocks.push_back({{"type", "text"}, {"text", part.text}});
+            break;
+        case ContentPartType::ImageBytes:
+            blocks.push_back({
+                {"type", "image_url"},
+                {"image_url", {{"url", "data:" + part.mime_type + ";base64," + part.data_base64}}}});
+            break;
+        case ContentPartType::ImageUrl:
+            blocks.push_back({{"type", "image_url"}, {"image_url", {{"url", part.url}}}});
+            break;
+        case ContentPartType::AudioBytes:
+        case ContentPartType::DocumentBytes:
+        case ContentPartType::DocumentUrl:
+        case ContentPartType::FileUri:
+            blocks.push_back({{"type", "text"}, {"text", part.describe_text()}});
+            break;
+        }
+    }
+    return blocks;
+}
+#endif
+
 inline nlohmann::json cohere_messages(const std::vector<nlohmann::json> &messages)
 {
     nlohmann::json converted = nlohmann::json::array();
+#if AGENT_SDK_HAS_MULTIMODAL
+    std::vector<ContentPart> pending_tool_media;
+    auto flush_tool_media = [&]()
+    {
+        if (pending_tool_media.empty())
+            return;
+        std::vector<ContentPart> companion;
+        companion.reserve(pending_tool_media.size() + 1);
+        companion.push_back(ContentPart::make_text("Attached media returned by tool call(s):"));
+        for (auto &part : pending_tool_media)
+            companion.push_back(std::move(part));
+        pending_tool_media.clear();
+        converted.push_back({{"role", "user"}, {"content", cohere_content_blocks(companion)}});
+    };
+#endif
+
     for (const auto &message : messages)
     {
         if (!message.is_object())
             continue;
 
         nlohmann::json copy = message;
-        if (json_string_or(copy, "role") == "assistant")
+        const std::string role = json_string_or(copy, "role");
+#if AGENT_SDK_HAS_MULTIMODAL
+        if (role != "tool")
+            flush_tool_media();
+        if (role == "user" && copy.contains("content") && copy["content"].is_array())
+        {
+            const auto parts = content_parts_from_json(copy["content"]);
+            if (!parts.empty())
+                copy["content"] = cohere_content_blocks(parts);
+        }
+        else if (role == "tool")
+        {
+            auto media = extract_tool_media_parts(copy);
+            for (auto &part : media)
+                pending_tool_media.push_back(std::move(part));
+        }
+#endif
+        copy.erase("content_parts");
+
+        if (role == "assistant")
         {
             std::string cohere_thinking;
             if (copy.contains("thinking_blocks") && copy["thinking_blocks"].is_array())
@@ -5389,6 +10551,9 @@ inline nlohmann::json cohere_messages(const std::vector<nlohmann::json> &message
         copy.erase("thinking_blocks");
         converted.push_back(std::move(copy));
     }
+#if AGENT_SDK_HAS_MULTIMODAL
+    flush_tool_media();
+#endif
     return converted;
 }
 
@@ -5879,6 +11044,96 @@ inline nlohmann::json gemini_tool_config(const std::string &choice)
              {{"mode", "ANY"}, {"allowedFunctionNames", nlohmann::json::array({choice})}}}};
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline std::string normalize_gemini_mime(const std::string &mime)
+{
+    std::string clean = normalize_mime_type(mime);
+    if (clean == "image/jpg")
+        clean = "image/jpeg";
+    return clean;
+}
+
+inline nlohmann::json gemini_parts_from_content(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json out = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            out.push_back({{"text", part.text}});
+            break;
+        case ContentPartType::ImageBytes:
+        case ContentPartType::AudioBytes:
+        case ContentPartType::DocumentBytes:
+            out.push_back({
+                {"inlineData",
+                 {{"mimeType", normalize_gemini_mime(part.mime_type)},
+                  {"data", part.data_base64}}}});
+            break;
+        case ContentPartType::ImageUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                out.push_back({
+                    {"inlineData",
+                     {{"mimeType", normalize_gemini_mime(data_mime)}, {"data", data_b64}}}});
+            }
+            else
+            {
+                const std::string mime = normalize_gemini_mime(
+                    !part.mime_type.empty() ? part.mime_type : infer_mime_type_from_path(part.url));
+                if (!mime.empty())
+                {
+                    out.push_back({
+                        {"fileData", {{"fileUri", part.url}, {"mimeType", mime}}}});
+                }
+                else
+                {
+                    out.push_back({{"text", part.describe_text()}});
+                }
+            }
+            break;
+        }
+        case ContentPartType::DocumentUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                out.push_back({
+                    {"inlineData",
+                     {{"mimeType", normalize_gemini_mime(data_mime)}, {"data", data_b64}}}});
+            }
+            else
+            {
+                std::string mime = normalize_gemini_mime(
+                    !part.mime_type.empty() ? part.mime_type : infer_mime_type_from_path(part.url));
+                if (mime.empty())
+                    mime = "application/pdf";
+                out.push_back({
+                    {"fileData", {{"fileUri", part.url}, {"mimeType", mime}}}});
+            }
+            break;
+        }
+        case ContentPartType::FileUri:
+        {
+            nlohmann::json fd = {{"fileUri", part.url}};
+            const std::string mime = normalize_gemini_mime(
+                !part.mime_type.empty() ? part.mime_type : infer_mime_type_from_path(part.url));
+            if (!mime.empty())
+                fd["mimeType"] = mime;
+            out.push_back({{"fileData", std::move(fd)}});
+            break;
+        }
+        }
+    }
+    return out;
+}
+#endif
+
 inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messages,
                                         const nlohmann::json &tool_schemas,
                                         const AgentOptions &options,
@@ -5889,6 +11144,16 @@ inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messa
     nlohmann::json contents = nlohmann::json::array();
     std::map<std::string, std::string> tool_call_names;
     std::set<std::string> synthetic_ids;
+#if AGENT_SDK_HAS_MULTIMODAL
+    nlohmann::json pending_tool_media = nlohmann::json::array();
+    auto flush_tool_media = [&]()
+    {
+        if (pending_tool_media.empty())
+            return;
+        append_gemini_content(contents, "user", std::move(pending_tool_media));
+        pending_tool_media = nlohmann::json::array();
+    };
+#endif
 
     for (const auto &message : messages)
     {
@@ -5896,6 +11161,10 @@ inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messa
             continue;
 
         const std::string role = json_string_or(message, "role");
+#if AGENT_SDK_HAS_MULTIMODAL
+        if (role != "tool")
+            flush_tool_media();
+#endif
         if (role == "system")
         {
             const std::string text = message_content_text(message);
@@ -5906,6 +11175,18 @@ inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messa
 
         if (role == "user")
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (message.contains("content") && message["content"].is_array())
+            {
+                const auto content_parts = content_parts_from_json(message["content"]);
+                if (!content_parts.empty())
+                {
+                    append_gemini_content(
+                        contents, "user", gemini_parts_from_content(content_parts));
+                    continue;
+                }
+            }
+#endif
             nlohmann::json parts = nlohmann::json::array();
             parts.push_back({{"text", message_content_text(message)}});
             append_gemini_content(contents, "user", std::move(parts));
@@ -6048,9 +11329,21 @@ inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messa
             nlohmann::json parts = nlohmann::json::array();
             parts.push_back({{"functionResponse", std::move(fr)}});
             append_gemini_content(contents, "user", std::move(parts));
+#if AGENT_SDK_HAS_MULTIMODAL
+            const auto media = extract_tool_media_parts(message);
+            if (!media.empty())
+            {
+                for (auto &media_part : gemini_parts_from_content(media))
+                    pending_tool_media.push_back(std::move(media_part));
+            }
+#endif
             continue;
         }
     }
+
+#if AGENT_SDK_HAS_MULTIMODAL
+    flush_tool_media();
+#endif
 
     nlohmann::json body = nlohmann::json::object();
     if (!system_parts.empty())
@@ -6530,10 +11823,37 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
 {
     nlohmann::json converted = nlohmann::json::array();
     std::map<std::string, std::string> tool_call_names;
+#if AGENT_SDK_HAS_MULTIMODAL
+    std::vector<std::string> pending_tool_images;
+    std::vector<std::string> pending_tool_notes;
+    auto flush_tool_images = [&]()
+    {
+        if (pending_tool_images.empty() && pending_tool_notes.empty())
+            return;
+        std::string text = pending_tool_images.empty()
+                               ? std::string("Attached attachments returned by tool call(s):")
+                               : std::string("Attached image(s) returned by tool call(s):");
+        for (const auto &note : pending_tool_notes)
+        {
+            text.push_back('\n');
+            text += note;
+        }
+        nlohmann::json msg = {{"role", "user"}, {"content", std::move(text)}};
+        if (!pending_tool_images.empty())
+            msg["images"] = std::move(pending_tool_images);
+        converted.push_back(std::move(msg));
+        pending_tool_images.clear();
+        pending_tool_notes.clear();
+    };
+#endif
+
     for (const auto &message : messages)
     {
         if (!message.is_object())
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            flush_tool_images();
+#endif
             converted.push_back(message);
             continue;
         }
@@ -6541,7 +11861,56 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
         nlohmann::json copy = message;
         copy.erase("thinking_blocks");
         const std::string role = json_string_or(copy, "role");
-        if (role == "assistant" &&
+#if AGENT_SDK_HAS_MULTIMODAL
+        if (role != "tool")
+            flush_tool_images();
+#endif
+        if (role == "user")
+        {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (copy.contains("content") && copy["content"].is_array())
+            {
+                const auto parts = content_parts_from_json(copy["content"]);
+                if (!parts.empty())
+                {
+                    std::string text;
+                    std::vector<std::string> images;
+                    auto append_line = [&](const std::string &line)
+                    {
+                        if (line.empty())
+                            return;
+                        if (!text.empty())
+                            text.push_back('\n');
+                        text += line;
+                    };
+                    for (const auto &part : parts)
+                    {
+                        if (part.type == ContentPartType::ImageBytes)
+                        {
+                            images.push_back(part.data_base64);
+                        }
+                        else if (part.type == ContentPartType::ImageUrl)
+                        {
+                            std::string data_mime;
+                            std::string data_b64;
+                            if (parse_data_uri(part.url, data_mime, data_b64))
+                                images.push_back(std::move(data_b64));
+                            else
+                                append_line(part.describe_text());
+                        }
+                        else
+                        {
+                            append_line(part.describe_text());
+                        }
+                    }
+                    copy["content"] = std::move(text);
+                    if (!images.empty())
+                        copy["images"] = std::move(images);
+                }
+            }
+#endif
+        }
+        else if (role == "assistant" &&
             copy.contains("tool_calls") && copy["tool_calls"].is_array())
         {
             for (auto &tool_call : copy["tool_calls"])
@@ -6575,23 +11944,53 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
                 }
             }
         }
-        else if (role == "tool" && json_string_or(copy, "tool_name").empty())
+        else if (role == "tool")
         {
-            std::string tool_name;
-            const std::string call_id = json_string_or(copy, "tool_call_id");
-            if (!call_id.empty())
+#if AGENT_SDK_HAS_MULTIMODAL
+            const auto media = extract_tool_media_parts(copy);
+            for (const auto &part : media)
             {
-                const auto it = tool_call_names.find(call_id);
-                if (it != tool_call_names.end())
-                    tool_name = it->second;
+                if (part.type == ContentPartType::ImageBytes)
+                {
+                    pending_tool_images.push_back(part.data_base64);
+                }
+                else if (part.type == ContentPartType::ImageUrl)
+                {
+                    std::string data_mime;
+                    std::string data_b64;
+                    if (parse_data_uri(part.url, data_mime, data_b64))
+                        pending_tool_images.push_back(std::move(data_b64));
+                    else
+                        pending_tool_notes.push_back(part.describe_text());
+                }
+                else
+                {
+                    pending_tool_notes.push_back(part.describe_text());
+                }
             }
-            if (tool_name.empty())
-                tool_name = json_string_or(copy, "name");
-            if (!tool_name.empty())
-                copy["tool_name"] = std::move(tool_name);
+#endif
+            copy.erase("content_parts");
+            if (json_string_or(copy, "tool_name").empty())
+            {
+                std::string tool_name;
+                const std::string call_id = json_string_or(copy, "tool_call_id");
+                if (!call_id.empty())
+                {
+                    const auto it = tool_call_names.find(call_id);
+                    if (it != tool_call_names.end())
+                        tool_name = it->second;
+                }
+                if (tool_name.empty())
+                    tool_name = json_string_or(copy, "name");
+                if (!tool_name.empty())
+                    copy["tool_name"] = std::move(tool_name);
+            }
         }
         converted.push_back(std::move(copy));
     }
+#if AGENT_SDK_HAS_MULTIMODAL
+    flush_tool_images();
+#endif
     return converted;
 }
 
@@ -6902,6 +12301,93 @@ inline nlohmann::json responses_tool_choice(const std::string &choice)
     return {{"type", "function"}, {"name", choice}};
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline nlohmann::json responses_content_blocks(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            blocks.push_back({{"type", "input_text"}, {"text", part.text}});
+            break;
+        case ContentPartType::ImageBytes:
+        {
+            nlohmann::json img = {
+                {"type", "input_image"},
+                {"image_url", "data:" + part.mime_type + ";base64," + part.data_base64}};
+            if (!part.detail.empty())
+                img["detail"] = part.detail;
+            blocks.push_back(std::move(img));
+            break;
+        }
+        case ContentPartType::ImageUrl:
+        {
+            nlohmann::json img = {{"type", "input_image"}, {"image_url", part.url}};
+            if (!part.detail.empty())
+                img["detail"] = part.detail;
+            blocks.push_back(std::move(img));
+            break;
+        }
+        case ContentPartType::AudioBytes:
+        {
+            const std::string format = mime_to_openai_audio_format(part.mime_type);
+            if (!format.empty())
+            {
+                blocks.push_back({
+                    {"type", "input_audio"},
+                    {"input_audio", {{"data", part.data_base64}, {"format", format}}}});
+            }
+            else
+            {
+                blocks.push_back({{"type", "input_text"}, {"text", part.describe_text()}});
+            }
+            break;
+        }
+        case ContentPartType::DocumentBytes:
+        {
+            const std::string fname = part.filename.empty() ? std::string("document") : part.filename;
+            blocks.push_back({
+                {"type", "input_file"},
+                {"filename", fname},
+                {"file_data", "data:" + part.mime_type + ";base64," + part.data_base64}});
+            break;
+        }
+        case ContentPartType::DocumentUrl:
+        {
+            nlohmann::json file_block = {{"type", "input_file"}};
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                file_block["file_data"] = "data:" + data_mime + ";base64," + data_b64;
+            }
+            else
+            {
+                file_block["file_url"] = part.url;
+            }
+            if (!part.filename.empty())
+                file_block["filename"] = part.filename;
+            blocks.push_back(std::move(file_block));
+            break;
+        }
+        case ContentPartType::FileUri:
+        {
+            if (part.url.rfind("http://", 0) == 0 || part.url.rfind("https://", 0) == 0)
+                blocks.push_back({{"type", "input_file"}, {"file_url", part.url}});
+            else if (looks_like_openai_file_id(part.url))
+                blocks.push_back({{"type", "input_file"}, {"file_id", part.url}});
+            else
+                blocks.push_back({{"type", "input_text"}, {"text", part.describe_text()}});
+            break;
+        }
+        }
+    }
+    return blocks;
+}
+#endif
+
 inline nlohmann::json responses_input(const std::vector<nlohmann::json> &messages,
                                        std::string &instructions)
 {
@@ -6924,6 +12410,18 @@ inline nlohmann::json responses_input(const std::vector<nlohmann::json> &message
 
         if (role == "user")
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (message.contains("content") && message["content"].is_array())
+            {
+                const auto parts = content_parts_from_json(message["content"]);
+                if (!parts.empty())
+                {
+                    input.push_back({{"role", "user"},
+                                     {"content", responses_content_blocks(parts)}});
+                    continue;
+                }
+            }
+#endif
             input.push_back({{"role", "user"}, {"content", message_content_text(message)}});
             continue;
         }
@@ -7039,6 +12537,23 @@ inline nlohmann::json responses_input(const std::vector<nlohmann::json> &message
             std::string call_id = json_string_or(message, "tool_call_id");
             if (call_id.empty())
                 call_id = "fc_call";
+#if AGENT_SDK_HAS_MULTIMODAL
+            const auto media = extract_tool_media_parts(message);
+            if (!media.empty())
+            {
+                nlohmann::json output_blocks = nlohmann::json::array();
+                const std::string text = message_content_text(message);
+                if (!text.empty())
+                    output_blocks.push_back({{"type", "input_text"}, {"text", text}});
+                for (auto &block : responses_content_blocks(media))
+                    output_blocks.push_back(std::move(block));
+                input.push_back({
+                    {"type", "function_call_output"},
+                    {"call_id", std::move(call_id)},
+                    {"output", std::move(output_blocks)}});
+                continue;
+            }
+#endif
             input.push_back({
                 {"type", "function_call_output"},
                 {"call_id", std::move(call_id)},
@@ -8055,200 +13570,6 @@ inline std::unique_ptr<ProviderAdapter> make_provider(LlmProvider provider,
 } // namespace agent_sdk
 
 // ---------------------------------------------------------------------------
-// agent_sdk/tool.hpp
-// ---------------------------------------------------------------------------
-#include <functional>
-#include <map>
-#include <memory>
-#include <stdexcept>
-#include <string>
-#include <utility>
-#include <vector>
-
-
-
-namespace agent_sdk
-{
-
-class Tool
-{
-public:
-    virtual ~Tool() = default;
-
-    virtual std::string getName() const = 0;
-    virtual std::string getDescription() const = 0;
-    virtual nlohmann::json getSchema() const = 0;
-    virtual nlohmann::json execute(const nlohmann::json &parameters) = 0;
-
-    /// A successful call to a terminal tool completes the agent turn.
-    virtual bool isTerminal() const { return false; }
-
-    /**
-     * Decide whether a result from this tool ends the turn.
-     *
-     * By default a terminal tool is successful unless the result is an object
-     * with `"ok": false`, a non-empty `"error"`, or `"success": false`.
-     */
-    virtual bool isTerminalResult(const nlohmann::json &result) const
-    {
-        if (!isTerminal())
-            return false;
-
-        if (result.is_object())
-        {
-            if (result.contains("ok") && result["ok"].is_boolean())
-                return result["ok"].get<bool>();
-
-            if (result.contains("success") && result["success"].is_boolean())
-                return result["success"].get<bool>();
-
-            if (result.contains("error"))
-            {
-                const auto &error = result["error"];
-                if (error.is_boolean())
-                    return !error.get<bool>();
-                if (!error.is_null())
-                {
-                    if (error.is_string() && error.get<std::string>().empty())
-                        return true;
-                    return false;
-                }
-            }
-        }
-
-        return true;
-    }
-};
-
-/// Convenience tool built from a lambda instead of a subclass.
-class FunctionTool : public Tool
-{
-public:
-    using Function = std::function<nlohmann::json(const nlohmann::json &)>;
-
-    FunctionTool(std::string name,
-                 std::string description,
-                 nlohmann::json parameters_schema,
-                 Function function,
-                 bool terminal = false)
-        : name_(std::move(name)),
-          description_(std::move(description)),
-          parameters_(std::move(parameters_schema)),
-          function_(std::move(function)),
-          terminal_(terminal)
-    {
-        if (!function_)
-            throw std::invalid_argument("FunctionTool requires a callable");
-    }
-
-    std::string getName() const override { return name_; }
-    std::string getDescription() const override { return description_; }
-
-    nlohmann::json getSchema() const override
-    {
-        return {
-            {"type", "function"},
-            {"function",
-             {{"name", name_},
-              {"description", description_},
-              {"parameters", parameters_}}}};
-    }
-
-    nlohmann::json execute(const nlohmann::json &parameters) override
-    {
-        return function_(parameters);
-    }
-
-    bool isTerminal() const override { return terminal_; }
-
-private:
-    std::string name_;
-    std::string description_;
-    nlohmann::json parameters_;
-    Function function_;
-    bool terminal_ = false;
-};
-
-inline std::shared_ptr<Tool> makeTool(std::string name,
-                                      std::string description,
-                                      nlohmann::json parameters_schema,
-                                      FunctionTool::Function function,
-                                      bool terminal = false)
-{
-    return std::make_shared<FunctionTool>(
-        std::move(name), std::move(description), std::move(parameters_schema),
-        std::move(function), terminal);
-}
-
-inline nlohmann::json make_schema(std::map<std::string, nlohmann::json> properties,
-                                  std::vector<std::string> required = {})
-{
-    nlohmann::json property_object = nlohmann::json::object();
-    for (auto &entry : properties)
-        property_object[entry.first] = std::move(entry.second);
-
-    nlohmann::json schema = {
-        {"type", "object"},
-        {"properties", std::move(property_object)}};
-
-    if (!required.empty())
-        schema["required"] = std::move(required);
-
-    return schema;
-}
-
-/// Owns tools, rejects null/duplicate/empty names, and generates wire schemas.
-class ToolRegistry
-{
-public:
-    void add(std::shared_ptr<Tool> tool)
-    {
-        if (!tool)
-            throw std::invalid_argument("tool must not be null");
-
-        std::string name = tool->getName();
-        if (name.empty())
-            throw std::invalid_argument("tool name must not be empty");
-
-        if (tools_.count(name) != 0)
-            throw std::invalid_argument("duplicate tool name: " + name);
-
-        tools_.emplace(std::move(name), std::move(tool));
-    }
-
-    void add_all(const std::vector<std::shared_ptr<Tool>> &tools)
-    {
-        for (const auto &tool : tools)
-            add(tool);
-    }
-
-    bool contains(const std::string &name) const { return tools_.count(name) != 0; }
-
-    std::shared_ptr<Tool> find(const std::string &name) const
-    {
-        const auto it = tools_.find(name);
-        return it == tools_.end() ? nullptr : it->second;
-    }
-
-    const std::map<std::string, std::shared_ptr<Tool>> &all() const { return tools_; }
-    std::size_t size() const { return tools_.size(); }
-    bool empty() const { return tools_.empty(); }
-
-    nlohmann::json schemas() const
-    {
-        nlohmann::json result = nlohmann::json::array();
-        for (const auto &entry : tools_)
-            result.push_back(entry.second->getSchema());
-        return result;
-    }
-
-private:
-    std::map<std::string, std::shared_ptr<Tool>> tools_;
-};
-
-} // namespace agent_sdk
-
-// ---------------------------------------------------------------------------
 // agent_sdk/agent.hpp
 // ---------------------------------------------------------------------------
 #include <algorithm>
@@ -8472,6 +13793,23 @@ inline nlohmann::json assistant_tool_message(
 inline nlohmann::json tool_result_message(const std::string &tool_call_id,
                                           const nlohmann::json &result)
 {
+#if AGENT_SDK_HAS_MULTIMODAL
+    if (result.is_object() &&
+        result.contains("_agent_sdk_content") &&
+        result["_agent_sdk_content"].is_array() &&
+        has_non_text_parts(result["_agent_sdk_content"]))
+    {
+        nlohmann::json stripped = result;
+        stripped.erase("_agent_sdk_content");
+        nlohmann::json message = {
+            {"role", "tool"},
+            {"content", safe_json_dump(stripped)},
+            {"content_parts", result["_agent_sdk_content"]}};
+        if (!tool_call_id.empty())
+            message["tool_call_id"] = tool_call_id;
+        return message;
+    }
+#endif
     nlohmann::json message = {
         {"role", "tool"},
         {"content", json_to_string(result)}};
@@ -8648,6 +13986,17 @@ public:
                           StreamCallback callback,
                           RunOptions run_options = RunOptions{});
 
+#if AGENT_SDK_HAS_MULTIMODAL
+    AgentResult run(const std::string &user_id,
+                    const std::vector<ContentPart> &parts,
+                    RunOptions run_options = RunOptions{});
+
+    AgentResult runStream(const std::string &user_id,
+                          const std::vector<ContentPart> &parts,
+                          StreamCallback callback,
+                          RunOptions run_options = RunOptions{});
+#endif
+
     void clearHistory(const std::string &user_id);
     void clearAllHistories();
     nlohmann::json getHistory(const std::string &user_id) const;
@@ -8738,13 +14087,33 @@ public:
         return *this;
     }
 
+#if AGENT_SDK_HAS_MCP
+    Builder &mcpClient(std::shared_ptr<mcp::McpClient> client,
+                       mcp::McpToolFilter filter = mcp::McpToolFilter{})
+    {
+        if (!client)
+            throw std::invalid_argument("mcpClient must not be null");
+        mcp_clients_.push_back({std::move(client), std::move(filter)});
+        return *this;
+    }
+#endif
+
     Agent build()
     {
+        std::vector<std::shared_ptr<Tool>> all_tools = std::move(tools_);
+#if AGENT_SDK_HAS_MCP
+        for (const auto &reg : mcp_clients_)
+        {
+            auto discovered = reg.client->as_tools(reg.filter);
+            for (auto &tool : discovered)
+                all_tools.push_back(std::move(tool));
+        }
+#endif
         if (adapter_)
         {
             return Agent(std::move(adapter_),
                          std::move(system_prompt_),
-                         std::move(tools_),
+                         std::move(all_tools),
                          std::move(options_),
                          std::move(api_key_),
                          std::move(transport_));
@@ -8752,13 +14121,21 @@ public:
         return Agent(provider_,
                      std::move(model_),
                      std::move(system_prompt_),
-                     std::move(tools_),
+                     std::move(all_tools),
                      std::move(options_),
                      std::move(api_key_),
                      std::move(transport_));
     }
 
 private:
+#if AGENT_SDK_HAS_MCP
+    struct McpClientRegistration
+    {
+        std::shared_ptr<mcp::McpClient> client;
+        mcp::McpToolFilter filter;
+    };
+    std::vector<McpClientRegistration> mcp_clients_;
+#endif
     LlmProvider provider_ = LlmProvider::OLLAMA;
     std::string model_;
     std::string system_prompt_;
@@ -8886,7 +14263,7 @@ public:
     }
 
     AgentResult execute(const std::string &user_id,
-                        const std::string &message,
+                        const nlohmann::json &user_content,
                         const StreamCallback *callback,
                         const RunOptions &run_options)
     {
@@ -9009,7 +14386,7 @@ public:
             {
                 history().push_back({{"role", "system"}, {"content", system_prompt_}});
             }
-            history().push_back({{"role", "user"}, {"content", message}});
+            history().push_back({{"role", "user"}, {"content", user_content}});
 
             const auto before_agent_hooks = hooks_;
             for (const auto &hook : before_agent_hooks)
@@ -9833,14 +15210,14 @@ inline void Agent::processMessageStream(const std::string &user_id,
                                         const std::string &message,
                                         StreamCallback callback)
 {
-    pImpl->execute(user_id, message, &callback, RunOptions{});
+    pImpl->execute(user_id, nlohmann::json(message), &callback, RunOptions{});
 }
 
 inline AgentResult Agent::run(const std::string &user_id,
                               const std::string &message,
                               RunOptions run_options)
 {
-    return pImpl->execute(user_id, message, nullptr, run_options);
+    return pImpl->execute(user_id, nlohmann::json(message), nullptr, run_options);
 }
 
 inline AgentResult Agent::runStream(const std::string &user_id,
@@ -9848,8 +15225,40 @@ inline AgentResult Agent::runStream(const std::string &user_id,
                                     StreamCallback callback,
                                     RunOptions run_options)
 {
-    return pImpl->execute(user_id, message, &callback, run_options);
+    return pImpl->execute(user_id, nlohmann::json(message), &callback, run_options);
 }
+
+#if AGENT_SDK_HAS_MULTIMODAL
+namespace detail
+{
+
+inline nlohmann::json parts_to_user_content(const std::vector<ContentPart> &parts)
+{
+    if (parts.empty())
+        return nlohmann::json("");
+    if (parts.size() == 1 && parts.front().is_text())
+        return nlohmann::json(parts.front().text);
+    return content_parts_to_json(parts);
+}
+
+} // namespace detail
+
+inline AgentResult Agent::run(const std::string &user_id,
+                              const std::vector<ContentPart> &parts,
+                              RunOptions run_options)
+{
+    return pImpl->execute(user_id, detail::parts_to_user_content(parts), nullptr, run_options);
+}
+
+inline AgentResult Agent::runStream(const std::string &user_id,
+                                    const std::vector<ContentPart> &parts,
+                                    StreamCallback callback,
+                                    RunOptions run_options)
+{
+    return pImpl->execute(
+        user_id, detail::parts_to_user_content(parts), &callback, run_options);
+}
+#endif
 
 inline void Agent::clearHistory(const std::string &user_id)
 {
@@ -9913,6 +15322,812 @@ inline const AgentOptions &Agent::options() const
 }
 
 } // namespace agent_sdk
+
+// ---------------------------------------------------------------------------
+// agent_sdk/mcp/server.hpp
+// ---------------------------------------------------------------------------
+#if AGENT_SDK_HAS_MCP
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <istream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <ostream>
+#include <random>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+
+
+namespace agent_sdk
+{
+namespace mcp
+{
+
+class McpServer
+{
+public:
+    using ResourceHandler =
+        std::function<std::vector<McpResourceContents>(const std::string &uri)>;
+    using PromptHandler =
+        std::function<McpPromptResult(const std::map<std::string, std::string> &args)>;
+
+    explicit McpServer(McpImplementation server_info = McpImplementation{})
+        : server_info_(std::move(server_info))
+    {
+    }
+
+    void add_tool(std::shared_ptr<Tool> tool)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tools_.add(std::move(tool));
+    }
+
+    void add_tools(const std::vector<std::shared_ptr<Tool>> &tools)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tools_.add_all(tools);
+    }
+
+    void add_resource(McpResource resource, ResourceHandler handler)
+    {
+        if (resource.uri.empty() || !handler)
+            throw std::invalid_argument("MCP resource requires non-empty uri and handler");
+        std::lock_guard<std::mutex> lock(mutex_);
+        resources_.push_back(resource);
+        resource_handlers_[resource.uri] = std::move(handler);
+    }
+
+    void add_resource_template(McpResourceTemplate tpl, ResourceHandler handler)
+    {
+        if (tpl.uri_template.empty() || !handler)
+            throw std::invalid_argument("MCP resource template requires uri_template and handler");
+        std::lock_guard<std::mutex> lock(mutex_);
+        resource_templates_.push_back(std::move(tpl));
+        template_handlers_.push_back(std::move(handler));
+    }
+
+    void add_prompt(McpPrompt prompt, PromptHandler handler)
+    {
+        if (prompt.name.empty() || !handler)
+            throw std::invalid_argument("MCP prompt requires non-empty name and handler");
+        std::lock_guard<std::mutex> lock(mutex_);
+        prompts_.push_back(prompt);
+        prompt_defs_[prompt.name] = prompt;
+        prompt_handlers_[prompt.name] = std::move(handler);
+    }
+
+    std::optional<nlohmann::json> handle_message(const nlohmann::json &message)
+    {
+        if (!message.is_object())
+            return make_rpc_error_response(nullptr, kRpcInvalidRequest, "JSON-RPC message must be an object");
+
+        const bool has_id = message.contains("id");
+        if (has_id)
+        {
+            const auto &raw_id = message["id"];
+            if (raw_id.is_null() || (!raw_id.is_string() && !raw_id.is_number()))
+            {
+                return make_rpc_error_response(
+                    nullptr, kRpcInvalidRequest,
+                    "JSON-RPC id must be a non-null string or number");
+            }
+        }
+
+        const std::string method = agent_sdk::detail::json_string_or(message, "method");
+        const nlohmann::json id = has_id ? message["id"] : nlohmann::json(nullptr);
+
+        if (method.empty())
+        {
+            if (!has_id)
+                return std::nullopt;
+            return make_rpc_error_response(id, kRpcInvalidRequest, "Missing JSON-RPC method");
+        }
+
+        if (!has_id)
+            return std::nullopt;
+
+        nlohmann::json params = nlohmann::json::object();
+        if (message.contains("params") && !message["params"].is_null())
+        {
+            if (!message["params"].is_object())
+            {
+                return make_rpc_error_response(
+                    id, kRpcInvalidParams, "JSON-RPC params must be an object");
+            }
+            params = message["params"];
+        }
+
+        if (method == "initialize")
+            return handle_initialize(id, params);
+        if (method == "ping")
+            return make_rpc_response(id, nlohmann::json::object());
+        if (method == "tools/list")
+            return handle_tools_list(id);
+        if (method == "tools/call")
+            return handle_tools_call(id, params);
+        if (method == "resources/list")
+            return handle_resources_list(id);
+        if (method == "resources/templates/list")
+            return handle_resource_templates_list(id);
+        if (method == "resources/read")
+            return handle_resources_read(id, params);
+        if (method == "prompts/list")
+            return handle_prompts_list(id);
+        if (method == "prompts/get")
+            return handle_prompts_get(id, params);
+
+        return make_rpc_error_response(id, kRpcMethodNotFound, "Method not found: " + method);
+    }
+
+    void serve_stdio(std::istream &in,
+                     std::ostream &out,
+                     std::size_t max_line_bytes = 16ULL * 1024ULL * 1024ULL)
+    {
+        for (;;)
+        {
+            std::string line;
+            bool too_long = false;
+            bool got_any = false;
+            char ch = '\0';
+            while (in.get(ch))
+            {
+                got_any = true;
+                if (ch == '\n')
+                    break;
+                if (max_line_bytes > 0 && line.size() >= max_line_bytes)
+                {
+                    too_long = true;
+                    continue;
+                }
+                if (!too_long)
+                    line.push_back(ch);
+            }
+            if (!got_any && !in)
+                break;
+
+            if (too_long)
+            {
+                const auto err = make_rpc_error_response(
+                    nullptr, kRpcInvalidRequest, "Input line exceeded max_line_bytes");
+                out << agent_sdk::detail::safe_json_dump(err) << '\n';
+                out.flush();
+                if (!in)
+                    break;
+                continue;
+            }
+
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (agent_sdk::detail::trim_copy(line).empty())
+            {
+                if (!in)
+                    break;
+                continue;
+            }
+
+            nlohmann::json parsed;
+            try
+            {
+                parsed = nlohmann::json::parse(line);
+            }
+            catch (const std::exception &e)
+            {
+                const auto err = make_rpc_error_response(
+                    nullptr, kRpcParseError, std::string("Parse error: ") + e.what());
+                out << agent_sdk::detail::safe_json_dump(err) << '\n';
+                out.flush();
+                if (!in)
+                    break;
+                continue;
+            }
+
+            const auto response = handle_message(parsed);
+            if (response.has_value())
+            {
+                out << agent_sdk::detail::safe_json_dump(*response) << '\n';
+                out.flush();
+            }
+            if (!in)
+                break;
+        }
+    }
+
+private:
+    nlohmann::json handle_initialize(const nlohmann::json &id, const nlohmann::json &params) const
+    {
+        const std::string requested_version =
+            agent_sdk::detail::json_string_or(params, "protocolVersion");
+        const std::string version =
+            (requested_version == kMcpLegacyProtocolVersion ||
+             requested_version == "2025-03-26" ||
+             requested_version == kMcpProtocolVersion)
+                ? requested_version
+                : std::string(kMcpProtocolVersion);
+
+        nlohmann::json caps = nlohmann::json::object();
+        caps["tools"] = nlohmann::json::object();
+        caps["resources"] = nlohmann::json::object();
+        caps["prompts"] = nlohmann::json::object();
+
+        return make_rpc_response(id, {
+            {"protocolVersion", version},
+            {"capabilities", std::move(caps)},
+            {"serverInfo", server_info_.to_json()}});
+    }
+
+    nlohmann::json handle_tools_list(const nlohmann::json &id) const
+    {
+        std::vector<std::shared_ptr<Tool>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto &entry : tools_.all())
+                snapshot.push_back(entry.second);
+        }
+
+        nlohmann::json list = nlohmann::json::array();
+        for (const auto &tool : snapshot)
+        {
+            const nlohmann::json full_schema = tool->getSchema();
+            nlohmann::json params = {{"type", "object"}, {"properties", nlohmann::json::object()}};
+            if (full_schema.is_object() && full_schema.contains("function") &&
+                full_schema["function"].is_object() &&
+                full_schema["function"].contains("parameters") &&
+                full_schema["function"]["parameters"].is_object())
+            {
+                params = full_schema["function"]["parameters"];
+            }
+            McpToolInfo info;
+            info.name = tool->getName();
+            info.description = tool->getDescription();
+            info.input_schema = std::move(params);
+            list.push_back(info.to_json());
+        }
+        return make_rpc_response(id, {{"tools", std::move(list)}});
+    }
+
+    nlohmann::json handle_tools_call(const nlohmann::json &id, const nlohmann::json &params) const
+    {
+        const std::string name = agent_sdk::detail::json_string_or(params, "name");
+        if (name.empty())
+            return make_rpc_error_response(id, kRpcInvalidParams, "Missing tool name");
+
+        std::shared_ptr<Tool> tool;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tool = tools_.find(name);
+        }
+        if (!tool)
+            return make_rpc_error_response(id, kRpcInvalidParams, "Unknown tool: " + name);
+
+        nlohmann::json args = nlohmann::json::object();
+        if (params.contains("arguments"))
+        {
+            if (!params["arguments"].is_object() && !params["arguments"].is_null())
+                return make_rpc_error_response(id, kRpcInvalidParams, "Tool arguments must be an object");
+            if (params["arguments"].is_object())
+                args = params["arguments"];
+        }
+
+        McpToolResult rpc_res;
+        try
+        {
+            const nlohmann::json tool_out = tool->execute(args);
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (tool_out.is_object() &&
+                tool_out.contains("_agent_sdk_content") &&
+                tool_out["_agent_sdk_content"].is_array())
+            {
+                const auto parts = content_parts_from_json(tool_out["_agent_sdk_content"]);
+                for (const auto &part : parts)
+                    rpc_res.content.push_back(McpContentBlock::from_content_part(part));
+                rpc_res.is_error =
+                    tool_out.contains("ok") && tool_out["ok"].is_boolean() && !tool_out["ok"].get<bool>();
+                return make_rpc_response(id, rpc_res.to_json());
+            }
+#endif
+            if (tool_out.is_object())
+            {
+                const bool has_ok_false =
+                    tool_out.contains("ok") && tool_out["ok"].is_boolean() && !tool_out["ok"].get<bool>();
+                rpc_res.is_error = has_ok_false;
+                rpc_res.structured_content = tool_out;
+                rpc_res.content.push_back(
+                    McpContentBlock::make_text(agent_sdk::detail::json_to_string(tool_out)));
+            }
+            else
+            {
+                rpc_res.content.push_back(
+                    McpContentBlock::make_text(agent_sdk::detail::json_to_string(tool_out)));
+            }
+        }
+        catch (const std::exception &e)
+        {
+            rpc_res.is_error = true;
+            rpc_res.content.push_back(
+                McpContentBlock::make_text(agent_sdk::detail::redact_secrets(e.what())));
+        }
+        catch (...)
+        {
+            rpc_res.is_error = true;
+            rpc_res.content.push_back(
+                McpContentBlock::make_text("tool threw an unknown exception"));
+        }
+
+        return make_rpc_response(id, rpc_res.to_json());
+    }
+
+    nlohmann::json handle_resources_list(const nlohmann::json &id) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        nlohmann::json list = nlohmann::json::array();
+        for (const auto &res : resources_)
+            list.push_back(res.to_json());
+        return make_rpc_response(id, {{"resources", std::move(list)}});
+    }
+
+    nlohmann::json handle_resource_templates_list(const nlohmann::json &id) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        nlohmann::json list = nlohmann::json::array();
+        for (const auto &tpl : resource_templates_)
+            list.push_back(tpl.to_json());
+        return make_rpc_response(id, {{"resourceTemplates", std::move(list)}});
+    }
+
+    nlohmann::json handle_resources_read(const nlohmann::json &id, const nlohmann::json &params) const
+    {
+        const std::string uri = agent_sdk::detail::json_string_or(params, "uri");
+        if (uri.empty())
+            return make_rpc_error_response(id, kRpcInvalidParams, "Missing resource uri");
+
+        ResourceHandler handler;
+        std::vector<ResourceHandler> template_handlers;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = resource_handlers_.find(uri);
+            if (it != resource_handlers_.end())
+                handler = it->second;
+            else
+                template_handlers = template_handlers_;
+        }
+
+        try
+        {
+            std::vector<McpResourceContents> contents;
+            if (handler)
+            {
+                contents = handler(uri);
+            }
+            else
+            {
+                bool found = false;
+                for (const auto &tpl_handler : template_handlers)
+                {
+                    auto res = tpl_handler(uri);
+                    if (!res.empty())
+                    {
+                        contents = std::move(res);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    return make_rpc_error_response(id, kRpcInvalidParams, "Resource not found: " + uri);
+            }
+
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto &item : contents)
+                arr.push_back(item.to_json());
+            return make_rpc_response(id, {{"contents", std::move(arr)}});
+        }
+        catch (const std::exception &e)
+        {
+            return make_rpc_error_response(
+                id, kRpcInternalError, agent_sdk::detail::redact_secrets(e.what()));
+        }
+    }
+
+    nlohmann::json handle_prompts_list(const nlohmann::json &id) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        nlohmann::json list = nlohmann::json::array();
+        for (const auto &prompt : prompts_)
+            list.push_back(prompt.to_json());
+        return make_rpc_response(id, {{"prompts", std::move(list)}});
+    }
+
+    nlohmann::json handle_prompts_get(const nlohmann::json &id, const nlohmann::json &params) const
+    {
+        const std::string name = agent_sdk::detail::json_string_or(params, "name");
+        if (name.empty())
+            return make_rpc_error_response(id, kRpcInvalidParams, "Missing prompt name");
+
+        McpPrompt prompt_def;
+        PromptHandler handler;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = prompt_handlers_.find(name);
+            if (it == prompt_handlers_.end())
+                return make_rpc_error_response(id, kRpcInvalidParams, "Prompt not found: " + name);
+            handler = it->second;
+            const auto def_it = prompt_defs_.find(name);
+            if (def_it != prompt_defs_.end())
+                prompt_def = def_it->second;
+        }
+
+        std::map<std::string, std::string> args;
+        if (params.contains("arguments") && !params["arguments"].is_null())
+        {
+            if (!params["arguments"].is_object())
+            {
+                return make_rpc_error_response(
+                    id, kRpcInvalidParams, "Prompt arguments must be an object");
+            }
+            for (auto it = params["arguments"].begin(); it != params["arguments"].end(); ++it)
+            {
+                if (it.value().is_string())
+                    args[it.key()] = it.value().get<std::string>();
+                else
+                    args[it.key()] = agent_sdk::detail::json_to_string(it.value());
+            }
+        }
+
+        for (const auto &arg_def : prompt_def.arguments)
+        {
+            if (!arg_def.required)
+                continue;
+            const auto it = args.find(arg_def.name);
+            if (it == args.end() || it->second.empty())
+            {
+                return make_rpc_error_response(
+                    id, kRpcInvalidParams, "Missing required prompt argument: " + arg_def.name);
+            }
+        }
+
+        try
+        {
+            return make_rpc_response(id, handler(args).to_json());
+        }
+        catch (const std::exception &e)
+        {
+            return make_rpc_error_response(
+                id, kRpcInternalError, agent_sdk::detail::redact_secrets(e.what()));
+        }
+    }
+
+    McpImplementation server_info_;
+    ToolRegistry tools_;
+    mutable std::mutex mutex_;
+    std::vector<McpResource> resources_;
+    std::map<std::string, ResourceHandler> resource_handlers_;
+    std::vector<McpResourceTemplate> resource_templates_;
+    std::vector<ResourceHandler> template_handlers_;
+    std::vector<McpPrompt> prompts_;
+    std::map<std::string, McpPrompt> prompt_defs_;
+    std::map<std::string, PromptHandler> prompt_handlers_;
+};
+
+struct McpHttpServerOptions
+{
+    std::string path = "/mcp";
+    bool require_session_id = true;
+    bool enable_sse_response = false;
+    std::size_t max_request_bytes = 16ULL * 1024ULL * 1024ULL;
+    std::size_t max_sessions = 1024;
+    std::chrono::seconds session_ttl{3600};
+    bool validate_origin = true;
+    std::vector<std::string> allowed_origins;
+};
+
+class McpHttpServer
+{
+public:
+    explicit McpHttpServer(McpServer &mcp_server,
+                           McpHttpServerOptions options = McpHttpServerOptions{})
+        : mcp_server_(mcp_server), options_(std::move(options))
+    {
+        if (options_.path.empty() || options_.path.front() != '/')
+            options_.path = "/" + options_.path;
+        if (options_.max_request_bytes > 0)
+            http_.set_payload_max_length(options_.max_request_bytes);
+        configure_routes();
+    }
+
+    ~McpHttpServer() { stop(); }
+
+    McpHttpServer(const McpHttpServer &) = delete;
+    McpHttpServer &operator=(const McpHttpServer &) = delete;
+
+    bool start_background(const std::string &host = "127.0.0.1", int port = 0)
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        stop_locked();
+        host_ = host;
+        const std::string lower_host = agent_sdk::detail::to_lower_ascii(host_);
+        loopback_bound_.store(
+            lower_host == "localhost" || lower_host == "127.0.0.1" ||
+            lower_host == "::1" || lower_host.rfind("127.", 0) == 0);
+
+        if (port == 0)
+        {
+            const int bound = http_.bind_to_any_port(host_.c_str());
+            if (bound <= 0)
+                return false;
+            port_.store(bound);
+        }
+        else
+        {
+            if (!http_.bind_to_port(host_.c_str(), port))
+                return false;
+            port_.store(port);
+        }
+
+        listening_done_.store(false);
+        thread_ = std::thread([this]()
+        {
+            http_.listen_after_bind();
+            listening_done_.store(true);
+        });
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!http_.is_running() && !listening_done_.load() &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (!http_.is_running())
+        {
+            stop_locked();
+            return false;
+        }
+        return true;
+    }
+
+    void stop()
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        stop_locked();
+    }
+
+    int port() const { return port_.load(); }
+    std::string url() const
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        const std::string host_part =
+            host_.find(':') != std::string::npos ? ("[" + host_ + "]") : host_;
+        return "http://" + host_part + ":" + std::to_string(port_.load()) + options_.path;
+    }
+
+private:
+    void stop_locked()
+    {
+        http_.stop();
+        if (thread_.joinable())
+            thread_.join();
+        port_.store(0);
+    }
+
+    std::string generate_session_id()
+    {
+        const std::uint64_t seq = session_seq_.fetch_add(1);
+        std::random_device rd;
+        std::ostringstream oss;
+        oss << "mcp-" << seq << "-" << std::hex << rd() << rd();
+        return oss.str();
+    }
+
+    bool is_origin_allowed(const std::string &origin) const
+    {
+        if (!options_.validate_origin || origin.empty())
+            return true;
+
+        if (!options_.allowed_origins.empty())
+        {
+            return std::find(options_.allowed_origins.begin(),
+                             options_.allowed_origins.end(),
+                             origin) != options_.allowed_origins.end();
+        }
+
+        if (!loopback_bound_.load())
+            return true;
+
+        agent_sdk::detail::ParsedUrl parsed;
+        if (!agent_sdk::detail::parse_url(origin, parsed))
+            return false;
+        const std::string host = agent_sdk::detail::to_lower_ascii(parsed.host);
+        return host == "localhost" || host == "127.0.0.1" ||
+               host == "::1" || host.rfind("127.", 0) == 0;
+    }
+
+    bool enforce_origin(const httplib::Request &req, httplib::Response &res) const
+    {
+        const std::string origin =
+            agent_sdk::detail::find_header_ci(req.headers, "origin");
+        if (is_origin_allowed(origin))
+            return true;
+        res.status = 403;
+        res.set_content(
+            agent_sdk::detail::safe_json_dump(make_rpc_error_response(
+                nullptr, kRpcInvalidRequest, "Forbidden Origin header")),
+            "application/json");
+        return false;
+    }
+
+    void prune_sessions_locked(std::chrono::steady_clock::time_point now)
+    {
+        if (options_.session_ttl.count() <= 0)
+            return;
+        while (!session_order_.empty())
+        {
+            const std::string &oldest = session_order_.front();
+            const auto it = sessions_.find(oldest);
+            if (it == sessions_.end())
+            {
+                session_order_.pop_front();
+                continue;
+            }
+            if (now - it->second < options_.session_ttl)
+                break;
+            sessions_.erase(it);
+            session_order_.pop_front();
+        }
+    }
+
+    std::string create_session()
+    {
+        const std::string sid = generate_session_id();
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        prune_sessions_locked(now);
+        while (options_.max_sessions > 0 && sessions_.size() >= options_.max_sessions &&
+               !session_order_.empty())
+        {
+            sessions_.erase(session_order_.front());
+            session_order_.pop_front();
+        }
+        sessions_[sid] = now;
+        session_order_.push_back(sid);
+        return sid;
+    }
+
+    void configure_routes()
+    {
+        http_.Post(options_.path, [this](const httplib::Request &req, httplib::Response &res)
+        {
+            if (!enforce_origin(req, res))
+                return;
+
+            nlohmann::json msg;
+            try
+            {
+                msg = nlohmann::json::parse(req.body);
+            }
+            catch (const std::exception &e)
+            {
+                res.status = 400;
+                res.set_content(
+                    agent_sdk::detail::safe_json_dump(make_rpc_error_response(
+                        nullptr, kRpcParseError, std::string("Parse error: ") + e.what())),
+                    "application/json");
+                return;
+            }
+
+            const std::string method = agent_sdk::detail::json_string_or(msg, "method");
+            const std::string sid =
+                agent_sdk::detail::find_header_ci(req.headers, "mcp-session-id");
+
+            if (method != "initialize" && options_.require_session_id)
+            {
+                const nlohmann::json id =
+                    msg.is_object() && msg.contains("id") ? msg["id"] : nlohmann::json(nullptr);
+                if (sid.empty())
+                {
+                    res.status = 400;
+                    res.set_content(
+                        agent_sdk::detail::safe_json_dump(make_rpc_error_response(
+                            id, kRpcInvalidRequest, "Missing Mcp-Session-Id")),
+                        "application/json");
+                    return;
+                }
+
+                const auto now = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lock(session_mutex_);
+                prune_sessions_locked(now);
+                const auto it = sessions_.find(sid);
+                if (it == sessions_.end())
+                {
+                    res.status = 404;
+                    res.set_content(
+                        agent_sdk::detail::safe_json_dump(make_rpc_error_response(
+                            id, kRpcInvalidRequest, "Unknown or expired Mcp-Session-Id")),
+                        "application/json");
+                    return;
+                }
+                it->second = now;
+            }
+
+            const auto reply = mcp_server_.handle_message(msg);
+            if (!reply.has_value())
+            {
+                res.status = 202;
+                return;
+            }
+
+            if (method == "initialize" && reply->is_object() && reply->contains("result"))
+                res.set_header("Mcp-Session-Id", create_session());
+
+            const std::string accept = agent_sdk::detail::to_lower_ascii(
+                agent_sdk::detail::find_header_ci(req.headers, "accept"));
+            const std::string dumped = agent_sdk::detail::safe_json_dump(*reply);
+            if (options_.enable_sse_response &&
+                accept.find("text/event-stream") != std::string::npos)
+            {
+                res.status = 200;
+                res.set_content("event: message\ndata: " + dumped + "\n\n", "text/event-stream");
+                return;
+            }
+
+            res.status = 200;
+            res.set_content(dumped, "application/json");
+        });
+
+        http_.Get(options_.path, [this](const httplib::Request &req, httplib::Response &res)
+        {
+            if (!enforce_origin(req, res))
+                return;
+            res.status = 405;
+            res.set_header("Allow", "POST, DELETE");
+            res.set_content("SSE GET stream not enabled; use POST", "text/plain");
+        });
+
+        http_.Delete(options_.path, [this](const httplib::Request &req, httplib::Response &res)
+        {
+            if (!enforce_origin(req, res))
+                return;
+            const std::string sid =
+                agent_sdk::detail::find_header_ci(req.headers, "mcp-session-id");
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            if (!sid.empty() && sessions_.erase(sid) > 0)
+            {
+                res.status = 204;
+                return;
+            }
+            res.status = 404;
+        });
+    }
+
+    McpServer &mcp_server_;
+    McpHttpServerOptions options_;
+    httplib::Server http_;
+    mutable std::mutex lifecycle_mutex_;
+    std::thread thread_;
+    std::atomic<bool> listening_done_{false};
+    std::string host_ = "127.0.0.1";
+    std::atomic<int> port_{0};
+    std::atomic<bool> loopback_bound_{true};
+    std::mutex session_mutex_;
+    std::map<std::string, std::chrono::steady_clock::time_point> sessions_;
+    std::deque<std::string> session_order_;
+    std::atomic<std::uint64_t> session_seq_{1};
+};
+
+} // namespace mcp
+} // namespace agent_sdk
+
+#endif // AGENT_SDK_HAS_MCP
 
 // ---------------------------------------------------------------------------
 // agent_sdk/agent_sdk.hpp

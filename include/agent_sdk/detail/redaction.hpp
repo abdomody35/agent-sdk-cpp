@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "agent_sdk/detail/url.hpp"
+
 namespace agent_sdk
 {
 namespace detail
@@ -118,15 +120,26 @@ inline void register_secret(const std::string &secret)
     SecretRegistry::instance().add(secret);
 }
 
+inline bool is_sensitive_header_name(const std::string &header_name)
+{
+    const std::string key = to_lower_ascii(header_name);
+    if (key == "authorization" || key == "proxy-authorization" ||
+        key == "cookie" || key == "set-cookie" ||
+        key == "x-api-key" || key == "x-goog-api-key" ||
+        key == "x-amz-security-token" || key == "api-key" ||
+        key == "api_key")
+    {
+        return true;
+    }
+    return key.find("token") != std::string::npos ||
+           key.find("secret") != std::string::npos ||
+           key.find("key") != std::string::npos ||
+           key.find("auth") != std::string::npos ||
+           key.find("password") != std::string::npos;
+}
+
 inline void register_header_secrets(const std::map<std::string, std::string> &headers)
 {
-    auto to_lower = [](std::string text)
-    {
-        for (char &c : text)
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return text;
-    };
-
     auto trim = [](const std::string &text) -> std::string
     {
         std::size_t begin = 0;
@@ -140,13 +153,9 @@ inline void register_header_secrets(const std::map<std::string, std::string> &he
 
     for (const auto &entry : headers)
     {
-        const std::string key = to_lower(entry.first);
-        if (key != "authorization" && key != "x-api-key" &&
-            key != "x-goog-api-key" && key != "x-amz-security-token" &&
-            key != "api-key" && key != "api_key")
-        {
+        const std::string key = to_lower_ascii(entry.first);
+        if (!is_sensitive_header_name(key))
             continue;
-        }
 
         const std::string value = trim(entry.second);
         if (value.empty())
@@ -156,7 +165,7 @@ inline void register_header_secrets(const std::map<std::string, std::string> &he
         while (pos < value.size() && !std::isspace(static_cast<unsigned char>(value[pos])))
             ++pos;
         const std::string scheme =
-            pos < value.size() ? to_lower(value.substr(0, pos)) : std::string{};
+            pos < value.size() ? to_lower_ascii(value.substr(0, pos)) : std::string{};
         if (key == "authorization" && scheme == "aws4-hmac-sha256")
             continue;
 

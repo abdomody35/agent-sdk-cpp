@@ -12,8 +12,10 @@
 #ifndef AGENT_SDK_INCLUDED
 #define AGENT_SDK_INCLUDED 1
 
+#include "agent_sdk/config.hpp"
 #include "agent_sdk/version.hpp"
 #include "agent_sdk/agent.hpp"
+#include "agent_sdk/mcp/server.hpp"
 
 #endif // AGENT_SDK_INCLUDED
 

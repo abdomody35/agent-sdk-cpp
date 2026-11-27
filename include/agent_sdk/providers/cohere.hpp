@@ -12,8 +12,10 @@
 #include <utility>
 #include <vector>
 
+#include "agent_sdk/config.hpp"
 #include "agent_sdk/detail/json_include.hpp"
 
+#include "agent_sdk/content.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/provider_utils.hpp"
 #include "agent_sdk/detail/sse.hpp"
@@ -39,16 +41,82 @@ inline std::string cohere_endpoint(const std::string &base_url)
     return join_url(base, "v2/chat") + query;
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline nlohmann::json cohere_content_blocks(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            blocks.push_back({{"type", "text"}, {"text", part.text}});
+            break;
+        case ContentPartType::ImageBytes:
+            blocks.push_back({
+                {"type", "image_url"},
+                {"image_url", {{"url", "data:" + part.mime_type + ";base64," + part.data_base64}}}});
+            break;
+        case ContentPartType::ImageUrl:
+            blocks.push_back({{"type", "image_url"}, {"image_url", {{"url", part.url}}}});
+            break;
+        case ContentPartType::AudioBytes:
+        case ContentPartType::DocumentBytes:
+        case ContentPartType::DocumentUrl:
+        case ContentPartType::FileUri:
+            blocks.push_back({{"type", "text"}, {"text", part.describe_text()}});
+            break;
+        }
+    }
+    return blocks;
+}
+#endif
+
 inline nlohmann::json cohere_messages(const std::vector<nlohmann::json> &messages)
 {
     nlohmann::json converted = nlohmann::json::array();
+#if AGENT_SDK_HAS_MULTIMODAL
+    std::vector<ContentPart> pending_tool_media;
+    auto flush_tool_media = [&]()
+    {
+        if (pending_tool_media.empty())
+            return;
+        std::vector<ContentPart> companion;
+        companion.reserve(pending_tool_media.size() + 1);
+        companion.push_back(ContentPart::make_text("Attached media returned by tool call(s):"));
+        for (auto &part : pending_tool_media)
+            companion.push_back(std::move(part));
+        pending_tool_media.clear();
+        converted.push_back({{"role", "user"}, {"content", cohere_content_blocks(companion)}});
+    };
+#endif
+
     for (const auto &message : messages)
     {
         if (!message.is_object())
             continue;
 
         nlohmann::json copy = message;
-        if (json_string_or(copy, "role") == "assistant")
+        const std::string role = json_string_or(copy, "role");
+#if AGENT_SDK_HAS_MULTIMODAL
+        if (role != "tool")
+            flush_tool_media();
+        if (role == "user" && copy.contains("content") && copy["content"].is_array())
+        {
+            const auto parts = content_parts_from_json(copy["content"]);
+            if (!parts.empty())
+                copy["content"] = cohere_content_blocks(parts);
+        }
+        else if (role == "tool")
+        {
+            auto media = extract_tool_media_parts(copy);
+            for (auto &part : media)
+                pending_tool_media.push_back(std::move(part));
+        }
+#endif
+        copy.erase("content_parts");
+
+        if (role == "assistant")
         {
             std::string cohere_thinking;
             if (copy.contains("thinking_blocks") && copy["thinking_blocks"].is_array())
@@ -103,6 +171,9 @@ inline nlohmann::json cohere_messages(const std::vector<nlohmann::json> &message
         copy.erase("thinking_blocks");
         converted.push_back(std::move(copy));
     }
+#if AGENT_SDK_HAS_MULTIMODAL
+    flush_tool_media();
+#endif
     return converted;
 }
 

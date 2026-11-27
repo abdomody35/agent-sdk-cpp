@@ -176,41 +176,9 @@ public:
         if (adapter_options_.normalize_mistral_tool_ids)
             mistral_ids = build_mistral_tool_id_map(messages);
 
-        nlohmann::json sanitized_messages = nlohmann::json::array();
-        for (const auto &message : messages)
-        {
-            if (message.is_object() &&
-                (message.contains("thinking_blocks") ||
-                 adapter_options_.normalize_mistral_tool_ids))
-            {
-                nlohmann::json copy = message;
-                copy.erase("thinking_blocks");
-                if (adapter_options_.normalize_mistral_tool_ids)
-                {
-                    if (copy.contains("tool_calls") && copy["tool_calls"].is_array())
-                    {
-                        for (auto &call : copy["tool_calls"])
-                        {
-                            if (!call.is_object())
-                                continue;
-                            const std::string id = json_string_or(call, "id");
-                            const auto it = mistral_ids.find(id);
-                            if (it != mistral_ids.end())
-                                call["id"] = it->second;
-                        }
-                    }
-                    const std::string tool_call_id = json_string_or(copy, "tool_call_id");
-                    const auto it = mistral_ids.find(tool_call_id);
-                    if (it != mistral_ids.end())
-                        copy["tool_call_id"] = it->second;
-                }
-                sanitized_messages.push_back(std::move(copy));
-            }
-            else
-            {
-                sanitized_messages.push_back(message);
-            }
-        }
+        nlohmann::json sanitized_messages = prepare_openai_chat_messages(
+            messages,
+            adapter_options_.normalize_mistral_tool_ids ? &mistral_ids : nullptr);
 
         nlohmann::json body = nlohmann::json::object();
         body["model"] = model_;

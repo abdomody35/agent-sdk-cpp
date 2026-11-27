@@ -12,8 +12,11 @@
 #include <utility>
 #include <vector>
 
+#include "agent_sdk/config.hpp"
+#include "agent_sdk/detail/base64.hpp"
 #include "agent_sdk/detail/json_include.hpp"
 
+#include "agent_sdk/content.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/provider_utils.hpp"
 #include "agent_sdk/detail/sse.hpp"
@@ -78,11 +81,169 @@ inline nlohmann::json anthropic_tool_use_block(const nlohmann::json &tool_call)
         {"input", std::move(input)}};
 }
 
+#if AGENT_SDK_HAS_MULTIMODAL
+inline std::string normalize_anthropic_image_mime(const std::string &mime)
+{
+    std::string clean = normalize_mime_type(mime);
+    if (clean == "image/jpg")
+        clean = "image/jpeg";
+    if (clean == "image/jpeg" || clean == "image/png" ||
+        clean == "image/gif" || clean == "image/webp")
+    {
+        return clean;
+    }
+    return {};
+}
+
+inline nlohmann::json anthropic_document_from_base64(const std::string &mime,
+                                                     const std::string &b64,
+                                                     const ContentPart &part)
+{
+    const std::string clean = normalize_mime_type(mime);
+    if (clean == "application/pdf")
+    {
+        nlohmann::json doc = {
+            {"type", "document"},
+            {"source",
+             {{"type", "base64"},
+              {"media_type", "application/pdf"},
+              {"data", b64}}}};
+        if (!part.filename.empty())
+            doc["title"] = part.filename;
+        return doc;
+    }
+    if (clean == "text/plain")
+    {
+        std::string decoded;
+        if (base64_decode(b64, decoded) && !decoded.empty())
+        {
+            nlohmann::json doc = {
+                {"type", "document"},
+                {"source",
+                 {{"type", "text"},
+                  {"media_type", "text/plain"},
+                  {"data", std::move(decoded)}}}};
+            if (!part.filename.empty())
+                doc["title"] = part.filename;
+            return doc;
+        }
+    }
+    return anthropic_text_block(part.describe_text());
+}
+
+inline nlohmann::json anthropic_content_blocks(const std::vector<ContentPart> &parts)
+{
+    nlohmann::json blocks = nlohmann::json::array();
+    for (const auto &part : parts)
+    {
+        switch (part.type)
+        {
+        case ContentPartType::Text:
+            if (!part.text.empty())
+                blocks.push_back(anthropic_text_block(part.text));
+            break;
+        case ContentPartType::ImageBytes:
+        {
+            const std::string media = normalize_anthropic_image_mime(part.mime_type);
+            if (!media.empty())
+            {
+                blocks.push_back({
+                    {"type", "image"},
+                    {"source",
+                     {{"type", "base64"},
+                      {"media_type", media},
+                      {"data", part.data_base64}}}});
+            }
+            else
+            {
+                blocks.push_back(anthropic_text_block(part.describe_text()));
+            }
+            break;
+        }
+        case ContentPartType::ImageUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                const std::string media = normalize_anthropic_image_mime(data_mime);
+                if (!media.empty())
+                {
+                    blocks.push_back({
+                        {"type", "image"},
+                        {"source",
+                         {{"type", "base64"},
+                          {"media_type", media},
+                          {"data", data_b64}}}});
+                }
+                else
+                {
+                    blocks.push_back(anthropic_text_block(part.describe_text()));
+                }
+            }
+            else
+            {
+                blocks.push_back({
+                    {"type", "image"},
+                    {"source", {{"type", "url"}, {"url", part.url}}}});
+            }
+            break;
+        }
+        case ContentPartType::DocumentBytes:
+            blocks.push_back(
+                anthropic_document_from_base64(part.mime_type, part.data_base64, part));
+            break;
+        case ContentPartType::DocumentUrl:
+        {
+            std::string data_mime;
+            std::string data_b64;
+            if (parse_data_uri(part.url, data_mime, data_b64))
+            {
+                blocks.push_back(anthropic_document_from_base64(data_mime, data_b64, part));
+            }
+            else
+            {
+                nlohmann::json doc = {
+                    {"type", "document"},
+                    {"source", {{"type", "url"}, {"url", part.url}}}};
+                if (!part.filename.empty())
+                    doc["title"] = part.filename;
+                blocks.push_back(std::move(doc));
+            }
+            break;
+        }
+        case ContentPartType::AudioBytes:
+        case ContentPartType::FileUri:
+            blocks.push_back(anthropic_text_block(part.describe_text()));
+            break;
+        }
+    }
+    return blocks;
+}
+#endif
+
 inline nlohmann::json anthropic_tool_result_block(const nlohmann::json &message)
 {
     std::string id = json_string_or(message, "tool_call_id");
     if (id.empty())
         id = "tool_call";
+
+#if AGENT_SDK_HAS_MULTIMODAL
+    const auto media = extract_tool_media_parts(message);
+    if (!media.empty())
+    {
+        nlohmann::json blocks = nlohmann::json::array();
+        const std::string text = message_content_text(message);
+        if (!text.empty())
+            blocks.push_back(anthropic_text_block(text));
+        for (auto &block : anthropic_content_blocks(media))
+            blocks.push_back(std::move(block));
+        return {
+            {"type", "tool_result"},
+            {"tool_use_id", std::move(id)},
+            {"content", std::move(blocks)}};
+    }
+#endif
 
     return {
         {"type", "tool_result"},
@@ -135,6 +296,21 @@ inline nlohmann::json anthropic_messages(const std::vector<nlohmann::json> &mess
 
         if (role == "user")
         {
+#if AGENT_SDK_HAS_MULTIMODAL
+            if (message.contains("content") && message["content"].is_array())
+            {
+                const auto parts = content_parts_from_json(message["content"]);
+                if (!parts.empty())
+                {
+                    nlohmann::json blocks = anthropic_content_blocks(parts);
+                    if (!blocks.empty())
+                    {
+                        append_anthropic_message(converted, "user", std::move(blocks));
+                        continue;
+                    }
+                }
+            }
+#endif
             nlohmann::json blocks = nlohmann::json::array();
             blocks.push_back(anthropic_text_block(message_content_text(message)));
             append_anthropic_message(converted, "user", std::move(blocks));
