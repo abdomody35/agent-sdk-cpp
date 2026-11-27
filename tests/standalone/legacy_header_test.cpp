@@ -1,4 +1,4 @@
-// Verifies root agent_sdk.h works with only the repo root on the include path,
+// Verifies root agent_sdk.h works when copied on its own (without access to include/),
 // preserving the legacy 4-arg constructor, processMessage, and processMessageStream.
 #include "agent_sdk.h"
 
@@ -13,6 +13,21 @@ using namespace agent_sdk_test;
 
 TEST_SUITE("legacy root header")
 {
+    TEST_CASE("amalgamated root agent_sdk.h defines expected macros")
+    {
+#ifdef AGENT_SDK_AMALGAMATED
+        CHECK(true);
+#else
+        CHECK(false);
+#endif
+#ifdef AGENT_SDK_STANDALONE
+        CHECK(false);
+#else
+        CHECK(true);
+#endif
+        CHECK(std::string(AGENT_SDK_VERSION_STRING) == "1.0.0");
+    }
+
     TEST_CASE("4-arg constructor, processMessage, and processMessageStream work")
     {
         ScenarioServer server;

@@ -3,13 +3,19 @@
  * Copyright (c) 2025 Abdelrahman Mostafa <abdomody35@gmail.com>
  * SPDX-License-Identifier: MIT
  *
- * Public umbrella header. Include this file (or the root `agent_sdk.h`
- * forwarding header) to use the SDK.
+ * Public modular umbrella header. Include this file (or copy one of the
+ * generated root single-file headers `agent_sdk_standalone.hpp`, `agent_sdk.hpp`,
+ * or `agent_sdk.h`) to use the SDK.
  */
 #pragma once
 
+#ifndef AGENT_SDK_INCLUDED
+#define AGENT_SDK_INCLUDED 1
+
 #include "agent_sdk/version.hpp"
 #include "agent_sdk/agent.hpp"
+
+#endif // AGENT_SDK_INCLUDED
 
 #ifdef AGENT_SDK_LEGACY_GLOBAL_NAMES
 using agent_sdk::HttpClient;

@@ -2,10 +2,11 @@
 """Amalgamate agent-sdk-cpp into single-file headers.
 
 Outputs:
-  single_include/agent_sdk.hpp             SDK code only; still requires
-                                           <nlohmann/json.hpp> and <httplib.h>.
-  single_include/agent_sdk_standalone.hpp  SDK code plus pinned copies of the
-                                           vendored dependencies.
+  agent_sdk.hpp             SDK code only; copy directly and include alongside
+                            <nlohmann/json.hpp> and <httplib.h>.
+  agent_sdk.h               Backward-compatible copy of agent_sdk.hpp.
+  agent_sdk_standalone.hpp  SDK code plus pinned copies of the vendored
+                            dependencies; copy directly with zero header deps.
 
 The script is deterministic and supports --check so CI can detect drift between
 the modular headers and the published single-file headers.
@@ -22,8 +23,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIR = ROOT / "include"
 UMBRELLA = INCLUDE_DIR / "agent_sdk" / "agent_sdk.hpp"
-OUTPUT_DIR = ROOT / "single_include"
+OUTPUT_DIR = ROOT
 SDK_OUTPUT = OUTPUT_DIR / "agent_sdk.hpp"
+LEGACY_OUTPUT = OUTPUT_DIR / "agent_sdk.h"
 STANDALONE_OUTPUT = OUTPUT_DIR / "agent_sdk_standalone.hpp"
 
 # Pinned vendored dependencies, in the order they must appear.
@@ -40,6 +42,11 @@ DEPENDENCY_SHIMS = {
 LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s+"(agent_sdk/(?!third_party/)[^"]+)"\s*$')
 SYSTEM_INCLUDE = re.compile(r"^\s*#\s*include\s*<([^>]+)>\s*$")
 PRAGMA_ONCE = re.compile(r"^\s*#\s*pragma\s+once\s*$")
+UMBRELLA_GUARD_LINES = (
+    re.compile(r"^\s*#\s*ifndef\s+AGENT_SDK_INCLUDED\s*$"),
+    re.compile(r"^\s*#\s*define\s+AGENT_SDK_INCLUDED\s+1\s*$"),
+    re.compile(r"^\s*#\s*endif\s*//\s*AGENT_SDK_INCLUDED\s*$"),
+)
 
 GENERATED_BANNER = """\
 /*
@@ -107,6 +114,15 @@ def strip_local_includes(text: str) -> str:
     return "\n".join(kept).strip("\n")
 
 
+def strip_umbrella_guard(text: str) -> str:
+    kept: list[str] = []
+    for line in text.splitlines():
+        if any(pattern.match(line) for pattern in UMBRELLA_GUARD_LINES):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip("\n")
+
+
 def strip_license_blocks(text: str) -> str:
     """Keep a single license banner at the top of the amalgamated file."""
     lines = text.splitlines()
@@ -146,8 +162,12 @@ def embed_dependencies() -> str:
 
 def build_sdk_only(headers: list[Header]) -> str:
     parts: list[str] = [GENERATED_BANNER.rstrip(), "#pragma once", ""]
+    parts.append("#ifndef AGENT_SDK_INCLUDED")
+    parts.append("#define AGENT_SDK_INCLUDED 1")
+    parts.append("")
     parts.append("#ifndef AGENT_SDK_SINGLE_HEADER_HPP")
     parts.append("#define AGENT_SDK_SINGLE_HEADER_HPP")
+    parts.append("#endif")
     parts.append("")
     parts.append("#ifndef AGENT_SDK_AMALGAMATED")
     parts.append("#define AGENT_SDK_AMALGAMATED 1")
@@ -156,20 +176,29 @@ def build_sdk_only(headers: list[Header]) -> str:
 
     for header in headers:
         body = strip_license_blocks(strip_local_includes(header.path.read_text(encoding="utf-8")))
+        if header.path == UMBRELLA:
+            body = strip_umbrella_guard(body)
         parts.append(f"// ---------------------------------------------------------------------------")
         parts.append(f"// {header.name}")
         parts.append(f"// ---------------------------------------------------------------------------")
         parts.append(body)
         parts.append("")
 
-    parts.append("#endif // AGENT_SDK_SINGLE_HEADER_HPP")
+    parts.append("#endif // AGENT_SDK_INCLUDED")
     return "\n".join(parts).rstrip() + "\n"
 
 
 def build_standalone(headers: list[Header]) -> str:
     parts: list[str] = [GENERATED_BANNER.rstrip(), "#pragma once", ""]
+    parts.append("#ifndef AGENT_SDK_INCLUDED")
+    parts.append("#define AGENT_SDK_INCLUDED 1")
+    parts.append("")
     parts.append("#ifndef AGENT_SDK_SINGLE_HEADER_STANDALONE_HPP")
     parts.append("#define AGENT_SDK_SINGLE_HEADER_STANDALONE_HPP")
+    parts.append("#endif")
+    parts.append("#ifndef AGENT_SDK_SINGLE_HEADER_HPP")
+    parts.append("#define AGENT_SDK_SINGLE_HEADER_HPP")
+    parts.append("#endif")
     parts.append("")
     parts.append("#ifndef AGENT_SDK_AMALGAMATED")
     parts.append("#define AGENT_SDK_AMALGAMATED 1")
@@ -198,8 +227,11 @@ def build_standalone(headers: list[Header]) -> str:
             continue
 
         text = header.path.read_text(encoding="utf-8")
+        stripped = strip_license_blocks(strip_local_includes(text))
+        if header.path == UMBRELLA:
+            stripped = strip_umbrella_guard(stripped)
         body_lines: list[str] = []
-        for line in strip_license_blocks(strip_local_includes(text)).splitlines():
+        for line in stripped.splitlines():
             match = SYSTEM_INCLUDE.match(line)
             if match and match.group(1) in {name for name, _ in DEPENDENCIES}:
                 dep_name = match.group(1)
@@ -220,7 +252,7 @@ def build_standalone(headers: list[Header]) -> str:
     if missing:
         raise SystemExit(f"missing embedded dependencies: {sorted(missing)}")
 
-    parts.append("#endif // AGENT_SDK_SINGLE_HEADER_STANDALONE_HPP")
+    parts.append("#endif // AGENT_SDK_INCLUDED")
     return "\n".join(parts).rstrip() + "\n"
 
 
@@ -255,6 +287,7 @@ def main() -> int:
     standalone = build_standalone(headers)
 
     ok = write_or_check(SDK_OUTPUT, sdk, args.check)
+    ok = write_or_check(LEGACY_OUTPUT, sdk, args.check) and ok
     ok = write_or_check(STANDALONE_OUTPUT, standalone, args.check) and ok
 
     if args.check and ok:

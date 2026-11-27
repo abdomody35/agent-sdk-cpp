@@ -8,8 +8,12 @@
  */
 #pragma once
 
+#ifndef AGENT_SDK_INCLUDED
+#define AGENT_SDK_INCLUDED 1
+
 #ifndef AGENT_SDK_SINGLE_HEADER_HPP
 #define AGENT_SDK_SINGLE_HEADER_HPP
+#endif
 
 #ifndef AGENT_SDK_AMALGAMATED
 #define AGENT_SDK_AMALGAMATED 1
@@ -906,7 +910,8 @@ enum class LlmProvider
     LM_STUDIO = 24,        ///< LM Studio local server (OpenAI-compatible)
     LLAMA_CPP = 25,        ///< llama.cpp server (OpenAI-compatible)
     VLLM = 26,             ///< vLLM OpenAI-compatible server
-    CUSTOM = 27            ///< User-supplied `ProviderAdapter`
+    UNSLOTH = 27,          ///< Unsloth Studio local server (OpenAI-compatible)
+    CUSTOM = 28            ///< User-supplied `ProviderAdapter`
 };
 
 inline const char *to_string(LlmProvider provider)
@@ -967,6 +972,8 @@ inline const char *to_string(LlmProvider provider)
         return "llama_cpp";
     case LlmProvider::VLLM:
         return "vllm";
+    case LlmProvider::UNSLOTH:
+        return "unsloth";
     case LlmProvider::CUSTOM:
         return "custom";
     }
@@ -1789,6 +1796,27 @@ inline std::string url_encode(const std::string &value)
     return escaped.str();
 }
 
+/// Percent-encode a single URI path segment while preserving RFC 3986 `@` (used by Vertex publisher IDs).
+inline std::string url_encode_path_segment(const std::string &value)
+{
+    std::ostringstream escaped;
+    escaped.fill('0');
+    escaped << std::hex << std::uppercase;
+
+    for (const char c : value)
+    {
+        const unsigned char byte = static_cast<unsigned char>(c);
+        if (std::isalnum(byte) || c == '-' || c == '_' || c == '.' || c == '~' || c == '@')
+        {
+            escaped << c;
+            continue;
+        }
+        escaped << '%' << std::setw(2) << static_cast<int>(byte);
+    }
+
+    return escaped.str();
+}
+
 /// Join a base URL and a suffix without producing a doubled or missing slash.
 inline std::string join_url(const std::string &base, const std::string &suffix)
 {
@@ -2357,6 +2385,15 @@ namespace agent_sdk
 namespace detail
 {
 
+inline nlohmann::json openai_tool_choice(const std::string &choice)
+{
+    if (choice == "auto" || choice == "none")
+        return nlohmann::json(choice);
+    if (choice == "required" || choice == "any")
+        return nlohmann::json("required");
+    return {{"type", "function"}, {"function", {{"name", choice}}}};
+}
+
 inline void apply_model_settings(nlohmann::json &body, const ModelSettings &settings)
 {
     if (settings.temperature)
@@ -2367,8 +2404,8 @@ inline void apply_model_settings(nlohmann::json &body, const ModelSettings &sett
         body["max_tokens"] = *settings.max_tokens;
     if (!settings.stop.empty())
         body["stop"] = settings.stop;
-    if (settings.tool_choice)
-        body["tool_choice"] = *settings.tool_choice;
+    if (settings.tool_choice && !settings.tool_choice->empty())
+        body["tool_choice"] = openai_tool_choice(*settings.tool_choice);
     if (settings.enable_thinking)
         body["enable_thinking"] = *settings.enable_thinking;
 }
@@ -2913,7 +2950,14 @@ private:
             {
                 const auto &message = chunk["message"];
                 if (message.contains("usage") && message["usage"].is_object())
-                    input_tokens_ = json_token_count_or(message["usage"], "input_tokens", input_tokens_);
+                {
+                    const auto &u = message["usage"];
+                    const int base_input = json_token_count_or(u, "input_tokens", 0);
+                    const int cache_create = json_token_count_or(u, "cache_creation_input_tokens", 0);
+                    const int cache_read = json_token_count_or(u, "cache_read_input_tokens", 0);
+                    input_tokens_ = saturating_add_int(
+                        base_input, saturating_add_int(cache_create, cache_read));
+                }
                 if (message.contains("model") && message["model"].is_string())
                     turn_.finish_reason.clear();
             }
@@ -3330,6 +3374,11 @@ public:
             body["tools"] = tool_schemas;
 
         apply_model_settings(body, options.model);
+        if (kind_ == LlmProvider::MISTRAL &&
+            body.contains("tool_choice") && body["tool_choice"] == "required")
+        {
+            body["tool_choice"] = "any";
+        }
         apply_extra_body(body, options.extra_body);
         apply_extra_body(body, run_options.extra_body);
 
@@ -5251,6 +5300,7 @@ inline std::unique_ptr<StreamDecoder> BedrockAdapter::create_decoder(
 // ---------------------------------------------------------------------------
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -5342,13 +5392,13 @@ inline nlohmann::json cohere_messages(const std::vector<nlohmann::json> &message
     return converted;
 }
 
-inline std::string cohere_tool_choice(const std::string &choice)
+inline std::optional<std::string> cohere_tool_choice(const std::string &choice)
 {
-    if (choice == "required" || choice == "any")
-        return "REQUIRED";
     if (choice == "none")
-        return "NONE";
-    return "AUTO";
+        return std::string("NONE");
+    if (choice == "auto" || choice.empty())
+        return std::nullopt;
+    return std::string("REQUIRED");
 }
 
 class CohereAdapter : public ProviderAdapter
@@ -5390,7 +5440,13 @@ public:
         if (!options.model.stop.empty())
             body["stop_sequences"] = options.model.stop;
         if (options.model.tool_choice)
-            body["tool_choice"] = cohere_tool_choice(*options.model.tool_choice);
+        {
+            if (const auto mapped = cohere_tool_choice(*options.model.tool_choice))
+            {
+                if (*mapped != "REQUIRED" || body.contains("tools"))
+                    body["tool_choice"] = *mapped;
+            }
+        }
         if (options.model.enable_thinking)
         {
             body["thinking"] = {
@@ -5784,16 +5840,23 @@ inline nlohmann::json gemini_tools(const nlohmann::json &tool_schemas)
             if (schema.contains("function") && schema["function"].is_object())
             {
                 const auto &function = schema["function"];
-                nlohmann::json params =
-                    function.contains("parameters") && function["parameters"].is_object()
-                        ? function["parameters"]
-                        : nlohmann::json{{"type", "object"}};
-                if (!params.contains("type"))
-                    params["type"] = "object";
-                declarations.push_back({
+                nlohmann::json decl = {
                     {"name", json_string_or(function, "name")},
-                    {"description", json_string_or(function, "description")},
-                    {"parameters", std::move(params)}});
+                    {"description", json_string_or(function, "description")}};
+                if (function.contains("parameters") && function["parameters"].is_object())
+                {
+                    nlohmann::json params = function["parameters"];
+                    if (!params.contains("type"))
+                        params["type"] = "object";
+                    const bool is_object_schema =
+                        to_lower_ascii(json_string_or(params, "type")) == "object";
+                    const bool empty_properties =
+                        !params.contains("properties") ||
+                        (params["properties"].is_object() && params["properties"].empty());
+                    if (!is_object_schema || !empty_properties)
+                        decl["parameters"] = std::move(params);
+                }
+                declarations.push_back(std::move(decl));
             }
             else
             {
@@ -6466,6 +6529,7 @@ inline std::string ollama_endpoint(const std::string &base_url)
 inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &messages)
 {
     nlohmann::json converted = nlohmann::json::array();
+    std::map<std::string, std::string> tool_call_names;
     for (const auto &message : messages)
     {
         if (!message.is_object())
@@ -6476,7 +6540,8 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
 
         nlohmann::json copy = message;
         copy.erase("thinking_blocks");
-        if (json_string_or(copy, "role") == "assistant" &&
+        const std::string role = json_string_or(copy, "role");
+        if (role == "assistant" &&
             copy.contains("tool_calls") && copy["tool_calls"].is_array())
         {
             for (auto &tool_call : copy["tool_calls"])
@@ -6489,6 +6554,11 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
                 }
 
                 auto &function = tool_call["function"];
+                const std::string call_id = json_string_or(tool_call, "id");
+                const std::string call_name = json_string_or(function, "name");
+                if (!call_id.empty() && !call_name.empty())
+                    tool_call_names[call_id] = call_name;
+
                 if (function.contains("arguments") && function["arguments"].is_string())
                 {
                     nlohmann::json parsed;
@@ -6504,6 +6574,21 @@ inline nlohmann::json ollama_messages(const std::vector<nlohmann::json> &message
                     }
                 }
             }
+        }
+        else if (role == "tool" && json_string_or(copy, "tool_name").empty())
+        {
+            std::string tool_name;
+            const std::string call_id = json_string_or(copy, "tool_call_id");
+            if (!call_id.empty())
+            {
+                const auto it = tool_call_names.find(call_id);
+                if (it != tool_call_names.end())
+                    tool_name = it->second;
+            }
+            if (tool_name.empty())
+                tool_name = json_string_or(copy, "name");
+            if (!tool_name.empty())
+                copy["tool_name"] = std::move(tool_name);
         }
         converted.push_back(std::move(copy));
     }
@@ -7544,13 +7629,13 @@ inline const ProviderSpec &provider_spec(LlmProvider provider)
         {LlmProvider::MISTRAL, "mistral", WireDialect::OpenAiCompatible,
          "https://api.mistral.ai/v1", "MISTRAL_API_KEY", "", false, true},
         {LlmProvider::TOGETHER, "together", WireDialect::OpenAiCompatible,
-         "https://api.together.xyz/v1", "TOGETHER_API_KEY", "TOGETHERAI_API_KEY", true, false},
+         "https://api.together.ai/v1", "TOGETHER_API_KEY", "TOGETHERAI_API_KEY", true, false},
         {LlmProvider::FIREWORKS, "fireworks", WireDialect::OpenAiCompatible,
          "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", "", true, false},
         {LlmProvider::CEREBRAS, "cerebras", WireDialect::OpenAiCompatible,
          "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", "", true, false},
         {LlmProvider::PERPLEXITY, "perplexity", WireDialect::OpenAiCompatible,
-         "https://api.perplexity.ai", "PERPLEXITY_API_KEY", "", false, false},
+         "https://api.perplexity.ai", "PERPLEXITY_API_KEY", "", true, false},
         {LlmProvider::NVIDIA, "nvidia", WireDialect::OpenAiCompatible,
          "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", "", true, false},
         {LlmProvider::SAMBANOVA, "sambanova", WireDialect::OpenAiCompatible,
@@ -7562,11 +7647,13 @@ inline const ProviderSpec &provider_spec(LlmProvider provider)
         {LlmProvider::DASHSCOPE, "dashscope", WireDialect::OpenAiCompatible,
          "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", "", true, false},
         {LlmProvider::LM_STUDIO, "lm_studio", WireDialect::OpenAiCompatible,
-         "http://localhost:1234/v1", "", "", false, false},
+         "http://localhost:1234/v1", "LM_STUDIO_API_KEY", "", false, false},
         {LlmProvider::LLAMA_CPP, "llama_cpp", WireDialect::OpenAiCompatible,
-         "http://localhost:8080/v1", "", "", false, false},
+         "http://localhost:8080/v1", "LLAMA_API_KEY", "", false, false},
         {LlmProvider::VLLM, "vllm", WireDialect::OpenAiCompatible,
-         "http://localhost:8000/v1", "", "", false, false},
+         "http://localhost:8000/v1", "VLLM_API_KEY", "", false, false},
+        {LlmProvider::UNSLOTH, "unsloth", WireDialect::OpenAiCompatible,
+         "http://localhost:8888/v1", "UNSLOTH_STUDIO_AUTH_TOKEN", "UNSLOTH_API_KEY", true, false},
         {LlmProvider::CUSTOM, "custom", WireDialect::Custom,
          "", "", "", false, false},
     };
@@ -7634,7 +7721,6 @@ inline LlmProvider parse_provider(const std::string &value)
         {"ollama", LlmProvider::OLLAMA},
         {"openrouter", LlmProvider::OPENROUTER},
         {"openai_compatible", LlmProvider::OPENAI_COMPATIBLE},
-        {"unsloth", LlmProvider::OPENAI_COMPATIBLE},
         {"anthropic", LlmProvider::ANTHROPIC},
         {"claude", LlmProvider::ANTHROPIC},
         {"openai", LlmProvider::OPENAI},
@@ -7678,6 +7764,8 @@ inline LlmProvider parse_provider(const std::string &value)
         {"llama_cpp", LlmProvider::LLAMA_CPP},
         {"llamacpp", LlmProvider::LLAMA_CPP},
         {"vllm", LlmProvider::VLLM},
+        {"unsloth", LlmProvider::UNSLOTH},
+        {"unsloth_studio", LlmProvider::UNSLOTH},
     };
 
     for (const auto &entry : kAliases)
@@ -7731,8 +7819,10 @@ inline std::string vertex_ai_endpoint(const std::string &base_url,
     const std::string clean_model = strip_models_prefix(model);
     const std::string suffix =
         is_claude
-            ? ("publishers/anthropic/models/" + url_encode(clean_model) + ":streamRawPredict")
-            : ("publishers/google/models/" + url_encode(clean_model) + ":streamGenerateContent");
+            ? ("publishers/anthropic/models/" + url_encode_path_segment(clean_model) +
+               ":streamRawPredict")
+            : ("publishers/google/models/" + url_encode_path_segment(clean_model) +
+               ":streamGenerateContent");
 
     auto ensure_alt_sse = [&](std::string &query)
     {
@@ -9836,4 +9926,4 @@ using agent_sdk::set_log_level;
 using agent_sdk::set_logger;
 #endif
 
-#endif // AGENT_SDK_SINGLE_HEADER_HPP
+#endif // AGENT_SDK_INCLUDED

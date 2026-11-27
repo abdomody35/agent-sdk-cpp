@@ -1,4 +1,4 @@
-// Verifies single_include/agent_sdk.hpp compiles without access to include/.
+// Verifies root agent_sdk.hpp compiles when copied without access to include/.
 #include "agent_sdk.hpp"
 
 #include "doctest.h"

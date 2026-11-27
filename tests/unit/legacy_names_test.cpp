@@ -8,6 +8,18 @@
 
 #include "agent_sdk/agent_sdk.hpp"
 
+#if defined(__has_include)
+#if __has_include("agent_sdk.h")
+#include "agent_sdk.h"
+#endif
+#if __has_include("agent_sdk.hpp")
+#include "agent_sdk.hpp"
+#endif
+#if __has_include("agent_sdk_standalone.hpp")
+#include "agent_sdk_standalone.hpp"
+#endif
+#endif
+
 TEST_SUITE("legacy global names")
 {
     TEST_CASE("HttpClient and logging helpers resolve at global scope")

@@ -110,15 +110,29 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
 
     add_test(NAME agent_sdk_odr_tests COMMAND agent_sdk_odr_tests)
 
-    # The standalone distribution must compile with no access to include/ or
-    # third_party/. It is built only when the generated header is present.
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/single_include/agent_sdk_standalone.hpp")
+    # The standalone and single-header distributions must compile when copied on
+    # their own, with no access to include/ or the repository root.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk_standalone.hpp")
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/standalone")
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/standalone/agent_sdk_standalone.hpp"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk_standalone.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/standalone/agent_sdk_standalone.hpp"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk_standalone.hpp"
+            COMMENT "Copying isolated root agent_sdk_standalone.hpp"
+        )
+        add_custom_target(agent_sdk_copy_standalone_header
+            DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/standalone/agent_sdk_standalone.hpp"
+        )
+
         add_executable(agent_sdk_standalone_tests
             tests/main.cpp
             tests/standalone/standalone_test.cpp
         )
+        add_dependencies(agent_sdk_standalone_tests agent_sdk_copy_standalone_header)
         target_include_directories(agent_sdk_standalone_tests PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/single_include
+            ${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/standalone
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
         )
@@ -139,8 +153,9 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
             tests/main.cpp
             tests/standalone/standalone_test.cpp
         )
+        add_dependencies(agent_sdk_standalone_http_only_tests agent_sdk_copy_standalone_header)
         target_include_directories(agent_sdk_standalone_http_only_tests PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/single_include
+            ${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/standalone
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
         )
@@ -151,14 +166,31 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
         endif()
         agent_sdk_apply_warnings(agent_sdk_standalone_http_only_tests)
         add_test(NAME agent_sdk_standalone_http_only_tests COMMAND agent_sdk_standalone_http_only_tests)
+    endif()
 
-        # Root agent_sdk.h with only the repo root on the include path.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk.h")
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/legacy")
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/legacy/agent_sdk.h"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk.h"
+                "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/legacy/agent_sdk.h"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk.h"
+            COMMENT "Copying isolated root agent_sdk.h"
+        )
+        add_custom_target(agent_sdk_copy_legacy_header
+            DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/legacy/agent_sdk.h"
+        )
+
+        # Root agent_sdk.h copied on its own with vendored deps and no modular include/.
         add_executable(agent_sdk_legacy_header_tests
             tests/main.cpp
             tests/standalone/legacy_header_test.cpp
         )
+        add_dependencies(agent_sdk_legacy_header_tests agent_sdk_copy_legacy_header)
         target_include_directories(agent_sdk_legacy_header_tests PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/legacy
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
         )
@@ -175,13 +207,27 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
         add_test(NAME agent_sdk_legacy_header_tests COMMAND agent_sdk_legacy_header_tests)
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/single_include/agent_sdk.hpp")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk.hpp")
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/single")
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/single/agent_sdk.hpp"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk.hpp"
+                "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/single/agent_sdk.hpp"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk.hpp"
+            COMMENT "Copying isolated root agent_sdk.hpp"
+        )
+        add_custom_target(agent_sdk_copy_single_header
+            DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/single/agent_sdk.hpp"
+        )
+
         add_executable(agent_sdk_single_header_tests
             tests/main.cpp
             tests/standalone/single_header_test.cpp
         )
+        add_dependencies(agent_sdk_single_header_tests agent_sdk_copy_single_header)
         target_include_directories(agent_sdk_single_header_tests PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/single_include
+            ${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/single
             ${CMAKE_CURRENT_SOURCE_DIR}/third_party
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/support
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
@@ -277,12 +323,14 @@ endif()
 if(AGENT_SDK_INSTALL)
     install(TARGETS agent_sdk EXPORT agent-sdk-cpp-targets)
     install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-    install(FILES agent_sdk.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(FILES
+        agent_sdk.h
+        agent_sdk.hpp
+        agent_sdk_standalone.hpp
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
     install(DIRECTORY third_party/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/agent_sdk/third_party
         FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
-    )
-    install(DIRECTORY single_include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        FILES_MATCHING PATTERN "*.hpp"
     )
     set(AGENT_SDK_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/agent-sdk-cpp")
 
