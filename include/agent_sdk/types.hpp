@@ -126,7 +126,8 @@ enum class StopReason
     LoopDetected,
     UsageLimitReached,
     Cancelled,
-    Error
+    Error,
+    Suspended
 };
 
 inline const char *to_string(StopReason reason)
@@ -149,6 +150,8 @@ inline const char *to_string(StopReason reason)
         return "cancelled";
     case StopReason::Error:
         return "error";
+    case StopReason::Suspended:
+        return "suspended";
     }
     return "unknown";
 }

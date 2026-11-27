@@ -52,19 +52,19 @@ Layering, from leaves to root:
 3. `logging.hpp`, `options.hpp`, `hooks.hpp`, `history.hpp`, `tool.hpp`,
    `transport.hpp` — configuration, lifecycle, tools, HTTP.
 4. `provider.hpp`, `providers/*`, `mcp/*`, `memory/*`, `realtime/*`,
-   `telemetry/*`, `eval/*` — build requests, decode streams, native MCP
+   `telemetry/*`, `eval/*`, `durable/*` — build requests, decode streams, native MCP
    JSON-RPC protocol/transports/client/server, embeddings, vector/file memory,
    context compaction, bidirectional realtime WebSocket sessions, OpenTelemetry
-   GenAI tracing/OTLP export, and evaluation suites/metrics.
-5. `agent.hpp` — the run loop, hooks, retries, limits, cancellation, MCP,
-   memory & telemetry wiring.
+   GenAI tracing/OTLP export, evaluation suites/metrics, and durable execution/checkpointing.
+5. `agent.hpp` — the run loop, durable checkpointing & HITL resume/fork, hooks,
+   retries, limits, cancellation, MCP, memory & telemetry wiring.
 6. `agent_sdk.hpp` — modular umbrella header, amalgamated into the root single headers.
 
 Rules:
 
 - A header may only include headers in its own or a lower layer. No cycles.
 - Optional module headers (`content.hpp`, `mcp/*`, `memory/*`, `realtime/*`,
-  `telemetry/*`, `eval/*`) must
+  `telemetry/*`, `eval/*`, `durable/*`) must
   `#include "agent_sdk/config.hpp"` and wrap their entire body (including system
   includes) in `#if AGENT_SDK_HAS_*` so `AGENT_SDK_CORE_ONLY` / `AGENT_SDK_NO_*`
   work identically in modular and amalgamated single-header distributions.

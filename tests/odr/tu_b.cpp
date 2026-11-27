@@ -38,11 +38,18 @@ int odr_translation_unit_b()
     agent_sdk::eval::EvalSuite suite("odr_b_suite");
     suite.add_metric(std::make_shared<agent_sdk::eval::ExactMatchMetric>());
 
+    auto ckpt_store = std::make_shared<agent_sdk::durable::InMemoryCheckpointStore>();
+    agent_sdk::durable::AgentCheckpoint ckpt;
+    ckpt.thread_id = "odr_b";
+    ckpt.step_label = "init";
+    const std::string ckpt_id = ckpt_store->save(ckpt);
+
     const bool extra_ok =
         bedrock.provider() == agent_sdk::LlmProvider::BEDROCK &&
         encoded_parts.size() == 1 && client->connect().ok && hits.empty() &&
         !rt_session.is_connected() && rt_turn.size() == 1 &&
-        exporter->spans().size() == 1 && suite.metrics().size() == 1;
+        exporter->spans().size() == 1 && suite.metrics().size() == 1 &&
+        !ckpt_id.empty();
     return static_cast<int>(history.size()) +
            (agent.provider() == agent_sdk::LlmProvider::OLLAMA ? 1 : 0) +
            (extra_ok ? 0 : 100);

@@ -547,7 +547,8 @@ private:
                 }
             }
 
-            if (!manager_->options().auto_extract || !result.ok())
+            if (!manager_->options().auto_extract || !result.ok() ||
+                result.stop_reason == StopReason::Suspended)
                 return;
 
             if (user_text.empty() && result.text.empty())

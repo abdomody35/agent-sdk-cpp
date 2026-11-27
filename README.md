@@ -57,10 +57,15 @@ if (!result.ok()) {
   (`telemetry/otel.hpp`) emitting GenAI semantic attributes and `traceparent`
   headers (`Agent::Builder::tracer`), plus `eval::EvalSuite` (`eval/eval.hpp`)
   with built-in accuracy/tool-trajectory/JSON/budget metrics and LLM judges.
+- **Durable Execution, Checkpointing & HITL Interrupts (`durable/`)**: persist
+  every step with `InMemoryCheckpointStore` or atomic `0600`
+  `JsonFileCheckpointStore`, pause/resume with `ToolApproval` (`approve`,
+  `edit`, `reject`), recover across process restarts, and branch alternate
+  timelines with `Agent::forkFromCheckpoint`.
 - **Compile-time feature toggles**: everything is included in the header by
   default, or opt out via `AGENT_SDK_CORE_ONLY` / `AGENT_SDK_NO_MULTIMODAL` /
   `AGENT_SDK_NO_MCP` / `AGENT_SDK_NO_MEMORY` / `AGENT_SDK_NO_REALTIME` /
-  `AGENT_SDK_NO_TELEMETRY` / `AGENT_SDK_NO_EVALS`.
+  `AGENT_SDK_NO_TELEMETRY` / `AGENT_SDK_NO_EVALS` / `AGENT_SDK_NO_DURABLE`.
 - **Terminal tools** end a turn after a successful side effect — no wasted
   follow-up request, no loop.
 - **Typed results and errors** (`AgentResult`, `Error`, `ErrorCode`,
@@ -403,7 +408,7 @@ if (!result.ok()) {
 ```
 
 `StopReason` distinguishes `Completed`, `TerminalTool`, `StopCondition`,
-`MaxIterations`, `LoopDetected`, `UsageLimitReached`, `Cancelled`, and `Error`.
+`MaxIterations`, `LoopDetected`, `UsageLimitReached`, `Cancelled`, `Error`, and `Suspended`.
 
 ## Compatibility and migration
 
@@ -454,10 +459,11 @@ disable optional modules at compile time:
 - `AGENT_SDK_NO_REALTIME` — disables `realtime::RealtimeSession`, OpenAI Realtime / Gemini Live codecs, and WebSocket transports
 - `AGENT_SDK_NO_TELEMETRY` — disables `telemetry::Tracer`, spans, and `OtlpHttpSpanExporter`
 - `AGENT_SDK_NO_EVALS` — disables `eval::EvalSuite`, built-in metrics, and LLM judges
+- `AGENT_SDK_NO_DURABLE` — disables `durable::CheckpointStore`, HITL interrupts, and `Agent::runDurable`/`resumeRun`/`forkFromCheckpoint`
 - `AGENT_SDK_CORE_ONLY` — disables all optional modules unless selectively
   re-enabled with `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
   `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`,
-  `AGENT_SDK_ENABLE_TELEMETRY`, or `AGENT_SDK_ENABLE_EVALS`
+  `AGENT_SDK_ENABLE_TELEMETRY`, `AGENT_SDK_ENABLE_EVALS`, or `AGENT_SDK_ENABLE_DURABLE`
 
 ## Memory, Embeddings & Context Compaction
 
@@ -529,6 +535,34 @@ auto report = suite.run(agent);
 
 Disable via `AGENT_SDK_NO_TELEMETRY` / `AGENT_SDK_NO_EVALS`.
 
+## Durable Execution & HITL Interrupts (`durable/`)
+
+```cpp
+auto store = std::make_shared<agent_sdk::durable::JsonFileCheckpointStore>("./checkpoints.json");
+agent_sdk::durable::DurableOptions durable_opts;
+durable_opts.store = store;
+durable_opts.interrupt_policy.interrupt_before_tools = {"wire_transfer"};
+durable_opts.checkpoint_after_every_tool = true;
+durable_opts.auto_restore_history = true;
+
+agent_sdk::Agent agent = agent_sdk::Agent::Builder()
+    .provider(agent_sdk::LlmProvider::OPENAI)
+    .model("gpt-4o")
+    .tools(tools)
+    .durable(durable_opts) // or .checkpointStore(store, hitl)
+    .build();
+
+auto paused = agent.runDurable("thread-42", "Send $50 to Alice");
+if (paused.suspended()) {
+    agent_sdk::durable::ResumeOptions resume;
+    resume.approvals = {
+        agent_sdk::durable::ToolApproval::approve(paused.pending_tools.front().id)};
+    auto finished = agent.resumeRun("thread-42", resume);
+}
+```
+
+Disable via `AGENT_SDK_NO_DURABLE` (or selective `AGENT_SDK_CORE_ONLY` + `AGENT_SDK_ENABLE_DURABLE`).
+
 Intentional hardening changes in 1.0:
 
 - Streaming requires a completion marker; truncated streams are errors.
@@ -576,6 +610,7 @@ include/agent_sdk/        modular public headers
   realtime/               bidirectional OpenAI Realtime & Gemini Live WebSocket sessions
   telemetry/              OpenTelemetry spans & OTLP/HTTP JSON exporter
   eval/                   evaluation suites, deterministic metrics & LLM judges
+  durable/                checkpointing, crash recovery, HITL & time-travel
   providers/              wire-format adapters
 third_party/              pinned nlohmann/json and cpp-httplib
 tests/                    unit, contract, adversarial, ODR, standalone

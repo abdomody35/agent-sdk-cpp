@@ -9,13 +9,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Durable execution, state checkpointing, HITL interrupts, and time-travel
+  (`include/agent_sdk/durable/`, `StopReason::Suspended`): versioned
+  `AgentCheckpoint` snapshots, `InMemoryCheckpointStore`, atomic POSIX
+  `0600` `O_EXCL` + `fsync` `JsonFileCheckpointStore`, `InterruptPolicy`,
+  `ToolApproval` (`approve`, `edit`, `reject`), `DurableOptions`,
+  `Agent::Builder::checkpointStore` / `durable`, `Agent::setDurableOptions`,
+  `Agent::runDurable` / `runDurableStream`, `resumeRun`,
+  `resumeFromCheckpoint`, `forkFromCheckpoint`, `getCheckpoints`,
+  `getCheckpointLineage`, and `examples/durable_agent.cpp`.
 - Compile-time feature toggles in `include/agent_sdk/config.hpp`
   (`AGENT_SDK_CORE_ONLY`, `AGENT_SDK_NO_MULTIMODAL`, `AGENT_SDK_NO_MCP`,
   `AGENT_SDK_NO_MEMORY`, `AGENT_SDK_NO_REALTIME`, `AGENT_SDK_NO_TELEMETRY`,
-  `AGENT_SDK_NO_EVALS`, `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
-  `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`,
-  `AGENT_SDK_ENABLE_TELEMETRY`, `AGENT_SDK_ENABLE_EVALS`) honored across both
-  modular headers and amalgamated root single headers.
+  `AGENT_SDK_NO_EVALS`, `AGENT_SDK_NO_DURABLE`, `AGENT_SDK_ENABLE_MULTIMODAL`,
+  `AGENT_SDK_ENABLE_MCP`, `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`,
+  `AGENT_SDK_ENABLE_TELEMETRY`, `AGENT_SDK_ENABLE_EVALS`,
+  `AGENT_SDK_ENABLE_DURABLE`) honored across both modular headers and
+  amalgamated root single headers.
 - Built-in OpenTelemetry GenAI tracing & evaluation suite (`include/agent_sdk/telemetry/otel.hpp`,
   `include/agent_sdk/eval/eval.hpp`): RAII spans with 128-bit/64-bit IDs,
   W3C `traceparent` header propagation, privacy-by-default attribute redaction/bounds,

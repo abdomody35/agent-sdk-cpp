@@ -12,8 +12,8 @@
 #error "CORE_ONLY + ENABLE_MULTIMODAL must keep AGENT_SDK_HAS_MCP disabled"
 #endif
 
-#if AGENT_SDK_HAS_MEMORY != 0 || AGENT_SDK_HAS_REALTIME != 0 || AGENT_SDK_HAS_TELEMETRY != 0 || AGENT_SDK_HAS_EVALS != 0
-#error "CORE_ONLY + ENABLE_MULTIMODAL must keep memory, realtime, telemetry, and evals disabled"
+#if AGENT_SDK_HAS_MEMORY != 0 || AGENT_SDK_HAS_REALTIME != 0 || AGENT_SDK_HAS_TELEMETRY != 0 || AGENT_SDK_HAS_EVALS != 0 || AGENT_SDK_HAS_DURABLE != 0
+#error "CORE_ONLY + ENABLE_MULTIMODAL must keep memory, realtime, telemetry, evals, and durable disabled"
 #endif
 
 TEST_SUITE("selective core_only toggles")

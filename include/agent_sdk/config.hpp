@@ -73,3 +73,13 @@
 #define AGENT_SDK_HAS_EVALS 1
 #endif
 #endif
+
+#ifndef AGENT_SDK_HAS_DURABLE
+#if defined(AGENT_SDK_NO_DURABLE)
+#define AGENT_SDK_HAS_DURABLE 0
+#elif defined(AGENT_SDK_CORE_ONLY) && !defined(AGENT_SDK_ENABLE_DURABLE)
+#define AGENT_SDK_HAS_DURABLE 0
+#else
+#define AGENT_SDK_HAS_DURABLE 1
+#endif
+#endif

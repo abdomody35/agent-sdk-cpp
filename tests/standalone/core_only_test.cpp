@@ -30,6 +30,10 @@
 #error "AGENT_SDK_CORE_ONLY must disable AGENT_SDK_HAS_EVALS"
 #endif
 
+#if AGENT_SDK_HAS_DURABLE != 0
+#error "AGENT_SDK_CORE_ONLY must disable AGENT_SDK_HAS_DURABLE"
+#endif
+
 using namespace agent_sdk;
 using namespace agent_sdk_test;
 

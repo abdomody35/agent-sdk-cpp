@@ -13,12 +13,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -31,6 +33,7 @@
 #include "agent_sdk/content.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/detail/redaction.hpp"
+#include "agent_sdk/durable/durable.hpp"
 #include "agent_sdk/error.hpp"
 #include "agent_sdk/history.hpp"
 #include "agent_sdk/hooks.hpp"
@@ -458,6 +461,59 @@ public:
     memory::CompactionStats compactHistory(const std::string &user_id);
 #endif
 
+#if AGENT_SDK_HAS_DURABLE
+    /// Configure checkpoint persistence and human-in-the-loop interrupt policy.
+    void setCheckpointStore(std::shared_ptr<durable::CheckpointStore> store,
+                            durable::InterruptPolicy interrupt_policy = {});
+
+    /// Configure full durability options (`store`, `interrupt_policy`, checkpointing flags).
+    void setDurableOptions(durable::DurableOptions options);
+
+    /// Return the configured `DurableOptions`.
+    durable::DurableOptions durableOptions() const;
+
+    /// Return the configured `CheckpointStore`, or nullptr if durability is disabled.
+    std::shared_ptr<durable::CheckpointStore> checkpointStore() const;
+
+    /// Run a checkpointed turn under `thread_id`, supporting crash recovery and HITL pauses.
+    durable::DurableResult runDurable(const std::string &thread_id,
+                                      const std::string &message,
+                                      RunOptions run_options = {},
+                                      const std::string &user_id = {});
+
+    /// Streaming variant of `runDurable`.
+    durable::DurableResult runDurableStream(const std::string &thread_id,
+                                            const std::string &message,
+                                            StreamCallback callback,
+                                            RunOptions run_options = {},
+                                            const std::string &user_id = {});
+
+    /// Resume the latest checkpoint saved for `thread_id`.
+    durable::DurableResult resumeRun(const std::string &thread_id,
+                                     durable::ResumeOptions resume_options = {},
+                                     StreamCallback callback = nullptr);
+
+    /// Resume execution directly from an explicit `checkpoint_id`.
+    durable::DurableResult resumeFromCheckpoint(const std::string &checkpoint_id,
+                                                durable::ResumeOptions resume_options = {},
+                                                StreamCallback callback = nullptr);
+
+    /// Time-travel branch from `checkpoint_id` into `new_thread_id`.
+    durable::DurableResult forkFromCheckpoint(
+        const std::string &checkpoint_id,
+        const std::string &new_thread_id,
+        const std::optional<std::string> &new_user_message = std::nullopt,
+        durable::ResumeOptions resume_options = {},
+        StreamCallback callback = nullptr);
+
+    /// List all checkpoints stored for `thread_id` in chronological order.
+    std::vector<durable::AgentCheckpoint> getCheckpoints(const std::string &thread_id) const;
+
+    /// Return root-to-target lineage ending at `checkpoint_id`.
+    std::vector<durable::AgentCheckpoint> getCheckpointLineage(
+        const std::string &checkpoint_id) const;
+#endif
+
     void addHook(std::shared_ptr<AgentHook> hook);
 
     /// Process-wide log sink. Equivalent to `agent_sdk::set_logger`.
@@ -586,6 +642,29 @@ public:
     }
 #endif
 
+#if AGENT_SDK_HAS_DURABLE
+    Builder &checkpointStore(std::shared_ptr<durable::CheckpointStore> store,
+                             durable::InterruptPolicy interrupt_policy = {})
+    {
+        if (!store)
+            throw std::invalid_argument("checkpointStore must not be null");
+        durable::DurableOptions opts;
+        if (durable_options_.has_value())
+            opts = *durable_options_;
+        opts.store = std::move(store);
+        opts.interrupt_policy = std::move(interrupt_policy);
+        durable_options_ = std::move(opts);
+        return *this;
+    }
+
+    Builder &durable(durable::DurableOptions options)
+    {
+        options.validate();
+        durable_options_ = std::move(options);
+        return *this;
+    }
+#endif
+
     Agent build()
     {
         std::vector<std::shared_ptr<Tool>> all_tools = std::move(tools_);
@@ -637,6 +716,10 @@ public:
         if (memory_manager_)
             built.addHook(memory_manager_->make_hook());
 #endif
+#if AGENT_SDK_HAS_DURABLE
+        if (durable_options_.has_value())
+            built.setDurableOptions(std::move(*durable_options_));
+#endif
         return built;
     }
 
@@ -657,6 +740,9 @@ private:
 #if AGENT_SDK_HAS_TELEMETRY
     std::shared_ptr<telemetry::Tracer> tracer_;
     std::string tracer_system_;
+#endif
+#if AGENT_SDK_HAS_DURABLE
+    std::optional<durable::DurableOptions> durable_options_;
 #endif
     LlmProvider provider_ = LlmProvider::OLLAMA;
     std::string model_;
@@ -1100,193 +1186,27 @@ public:
                         break;
                     }
 
-                    ToolInvocation invocation;
-                    invocation.id = call.id;
-                    invocation.name = call.name;
-
                     nlohmann::json arguments;
                     std::string parse_error;
                     if (!detail::parse_json_object(call.arguments, arguments, parse_error))
                     {
-                        const std::string safe_parse_error = detail::sanitize_error_text(parse_error);
-                        Error error;
-                        error.code = ErrorCode::InvalidToolArguments;
-                        error.message = "Invalid tool arguments for '" + call.name + "'";
-                        error.detail = safe_parse_error;
-                        error.tool_signature = call.name;
-                        emit_error(error);
-
-                        const nlohmann::json result_json = {
-                            {"ok", false},
-                            {"error", detail::sanitize_error_text("invalid arguments: " + safe_parse_error)}};
-                        history().push_back(detail::tool_result_message(call.id, result_json));
-
-                        invocation.arguments = nlohmann::json::object();
-                        invocation.result = result_json;
-                        invocation.success = false;
-                        result.tool_calls.push_back(std::move(invocation));
-                        ++executed_tool_calls;
+                        record_invalid_tool_args(
+                            user_id, call, parse_error, result, executed_tool_calls,
+                            emit_error, []() {});
                         continue;
                     }
 
-                    invocation.arguments = arguments;
-
-                    std::string block_message;
-                    const auto before_tool_hooks = hooks_;
-                    for (const auto &hook : before_tool_hooks)
-                    {
-                        ToolDecision decision = hook->before_tool(user_id, call, arguments);
-                        if (!decision.allow)
-                        {
-                            block_message = decision.block_message.empty()
-                                                ? "Tool call blocked by hook"
-                                                : decision.block_message;
-                            break;
-                        }
-                        if (decision.arguments)
-                            arguments = *decision.arguments;
-                        if (!arguments.is_object())
-                            break;
-                    }
-
-                    if (!block_message.empty())
-                    {
-                        const std::string safe_block = detail::sanitize_error_text(block_message);
-                        Error error;
-                        error.code = ErrorCode::ToolExecutionError;
-                        error.message = "Tool call blocked: " + call.name;
-                        error.detail = safe_block;
-                        error.tool_signature = call.name;
-                        emit_error(error);
-
-                        const nlohmann::json result_json = {
-                            {"ok", false},
-                            {"error", safe_block}};
-                        history().push_back(detail::tool_result_message(call.id, result_json));
-
-                        invocation.arguments = arguments.is_object()
-                                                   ? arguments
-                                                   : nlohmann::json::object();
-                        invocation.result = result_json;
-                        invocation.success = false;
-                        result.tool_calls.push_back(std::move(invocation));
-                        ++executed_tool_calls;
-                        continue;
-                    }
-
-                    if (!arguments.is_object())
-                    {
-                        Error error;
-                        error.code = ErrorCode::InvalidToolArguments;
-                        error.message = "Invalid tool arguments for '" + call.name + "'";
-                        error.detail = "before_tool hook modified arguments to non-object " +
-                                       std::string(arguments.type_name());
-                        error.tool_signature = call.name;
-                        emit_error(error);
-
-                        const nlohmann::json result_json = {
-                            {"ok", false},
-                            {"error", error.detail}};
-                        history().push_back(detail::tool_result_message(call.id, result_json));
-
-                        invocation.arguments = nlohmann::json::object();
-                        invocation.result = result_json;
-                        invocation.success = false;
-                        result.tool_calls.push_back(std::move(invocation));
-                        ++executed_tool_calls;
-                        continue;
-                    }
-
-                    invocation.arguments = arguments;
-
-                    emit(StreamChunk::TOOL_CALL,
-                         {{"tool_name", call.name},
-                          {"arguments", arguments},
-                          {"tool_call_id", call.id}});
-
-                    const auto started = std::chrono::steady_clock::now();
-                    nlohmann::json tool_result;
-                    bool success = true;
-                    std::shared_ptr<Tool> tool = tools_.find(call.name);
-
-                    if (!tool)
-                    {
-                        success = false;
-                        tool_result = {
-                            {"ok", false},
-                            {"error", detail::sanitize_error_text("unknown tool: " + call.name)}};
-
-                        Error error;
-                        error.code = ErrorCode::UnknownTool;
-                        error.message = "Unknown tool: " + call.name;
-                        error.tool_signature = call.name;
-                        emit_error(error);
-                    }
-                    else
-                    {
-                        try
-                        {
-                            tool_result = tool->execute(arguments);
-                        }
-                        catch (const std::exception &e)
-                        {
-                            success = false;
-                            const std::string safe_error = detail::sanitize_error_text(e.what());
-                            tool_result = {{"ok", false}, {"error", safe_error}};
-
-                            Error error;
-                            error.code = ErrorCode::ToolExecutionError;
-                            error.message = "Tool '" + call.name + "' failed";
-                            error.detail = safe_error;
-                            error.tool_signature = call.name;
-                            emit_error(error);
-                        }
-                        catch (...)
-                        {
-                            success = false;
-                            tool_result = {
-                                {"ok", false},
-                                {"error", "tool threw an unknown exception"}};
-
-                            Error error;
-                            error.code = ErrorCode::ToolExecutionError;
-                            error.message = "Tool '" + call.name + "' failed";
-                            error.detail = "unknown exception";
-                            error.tool_signature = call.name;
-                            emit_error(error);
-                        }
-                    }
-
-                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - started);
-
-                    invocation.duration_ms = elapsed.count();
-                    invocation.result = tool_result;
-                    invocation.success = success;
-
-                    bool terminal = false;
-                    if (success && tool)
-                        terminal = tool->isTerminalResult(tool_result);
-                    invocation.terminal = terminal;
-
-                    emit(StreamChunk::TOOL_RESULT,
-                         {{"tool_name", call.name},
-                          {"result", tool_result},
-                          {"tool_call_id", call.id},
-                          {"success", success},
-                          {"terminal", terminal}});
-
-                    history().push_back(detail::tool_result_message(call.id, tool_result));
-
-                    const auto after_tool_hooks = hooks_;
-                    for (const auto &hook : after_tool_hooks)
-                        hook->after_tool(user_id, invocation);
-
-                    result.tool_calls.push_back(std::move(invocation));
-                    ++executed_tool_calls;
-
-                    if (terminal)
-                        terminal_success = true;
+                    run_single_tool_call(
+                        user_id,
+                        user_id,
+                        call,
+                        std::move(arguments),
+                        result,
+                        terminal_success,
+                        executed_tool_calls,
+                        emit,
+                        emit_error,
+                        []() {});
                 }
 
                 if (abort)
@@ -1555,7 +1475,1374 @@ public:
     const std::string &model() const { return model_; }
     const AgentOptions &options() const { return options_; }
 
+#if AGENT_SDK_HAS_DURABLE
+    struct DurableDispatch
+    {
+        enum class Mode
+        {
+            Start = 0,
+            ResumeThread,
+            ResumeCheckpoint,
+            ForkCheckpoint
+        };
+
+        Mode mode = Mode::Start;
+        std::string thread_id;
+        std::string user_id;
+        std::string message;
+        std::string checkpoint_id;
+        std::string new_thread_id;
+        std::optional<std::string> fork_message;
+        durable::ResumeOptions resume_options;
+        RunOptions run_options;
+    };
+
+    void set_checkpoint_store(std::shared_ptr<durable::CheckpointStore> store,
+                              durable::InterruptPolicy interrupt_policy)
+    {
+        if (!store)
+            throw std::invalid_argument("checkpointStore must not be null");
+        durable::DurableOptions opts;
+        opts.store = std::move(store);
+        opts.interrupt_policy = std::move(interrupt_policy);
+        set_durable_options(std::move(opts));
+    }
+
+    void set_durable_options(durable::DurableOptions options)
+    {
+        options.validate();
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        durable_options_ = std::move(options);
+    }
+
+    durable::DurableOptions durable_options() const
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return durable_options_;
+    }
+
+    std::shared_ptr<durable::CheckpointStore> checkpoint_store() const
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return durable_options_.store;
+    }
+
+    std::vector<durable::AgentCheckpoint> get_checkpoints(const std::string &thread_id) const
+    {
+        std::shared_ptr<durable::CheckpointStore> store;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex_);
+            store = durable_options_.store;
+        }
+        if (!store)
+            throw std::invalid_argument("checkpointStore is not configured on Agent");
+        return store->list_checkpoints(thread_id);
+    }
+
+    std::vector<durable::AgentCheckpoint> get_checkpoint_lineage(
+        const std::string &checkpoint_id) const
+    {
+        std::shared_ptr<durable::CheckpointStore> store;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex_);
+            store = durable_options_.store;
+        }
+        if (!store)
+            throw std::invalid_argument("checkpointStore is not configured on Agent");
+        return store->get_lineage(checkpoint_id);
+    }
+
+    durable::DurableResult execute_durable(const DurableDispatch &spec,
+                                           const StreamCallback *callback)
+    {
+        std::lock_guard<std::recursive_mutex> run_lock(mutex_);
+
+        const RunOptions &run_options =
+            spec.mode == DurableDispatch::Mode::Start ? spec.run_options
+                                                      : spec.resume_options.run_options;
+
+        durable::DurableResult out;
+        out.thread_id =
+            (spec.mode == DurableDispatch::Mode::ForkCheckpoint) ? spec.new_thread_id
+                                                                 : spec.thread_id;
+        AgentResult &result = out.result;
+        bool done_emitted = false;
+
+        auto emit = [&](StreamChunk::Type type, nlohmann::json data)
+        {
+            if (callback && *callback)
+                (*callback)(StreamChunk{type, std::move(data)});
+        };
+
+        auto emit_done = [&]()
+        {
+            if (!done_emitted)
+            {
+                done_emitted = true;
+                emit(StreamChunk::DONE, nlohmann::json::object());
+            }
+        };
+
+        auto emit_error = [&](const Error &error)
+        {
+            emit(StreamChunk::ERROR, detail::error_to_json(detail::sanitize_error(error)));
+        };
+
+        auto fail = [&](const Error &error)
+        {
+            Error sanitized = detail::sanitize_error(error);
+            result.stop_reason = detail::stop_reason_for(sanitized.code);
+            result.error = sanitized;
+            out.status = durable::RunStatus::Failed;
+            emit_error(sanitized);
+        };
+
+        const durable::DurableOptions durable_opts = durable_options_;
+        const std::shared_ptr<durable::CheckpointStore> &store = durable_opts.store;
+        const durable::InterruptPolicy &policy = durable_opts.interrupt_policy;
+
+        if (!store)
+        {
+            Error error;
+            error.code = ErrorCode::InvalidConfig;
+            error.message = "Invalid durable configuration";
+            error.detail = "checkpointStore is not configured on Agent";
+            fail(error);
+            emit_done();
+            return out;
+        }
+
+        auto fail_invalid = [&](const std::string &detail_msg) -> durable::DurableResult
+        {
+            Error error;
+            error.code = ErrorCode::InvalidConfig;
+            error.message = "Invalid durable execution arguments";
+            error.detail = detail_msg;
+            fail(error);
+            emit_done();
+            return out;
+        };
+
+        switch (spec.mode)
+        {
+        case DurableDispatch::Mode::Start:
+        case DurableDispatch::Mode::ResumeThread:
+            if (detail::trim_copy(spec.thread_id).empty())
+                return fail_invalid("durable thread_id must not be empty");
+            break;
+        case DurableDispatch::Mode::ResumeCheckpoint:
+            if (detail::trim_copy(spec.checkpoint_id).empty())
+                return fail_invalid("durable checkpoint_id must not be empty");
+            break;
+        case DurableDispatch::Mode::ForkCheckpoint:
+            if (detail::trim_copy(spec.checkpoint_id).empty())
+                return fail_invalid("durable checkpoint_id must not be empty");
+            if (detail::trim_copy(spec.new_thread_id).empty())
+                return fail_invalid("durable new_thread_id must not be empty");
+            break;
+        }
+
+        if (executing_)
+        {
+            Error error;
+            error.code = ErrorCode::InvalidConfig;
+            error.message = "Re-entrant Agent run is not allowed";
+            error.detail = "Agent durable execution cannot be called inside an active hook or callback";
+            fail(error);
+            emit_done();
+            return out;
+        }
+
+        struct ExecutingGuard
+        {
+            bool &flag;
+            explicit ExecutingGuard(bool &active) : flag(active) { flag = true; }
+            ~ExecutingGuard() { flag = false; }
+        } executing_guard{executing_};
+
+        detail::register_header_secrets(run_options.extra_headers);
+
+        if (run_options.max_iterations != -1 && run_options.max_iterations < 1)
+        {
+            Error error;
+            error.code = ErrorCode::InvalidConfig;
+            error.message = "Invalid run configuration";
+            error.detail = "max_iterations must be -1 or at least 1";
+            fail(error);
+            emit_done();
+            return out;
+        }
+
+        if (run_options.read_timeout &&
+            (run_options.read_timeout->count() <= 0 ||
+             run_options.read_timeout->count() > detail::kMaxTimeoutMs))
+        {
+            Error error;
+            error.code = ErrorCode::InvalidConfig;
+            error.message = "Invalid run configuration";
+            error.detail = run_options.read_timeout->count() <= 0
+                               ? "read_timeout must be positive"
+                               : "read_timeout exceeds maximum supported duration";
+            fail(error);
+            emit_done();
+            return out;
+        }
+
+        if (spec.mode != DurableDispatch::Mode::Start && spec.resume_options.override_history)
+        {
+            const nlohmann::json &ov = *spec.resume_options.override_history;
+            bool valid_hist = ov.is_array();
+            if (valid_hist)
+            {
+                for (const auto &entry : ov)
+                {
+                    if (!entry.is_object())
+                    {
+                        valid_hist = false;
+                        break;
+                    }
+                }
+            }
+            if (!valid_hist)
+            {
+                Error error;
+                error.code = ErrorCode::InvalidConfig;
+                error.message = "Invalid resume override_history";
+                error.detail = "override_history must be a JSON array of message objects";
+                fail(error);
+                emit_done();
+                return out;
+            }
+        }
+
+        std::string effective_thread_id;
+        std::string effective_user_id;
+
+        struct HistoryCleanupGuard
+        {
+            std::map<std::string, std::vector<nlohmann::json>> &histories;
+            const std::string &thread_id;
+            bool done = false;
+
+            void run()
+            {
+                if (done)
+                    return;
+                done = true;
+                if (thread_id.empty())
+                    return;
+                const auto it = histories.find(thread_id);
+                if (it != histories.end())
+                    detail::drop_incomplete_tool_turn(it->second);
+            }
+
+            ~HistoryCleanupGuard()
+            {
+                try
+                {
+                    run();
+                }
+                catch (...)
+                {
+                }
+            }
+        } history_cleanup{histories_, effective_thread_id};
+
+        auto history = [&]() -> std::vector<nlohmann::json> &
+        {
+            return histories_[effective_thread_id];
+        };
+
+        std::string prev_ckpt_id;
+        int iteration = 0;
+        int executed_tool_calls = 0;
+        std::string last_signature;
+        int repeated_signature_count = 0;
+        bool terminal_success = false;
+        Usage aggregate_usage{};
+        bool have_usage = false;
+        nlohmann::json run_metadata = nlohmann::json::object();
+        std::deque<durable::PendingToolCall> pending_batch;
+        std::vector<bool> used_approvals;
+        bool saved_terminal_state = false;
+        bool checkpointing_active = false;
+
+        auto save_ckpt = [&](const std::string &step_label, durable::RunStatus st)
+        {
+            durable::AgentCheckpoint ck;
+            ck.parent_checkpoint_id = prev_ckpt_id;
+            ck.thread_id = effective_thread_id;
+            ck.user_id = effective_user_id;
+            ck.step_label = step_label;
+            ck.status = st;
+            ck.iteration = iteration;
+            ck.executed_tool_calls = executed_tool_calls;
+            ck.last_signature = last_signature;
+            ck.repeated_signature_count = repeated_signature_count;
+            ck.pending_terminal_stop = terminal_success;
+            ck.messages = history();
+            if (st == durable::RunStatus::Failed && pending_batch.empty())
+                detail::drop_incomplete_tool_turn(ck.messages);
+            ck.pending_tools.assign(pending_batch.begin(), pending_batch.end());
+            ck.completed_tool_calls = result.tool_calls;
+            ck.accumulated_text = result.text;
+            ck.accumulated_thinking = result.thinking;
+            ck.finish_reason = result.finish_reason;
+            if (have_usage)
+                ck.usage = aggregate_usage;
+            ck.stop_reason = result.stop_reason;
+            ck.error = result.error;
+            ck.metadata = run_metadata;
+
+            const std::string saved_id = store->save(std::move(ck));
+            out.parent_checkpoint_id = prev_ckpt_id;
+            out.checkpoint_id = saved_id;
+            out.status = st;
+            out.pending_tools.assign(pending_batch.begin(), pending_batch.end());
+            prev_ckpt_id = saved_id;
+        };
+
+        std::vector<std::shared_ptr<AgentHook>> entered_before_agent_hooks;
+        bool all_before_agent_completed = false;
+
+        try
+        {
+            durable::AgentCheckpoint work;
+            bool is_new_start = false;
+            bool save_fork_clone_only = false;
+
+            if (spec.mode == DurableDispatch::Mode::Start)
+            {
+                const std::optional<durable::AgentCheckpoint> latest =
+                    store->load_latest(spec.thread_id);
+                if (latest &&
+                    (latest->status == durable::RunStatus::Running ||
+                     latest->status == durable::RunStatus::Suspended))
+                {
+                    Error error;
+                    error.code = ErrorCode::InvalidConfig;
+                    error.message = "Thread '" + spec.thread_id + "' has an active " +
+                                    std::string(durable::to_string(latest->status)) + " checkpoint";
+                    error.detail = "Call resumeRun or forkFromCheckpoint instead of starting a new run";
+                    out.thread_id = spec.thread_id;
+                    out.checkpoint_id = latest->checkpoint_id;
+                    out.parent_checkpoint_id = latest->parent_checkpoint_id;
+                    fail(error);
+                    emit_done();
+                    return out;
+                }
+
+                work.thread_id = spec.thread_id;
+                work.user_id = spec.user_id.empty() ? spec.thread_id : spec.user_id;
+                if (latest)
+                {
+                    prev_ckpt_id = latest->checkpoint_id;
+                    work.parent_checkpoint_id = latest->checkpoint_id;
+                    if (durable_opts.auto_restore_history)
+                    {
+                        if (latest->status == durable::RunStatus::Completed)
+                        {
+                            work.messages = latest->messages;
+                        }
+                        else
+                        {
+                            bool restored = false;
+                            const auto lineage = store->get_lineage(latest->checkpoint_id);
+                            for (auto rit = lineage.rbegin(); rit != lineage.rend(); ++rit)
+                            {
+                                if (rit->status == durable::RunStatus::Completed)
+                                {
+                                    work.messages = rit->messages;
+                                    restored = true;
+                                    break;
+                                }
+                            }
+                            if (!restored)
+                            {
+                                work.messages = latest->messages;
+                                detail::drop_incomplete_tool_turn(work.messages);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const auto hist_it = histories_.find(spec.thread_id);
+                        if (hist_it != histories_.end() && !hist_it->second.empty())
+                            work.messages = hist_it->second;
+                    }
+                }
+                else
+                {
+                    const auto hist_it = histories_.find(spec.thread_id);
+                    if (hist_it != histories_.end() && !hist_it->second.empty())
+                        work.messages = hist_it->second;
+                }
+
+                if (work.messages.empty() && !system_prompt_.empty())
+                    work.messages.push_back({{"role", "system"}, {"content", system_prompt_}});
+                work.messages.push_back({{"role", "user"}, {"content", spec.message}});
+                is_new_start = true;
+            }
+            else
+            {
+                const std::optional<durable::AgentCheckpoint> loaded =
+                    (spec.mode == DurableDispatch::Mode::ResumeThread)
+                        ? store->load_latest(spec.thread_id)
+                        : store->load(spec.checkpoint_id);
+                if (!loaded)
+                {
+                    Error error;
+                    error.code = ErrorCode::InvalidConfig;
+                    error.message = (spec.mode == DurableDispatch::Mode::ResumeThread)
+                                        ? ("No checkpoint found for thread '" + spec.thread_id + "'")
+                                        : ("Checkpoint not found: '" + spec.checkpoint_id + "'");
+                    out.thread_id =
+                        spec.mode == DurableDispatch::Mode::ForkCheckpoint ? spec.new_thread_id
+                                                                           : spec.thread_id;
+                    fail(error);
+                    emit_done();
+                    return out;
+                }
+
+                if (spec.mode == DurableDispatch::Mode::ForkCheckpoint &&
+                    store->load_latest(spec.new_thread_id).has_value())
+                {
+                    Error error;
+                    error.code = ErrorCode::InvalidConfig;
+                    error.message = "Target fork thread '" + spec.new_thread_id + "' already exists";
+                    error.detail = "Choose an unused new_thread_id when forking a checkpoint";
+                    out.thread_id = spec.new_thread_id;
+                    out.checkpoint_id = loaded->checkpoint_id;
+                    out.parent_checkpoint_id = loaded->parent_checkpoint_id;
+                    fail(error);
+                    emit_done();
+                    return out;
+                }
+
+                work = *loaded;
+                prev_ckpt_id = loaded->checkpoint_id;
+                work.parent_checkpoint_id = loaded->checkpoint_id;
+                if (spec.mode == DurableDispatch::Mode::ForkCheckpoint)
+                {
+                    work.thread_id = spec.new_thread_id;
+                    if (loaded->user_id.empty() || loaded->user_id == loaded->thread_id)
+                        work.user_id = spec.new_thread_id;
+                }
+                else if (work.user_id.empty())
+                {
+                    work.user_id = work.thread_id;
+                }
+
+                const std::optional<std::string> extra_msg =
+                    (spec.mode == DurableDispatch::Mode::ForkCheckpoint && spec.fork_message)
+                        ? spec.fork_message
+                        : spec.resume_options.inject_user_message;
+
+                if (spec.resume_options.override_history || extra_msg)
+                {
+                    if (spec.resume_options.override_history)
+                    {
+                        work.messages.clear();
+                        for (const auto &entry : *spec.resume_options.override_history)
+                            work.messages.push_back(entry);
+                    }
+                    else
+                    {
+                        detail::drop_incomplete_tool_turn(work.messages);
+                    }
+
+                    work.pending_tools.clear();
+                    work.completed_tool_calls.clear();
+                    work.accumulated_text.clear();
+                    work.accumulated_thinking.clear();
+                    work.finish_reason.clear();
+                    work.usage.reset();
+                    work.error.reset();
+                    work.iteration = 0;
+                    work.executed_tool_calls = 0;
+                    work.last_signature.clear();
+                    work.repeated_signature_count = 0;
+                    work.pending_terminal_stop = false;
+                    work.stop_reason = StopReason::Completed;
+                    work.status = durable::RunStatus::Running;
+
+                    if (work.messages.empty() && !system_prompt_.empty())
+                        work.messages.push_back({{"role", "system"}, {"content", system_prompt_}});
+                    if (extra_msg)
+                        work.messages.push_back({{"role", "user"}, {"content", *extra_msg}});
+                }
+                else if (work.status == durable::RunStatus::Completed)
+                {
+                    if (spec.mode != DurableDispatch::Mode::ForkCheckpoint)
+                    {
+                        histories_[work.thread_id] = work.messages;
+                        out.result = work.to_agent_result();
+                        out.thread_id = work.thread_id;
+                        out.checkpoint_id = loaded->checkpoint_id;
+                        out.parent_checkpoint_id = loaded->parent_checkpoint_id;
+                        out.status = durable::RunStatus::Completed;
+                        emit_done();
+                        return out;
+                    }
+                    save_fork_clone_only = true;
+                }
+                else
+                {
+                    if (!spec.resume_options.approvals.empty())
+                    {
+                        std::set<std::string> pending_ids;
+                        for (const auto &pt : work.pending_tools)
+                            pending_ids.insert(pt.id);
+                        std::set<std::string> seen_approval_ids;
+                        for (const auto &app : spec.resume_options.approvals)
+                        {
+                            if (app.tool_call_id.empty())
+                            {
+                                if (spec.resume_options.approvals.size() != 1 ||
+                                    work.pending_tools.size() != 1)
+                                {
+                                    Error error;
+                                    error.code = ErrorCode::InvalidConfig;
+                                    error.message = "Wildcard ToolApproval requires exactly one pending tool call";
+                                    error.detail = "Specify explicit tool_call_id values for multi-tool batches";
+                                    out.thread_id = work.thread_id;
+                                    out.checkpoint_id = loaded->checkpoint_id;
+                                    out.parent_checkpoint_id = loaded->parent_checkpoint_id;
+                                    out.pending_tools = work.pending_tools;
+                                    fail(error);
+                                    emit_done();
+                                    return out;
+                                }
+                                continue;
+                            }
+                            if (pending_ids.find(app.tool_call_id) == pending_ids.end())
+                            {
+                                Error error;
+                                error.code = ErrorCode::InvalidConfig;
+                                error.message = "ToolApproval references unknown tool_call_id '" +
+                                                app.tool_call_id + "'";
+                                error.detail = "Verify pending_tools IDs on the suspended checkpoint";
+                                out.thread_id = work.thread_id;
+                                out.checkpoint_id = loaded->checkpoint_id;
+                                out.parent_checkpoint_id = loaded->parent_checkpoint_id;
+                                out.pending_tools = work.pending_tools;
+                                fail(error);
+                                emit_done();
+                                return out;
+                            }
+                            if (!seen_approval_ids.insert(app.tool_call_id).second)
+                            {
+                                Error error;
+                                error.code = ErrorCode::InvalidConfig;
+                                error.message = "Duplicate ToolApproval for tool_call_id '" +
+                                                app.tool_call_id + "'";
+                                error.detail = "Provide at most one approval decision per tool_call_id";
+                                out.thread_id = work.thread_id;
+                                out.checkpoint_id = loaded->checkpoint_id;
+                                out.parent_checkpoint_id = loaded->parent_checkpoint_id;
+                                out.pending_tools = work.pending_tools;
+                                fail(error);
+                                emit_done();
+                                return out;
+                            }
+                        }
+                    }
+
+                    if (work.status == durable::RunStatus::Suspended && !work.pending_tools.empty())
+                    {
+                        const durable::PendingToolCall &front = work.pending_tools.front();
+                        bool has_matching_approval = false;
+                        for (const auto &app : spec.resume_options.approvals)
+                        {
+                            if (app.tool_call_id == front.id ||
+                                (app.tool_call_id.empty() &&
+                                 spec.resume_options.approvals.size() == 1 &&
+                                 work.pending_tools.size() == 1))
+                            {
+                                has_matching_approval = true;
+                                break;
+                            }
+                        }
+                        if (!has_matching_approval)
+                        {
+                            Error error;
+                            error.code = ErrorCode::InvalidConfig;
+                            error.message = "Suspended checkpoint requires explicit ToolApproval for pending tool '" +
+                                            front.name + "'";
+                            error.detail = "pending_tool_call_id=" + front.id;
+                            out.thread_id = work.thread_id;
+                            out.checkpoint_id = loaded->checkpoint_id;
+                            out.parent_checkpoint_id = loaded->parent_checkpoint_id;
+                            out.pending_tools = work.pending_tools;
+                            // Preserve the Suspended checkpoint so callers can still resume with approval.
+                            fail(error);
+                            emit_done();
+                            return out;
+                        }
+                    }
+
+                    if (work.status == durable::RunStatus::Failed && work.pending_tools.empty())
+                    {
+                        detail::drop_incomplete_tool_turn(work.messages);
+                        if (work.messages.empty())
+                        {
+                            Error error;
+                            error.code = ErrorCode::InvalidConfig;
+                            error.message = "Cannot resume failed checkpoint with empty message history";
+                            error.detail = "Supply inject_user_message or override_history";
+                            out.thread_id = work.thread_id;
+                            out.checkpoint_id = loaded->checkpoint_id;
+                            out.parent_checkpoint_id = loaded->parent_checkpoint_id;
+                            fail(error);
+                            emit_done();
+                            return out;
+                        }
+                        if (work.error && work.error->code == ErrorCode::LoopDetected)
+                        {
+                            work.last_signature.clear();
+                            work.repeated_signature_count = 0;
+                        }
+                        work.status = durable::RunStatus::Running;
+                        work.error.reset();
+                        work.stop_reason = StopReason::Completed;
+                    }
+                }
+            }
+
+            if (save_fork_clone_only)
+            {
+                work.checkpoint_id.clear();
+                work.created_at_ms = 0;
+                work.step_label = "fork";
+                const std::string saved_id = store->save(work);
+                histories_[work.thread_id] = work.messages;
+                out.result = work.to_agent_result();
+                out.thread_id = work.thread_id;
+                out.checkpoint_id = saved_id;
+                out.parent_checkpoint_id = work.parent_checkpoint_id;
+                out.status = durable::RunStatus::Completed;
+                emit_done();
+                return out;
+            }
+
+            effective_thread_id = work.thread_id;
+            effective_user_id = work.user_id;
+            out.thread_id = effective_thread_id;
+
+            histories_[effective_thread_id] = std::move(work.messages);
+            result = work.to_agent_result();
+            result.error.reset();
+            result.stop_reason = StopReason::Completed;
+
+            iteration = work.iteration;
+            executed_tool_calls = work.executed_tool_calls;
+            last_signature = work.last_signature;
+            repeated_signature_count = work.repeated_signature_count;
+            terminal_success = work.pending_terminal_stop;
+            aggregate_usage = work.usage.value_or(Usage{});
+            have_usage = work.usage.has_value();
+            run_metadata = std::move(work.metadata);
+            pending_batch.assign(work.pending_tools.begin(), work.pending_tools.end());
+            used_approvals.assign(
+                spec.mode == DurableDispatch::Mode::Start ? 0 : spec.resume_options.approvals.size(),
+                false);
+            checkpointing_active = !is_new_start;
+
+            auto take_matching_approval =
+                [&](const std::string &call_id) -> const durable::ToolApproval *
+            {
+                if (spec.mode == DurableDispatch::Mode::Start)
+                    return nullptr;
+                const auto &apps = spec.resume_options.approvals;
+                for (std::size_t i = 0; i < apps.size(); ++i)
+                {
+                    if (!used_approvals[i] && apps[i].tool_call_id == call_id)
+                    {
+                        used_approvals[i] = true;
+                        return &apps[i];
+                    }
+                }
+                if (apps.size() == 1 && !used_approvals[0] &&
+                    apps[0].tool_call_id.empty() && pending_batch.size() == 1)
+                {
+                    used_approvals[0] = true;
+                    return &apps[0];
+                }
+                return nullptr;
+            };
+
+            const auto before_agent_hooks = hooks_;
+            entered_before_agent_hooks.reserve(before_agent_hooks.size());
+            for (const auto &hook : before_agent_hooks)
+            {
+                entered_before_agent_hooks.push_back(hook);
+                hook->before_agent(effective_user_id, history());
+            }
+            all_before_agent_completed = true;
+
+            if (is_new_start)
+            {
+                save_ckpt("start", durable::RunStatus::Running);
+                checkpointing_active = true;
+            }
+
+            const int max_iterations =
+                run_options.max_iterations >= 0 ? run_options.max_iterations
+                                                : options_.max_iterations;
+            const bool loop_detection = options_.loop_detection.enabled;
+            const int max_repeats = options_.loop_detection.max_repeats;
+            bool abort = false;
+
+            auto drain_pending = [&]()
+            {
+                while (!pending_batch.empty())
+                {
+                    if (is_cancelled(run_options))
+                    {
+                        fail(detail::cancelled_error());
+                        abort = true;
+                        break;
+                    }
+
+                    if (options_.usage_limits.max_tool_calls &&
+                        executed_tool_calls >= *options_.usage_limits.max_tool_calls)
+                    {
+                        Error error;
+                        error.code = ErrorCode::UsageLimitReached;
+                        error.message = "Tool call limit reached";
+                        error.detail = "tool_calls=" + std::to_string(executed_tool_calls);
+                        fail(error);
+                        abort = true;
+                        break;
+                    }
+
+                    durable::PendingToolCall front = pending_batch.front();
+                    ToolCall call{front.id, front.name, front.raw_arguments};
+
+                    if (!front.parse_ok)
+                    {
+                        record_invalid_tool_args(
+                            effective_thread_id,
+                            call,
+                            front.parse_error,
+                            result,
+                            executed_tool_calls,
+                            emit_error,
+                            [&]() { pending_batch.pop_front(); });
+                        if (durable_opts.checkpoint_after_every_tool && !pending_batch.empty())
+                            save_ckpt("after_tool", durable::RunStatus::Running);
+                        continue;
+                    }
+
+                    const durable::ToolApproval *approval = take_matching_approval(front.id);
+                    if (approval)
+                    {
+                        if (approval->action == durable::InterruptAction::Reject)
+                        {
+                            const std::string safe_reason = detail::sanitize_error_text(
+                                approval->rejection_reason.empty()
+                                    ? std::string("Tool call rejected by human reviewer")
+                                    : approval->rejection_reason);
+                            const nlohmann::json result_json = {
+                                {"ok", false},
+                                {"rejected", true},
+                                {"error", safe_reason}};
+
+                            history().push_back(detail::tool_result_message(call.id, result_json));
+
+                            ToolInvocation inv;
+                            inv.id = call.id;
+                            inv.name = call.name;
+                            inv.arguments = front.arguments;
+                            inv.result = result_json;
+                            inv.success = false;
+                            inv.terminal = false;
+                            result.tool_calls.push_back(std::move(inv));
+                            ++executed_tool_calls;
+                            pending_batch.pop_front();
+
+                            emit(StreamChunk::TOOL_RESULT,
+                                 {{"tool_name", call.name},
+                                  {"result", result_json},
+                                  {"tool_call_id", call.id},
+                                  {"success", false},
+                                  {"terminal", false},
+                                  {"rejected", true}});
+
+                            if (durable_opts.checkpoint_after_every_tool && !pending_batch.empty())
+                                save_ckpt("after_tool_rejected", durable::RunStatus::Running);
+                            continue;
+                        }
+
+                        nlohmann::json exec_args = front.arguments;
+                        if (approval->action == durable::InterruptAction::Edit)
+                        {
+                            if (!approval->edited_arguments || !approval->edited_arguments->is_object())
+                            {
+                                record_invalid_tool_args(
+                                    effective_thread_id,
+                                    call,
+                                    "edited tool arguments must be a JSON object",
+                                    result,
+                                    executed_tool_calls,
+                                    emit_error,
+                                    [&]() { pending_batch.pop_front(); });
+                                if (durable_opts.checkpoint_after_every_tool && !pending_batch.empty())
+                                    save_ckpt("after_tool", durable::RunStatus::Running);
+                                continue;
+                            }
+                            exec_args = *approval->edited_arguments;
+                        }
+
+                        run_single_tool_call(
+                            effective_user_id,
+                            effective_thread_id,
+                            call,
+                            std::move(exec_args),
+                            result,
+                            terminal_success,
+                            executed_tool_calls,
+                            emit,
+                            emit_error,
+                            [&]() { pending_batch.pop_front(); });
+                        if (durable_opts.checkpoint_after_every_tool && !pending_batch.empty())
+                            save_ckpt("after_tool", durable::RunStatus::Running);
+                        continue;
+                    }
+
+                    if (policy.matches(call, front.arguments))
+                    {
+                        result.stop_reason = StopReason::Suspended;
+                        save_ckpt("before_tool_interrupt", durable::RunStatus::Suspended);
+                        saved_terminal_state = true;
+                        abort = true;
+                        break;
+                    }
+
+                    run_single_tool_call(
+                        effective_user_id,
+                        effective_thread_id,
+                        call,
+                        front.arguments,
+                        result,
+                        terminal_success,
+                        executed_tool_calls,
+                        emit,
+                        emit_error,
+                        [&]() { pending_batch.pop_front(); });
+                    if (durable_opts.checkpoint_after_every_tool && !pending_batch.empty())
+                        save_ckpt("after_tool", durable::RunStatus::Running);
+                }
+            };
+
+            bool finished_early = false;
+            if (!pending_batch.empty())
+            {
+                drain_pending();
+                if (abort)
+                {
+                    finished_early = true;
+                }
+                else if (terminal_success)
+                {
+                    result.stop_reason = StopReason::TerminalTool;
+                    save_ckpt("terminal_tool", durable::RunStatus::Completed);
+                    saved_terminal_state = true;
+                    finished_early = true;
+                }
+                else if (stop_condition_met(result, iteration, aggregate_usage, have_usage))
+                {
+                    result.stop_reason = StopReason::StopCondition;
+                    save_ckpt("stop_condition", durable::RunStatus::Completed);
+                    saved_terminal_state = true;
+                    finished_early = true;
+                }
+                else
+                {
+                    save_ckpt("after_tools", durable::RunStatus::Running);
+                }
+            }
+
+            if (!finished_early)
+            {
+                for (;;)
+                {
+                    if (is_cancelled(run_options))
+                    {
+                        fail(detail::cancelled_error());
+                        break;
+                    }
+
+                    if (iteration >= max_iterations)
+                    {
+                        Error error;
+                        error.code = ErrorCode::MaxIterationsReached;
+                        error.message = "Agent reached maximum iterations.";
+                        error.detail = "max_iterations=" + std::to_string(max_iterations);
+                        fail(error);
+                        break;
+                    }
+
+                    if (options_.usage_limits.max_total_tokens && have_usage &&
+                        aggregate_usage.total_tokens >= *options_.usage_limits.max_total_tokens)
+                    {
+                        Error error;
+                        error.code = ErrorCode::UsageLimitReached;
+                        error.message = "Token usage limit reached";
+                        error.detail = "total_tokens=" + std::to_string(aggregate_usage.total_tokens);
+                        fail(error);
+                        break;
+                    }
+
+#if AGENT_SDK_HAS_MEMORY
+                    if (compaction_options_.enabled)
+                        memory::ContextCompactor(compaction_options_).compact(history());
+#endif
+                    detail::trim_history(history(), options_.history.max_messages);
+
+                    ProviderRequest provider_request =
+                        adapter_->build_request(history(), tool_schemas_, options_, run_options);
+
+                    const auto before_model_hooks = hooks_;
+                    for (const auto &hook : before_model_hooks)
+                        hook->before_model(effective_user_id, provider_request.body, provider_request.headers);
+                    detail::register_header_secrets(provider_request.headers);
+
+                    HttpRequest http_request;
+                    http_request.method = "POST";
+                    http_request.url = provider_request.url;
+                    http_request.headers = provider_request.headers;
+                    http_request.body = detail::safe_json_dump(provider_request.body);
+                    http_request.content_type = "application/json";
+                    adapter_->finalize_http_request(http_request, options_, run_options);
+                    detail::register_header_secrets(http_request.headers);
+
+                    ProviderTurn turn;
+                    Error stream_error;
+                    if (!stream_turn(http_request, run_options, callback, turn, stream_error))
+                    {
+                        fail(stream_error);
+                        break;
+                    }
+
+                    ++iteration;
+                    result.iterations = iteration;
+                    result.text += turn.text;
+                    result.thinking += turn.thinking;
+                    if (!turn.finish_reason.empty())
+                        result.finish_reason = turn.finish_reason;
+
+                    if (turn.usage)
+                    {
+                        aggregate_usage.add(*turn.usage);
+                        have_usage = true;
+                        result.usage = aggregate_usage;
+                        emit(StreamChunk::USAGE, turn.usage->to_json());
+                    }
+
+                    const auto after_model_hooks = hooks_;
+                    for (const auto &hook : after_model_hooks)
+                    {
+                        hook->after_model(effective_user_id, turn.text, turn.thinking,
+                                          turn.tool_calls, turn.usage);
+                    }
+
+                    if (options_.usage_limits.max_total_tokens && have_usage &&
+                        aggregate_usage.total_tokens >= *options_.usage_limits.max_total_tokens)
+                    {
+                        Error error;
+                        error.code = ErrorCode::UsageLimitReached;
+                        error.message = "Token usage limit reached";
+                        error.detail = "total_tokens=" + std::to_string(aggregate_usage.total_tokens);
+                        fail(error);
+                        break;
+                    }
+
+                    if (turn.tool_calls.empty())
+                    {
+                        if (!turn.text.empty() || !turn.thinking_blocks.empty())
+                        {
+                            nlohmann::json assistant_message = {
+                                {"role", "assistant"},
+                                {"content", turn.text}};
+                            if (!turn.thinking_blocks.empty())
+                                assistant_message["thinking_blocks"] = turn.thinking_blocks;
+                            history().push_back(std::move(assistant_message));
+                        }
+
+                        if (stop_condition_met(result, iteration, aggregate_usage, have_usage))
+                            result.stop_reason = StopReason::StopCondition;
+                        else
+                            result.stop_reason = StopReason::Completed;
+                        save_ckpt("completed", durable::RunStatus::Completed);
+                        saved_terminal_state = true;
+                        break;
+                    }
+
+                    // Ensure every tool call has a deterministic non-empty ID so pending_tools round-trips cleanly.
+                    {
+                        std::set<std::string> used_ids;
+                        for (const auto &call : turn.tool_calls)
+                        {
+                            if (!detail::trim_copy(call.id).empty())
+                                used_ids.insert(call.id);
+                        }
+                        for (std::size_t idx = 0; idx < turn.tool_calls.size(); ++idx)
+                        {
+                            if (detail::trim_copy(turn.tool_calls[idx].id).empty())
+                            {
+                                std::string candidate = "call_" + std::to_string(iteration) +
+                                                        "_" + std::to_string(idx);
+                                std::size_t suffix = 1;
+                                while (used_ids.find(candidate) != used_ids.end())
+                                {
+                                    candidate = "call_" + std::to_string(iteration) + "_" +
+                                                std::to_string(idx) + "_" + std::to_string(suffix++);
+                                }
+                                used_ids.insert(candidate);
+                                turn.tool_calls[idx].id = std::move(candidate);
+                            }
+                        }
+                    }
+
+                    const std::string signature = detail::tool_signature(turn.tool_calls);
+                    if (loop_detection)
+                    {
+                        if (signature == last_signature)
+                        {
+                            ++repeated_signature_count;
+                        }
+                        else
+                        {
+                            last_signature = signature;
+                            repeated_signature_count = 1;
+                        }
+
+                        if (repeated_signature_count >= max_repeats)
+                        {
+                            Error error;
+                            error.code = ErrorCode::LoopDetected;
+                            error.message = "Repeated tool call detected";
+                            error.detail = "The model issued the same tool call batch repeatedly.";
+                            error.tool_signature = signature;
+                            fail(error);
+                            break;
+                        }
+                    }
+
+                    history().push_back(detail::assistant_tool_message(
+                        turn.text, turn.tool_calls, turn.thinking_blocks));
+
+                    pending_batch.clear();
+                    for (const auto &call : turn.tool_calls)
+                    {
+                        durable::PendingToolCall pt;
+                        pt.id = call.id;
+                        pt.name = call.name;
+                        pt.raw_arguments = call.arguments;
+                        pt.parse_ok = detail::parse_json_object(
+                            call.arguments, pt.arguments, pt.parse_error);
+                        if (!pt.parse_ok)
+                            pt.arguments = nlohmann::json::object();
+                        pending_batch.push_back(std::move(pt));
+                    }
+                    terminal_success = false;
+                    save_ckpt("after_model", durable::RunStatus::Running);
+
+                    drain_pending();
+                    if (abort)
+                        break;
+
+                    if (terminal_success)
+                    {
+                        result.stop_reason = StopReason::TerminalTool;
+                        save_ckpt("terminal_tool", durable::RunStatus::Completed);
+                        saved_terminal_state = true;
+                        break;
+                    }
+
+                    if (stop_condition_met(result, iteration, aggregate_usage, have_usage))
+                    {
+                        result.stop_reason = StopReason::StopCondition;
+                        save_ckpt("stop_condition", durable::RunStatus::Completed);
+                        saved_terminal_state = true;
+                        break;
+                    }
+
+                    save_ckpt("after_tools", durable::RunStatus::Running);
+                }
+            }
+        }
+        catch (const std::exception &e)
+        {
+            Error error;
+            error.code = ErrorCode::InternalError;
+            error.message = "An internal error occurred.";
+            error.detail = e.what();
+            fail(error);
+        }
+        catch (...)
+        {
+            Error error;
+            error.code = ErrorCode::InternalError;
+            error.message = "An internal error occurred.";
+            error.detail = "unknown exception";
+            fail(error);
+        }
+
+        if (!saved_terminal_state && checkpointing_active)
+        {
+            try
+            {
+                save_ckpt("failed", durable::RunStatus::Failed);
+            }
+            catch (const std::exception &e)
+            {
+                logf(LogLevel::Warning,
+                     "failed to save failure checkpoint: {}",
+                     detail::sanitize_error_text(e.what()));
+            }
+            catch (...)
+            {
+                logf(LogLevel::Warning, "failed to save failure checkpoint");
+            }
+        }
+
+        history_cleanup.run();
+        emit_done();
+
+        const auto after_agent_hooks =
+            all_before_agent_completed ? hooks_ : entered_before_agent_hooks;
+        for (const auto &hook : after_agent_hooks)
+        {
+            try
+            {
+                hook->after_agent(effective_user_id, result);
+            }
+            catch (const std::exception &e)
+            {
+                logf(LogLevel::Warning, "after_agent hook threw: {}", e.what());
+            }
+            catch (...)
+            {
+                logf(LogLevel::Warning, "after_agent hook threw an unknown exception");
+            }
+        }
+
+        return out;
+    }
+#endif
+
 private:
+    template <typename EmitErrorFn, typename OnCommittedFn>
+    void record_invalid_tool_args(const std::string &history_key,
+                                  const ToolCall &call,
+                                  const std::string &parse_error,
+                                  AgentResult &result,
+                                  int &executed_tool_calls,
+                                  const EmitErrorFn &emit_error,
+                                  const OnCommittedFn &on_committed)
+    {
+        const std::string safe_parse_error = detail::sanitize_error_text(parse_error);
+        Error error;
+        error.code = ErrorCode::InvalidToolArguments;
+        error.message = "Invalid tool arguments for '" + call.name + "'";
+        error.detail = safe_parse_error;
+        error.tool_signature = call.name;
+        emit_error(error);
+
+        const nlohmann::json result_json = {
+            {"ok", false},
+            {"error", detail::sanitize_error_text("invalid arguments: " + safe_parse_error)}};
+        histories_[history_key].push_back(detail::tool_result_message(call.id, result_json));
+
+        ToolInvocation invocation;
+        invocation.id = call.id;
+        invocation.name = call.name;
+        invocation.arguments = nlohmann::json::object();
+        invocation.result = result_json;
+        invocation.success = false;
+        result.tool_calls.push_back(std::move(invocation));
+        ++executed_tool_calls;
+        on_committed();
+    }
+
+    template <typename EmitFn, typename EmitErrorFn, typename OnCommittedFn>
+    void run_single_tool_call(const std::string &hook_user_id,
+                              const std::string &history_key,
+                              const ToolCall &call,
+                              nlohmann::json arguments,
+                              AgentResult &result,
+                              bool &terminal_success,
+                              int &executed_tool_calls,
+                              const EmitFn &emit,
+                              const EmitErrorFn &emit_error,
+                              const OnCommittedFn &on_committed)
+    {
+        ToolInvocation invocation;
+        invocation.id = call.id;
+        invocation.name = call.name;
+        invocation.arguments = arguments;
+
+        std::string block_message;
+        const auto before_tool_hooks = hooks_;
+        for (const auto &hook : before_tool_hooks)
+        {
+            ToolDecision decision = hook->before_tool(hook_user_id, call, arguments);
+            if (!decision.allow)
+            {
+                block_message = decision.block_message.empty()
+                                    ? "Tool call blocked by hook"
+                                    : decision.block_message;
+                break;
+            }
+            if (decision.arguments)
+                arguments = *decision.arguments;
+            if (!arguments.is_object())
+                break;
+        }
+
+        if (!block_message.empty())
+        {
+            const std::string safe_block = detail::sanitize_error_text(block_message);
+            Error error;
+            error.code = ErrorCode::ToolExecutionError;
+            error.message = "Tool call blocked: " + call.name;
+            error.detail = safe_block;
+            error.tool_signature = call.name;
+            emit_error(error);
+
+            const nlohmann::json result_json = {
+                {"ok", false},
+                {"error", safe_block}};
+            histories_[history_key].push_back(detail::tool_result_message(call.id, result_json));
+
+            invocation.arguments = arguments.is_object() ? arguments : nlohmann::json::object();
+            invocation.result = result_json;
+            invocation.success = false;
+            result.tool_calls.push_back(std::move(invocation));
+            ++executed_tool_calls;
+            on_committed();
+            return;
+        }
+
+        if (!arguments.is_object())
+        {
+            Error error;
+            error.code = ErrorCode::InvalidToolArguments;
+            error.message = "Invalid tool arguments for '" + call.name + "'";
+            error.detail = "before_tool hook modified arguments to non-object " +
+                           std::string(arguments.type_name());
+            error.tool_signature = call.name;
+            emit_error(error);
+
+            const nlohmann::json result_json = {
+                {"ok", false},
+                {"error", error.detail}};
+            histories_[history_key].push_back(detail::tool_result_message(call.id, result_json));
+
+            invocation.arguments = nlohmann::json::object();
+            invocation.result = result_json;
+            invocation.success = false;
+            result.tool_calls.push_back(std::move(invocation));
+            ++executed_tool_calls;
+            on_committed();
+            return;
+        }
+
+        invocation.arguments = arguments;
+
+        emit(StreamChunk::TOOL_CALL,
+             {{"tool_name", call.name},
+              {"arguments", arguments},
+              {"tool_call_id", call.id}});
+
+        const auto started = std::chrono::steady_clock::now();
+        nlohmann::json tool_result;
+        bool success = true;
+        std::shared_ptr<Tool> tool = tools_.find(call.name);
+
+        if (!tool)
+        {
+            success = false;
+            tool_result = {
+                {"ok", false},
+                {"error", detail::sanitize_error_text("unknown tool: " + call.name)}};
+
+            Error error;
+            error.code = ErrorCode::UnknownTool;
+            error.message = "Unknown tool: " + call.name;
+            error.tool_signature = call.name;
+            emit_error(error);
+        }
+        else
+        {
+            try
+            {
+                tool_result = tool->execute(arguments);
+            }
+            catch (const std::exception &e)
+            {
+                success = false;
+                const std::string safe_error = detail::sanitize_error_text(e.what());
+                tool_result = {{"ok", false}, {"error", safe_error}};
+
+                Error error;
+                error.code = ErrorCode::ToolExecutionError;
+                error.message = "Tool '" + call.name + "' failed";
+                error.detail = safe_error;
+                error.tool_signature = call.name;
+                emit_error(error);
+            }
+            catch (...)
+            {
+                success = false;
+                tool_result = {
+                    {"ok", false},
+                    {"error", "tool threw an unknown exception"}};
+
+                Error error;
+                error.code = ErrorCode::ToolExecutionError;
+                error.message = "Tool '" + call.name + "' failed";
+                error.detail = "unknown exception";
+                error.tool_signature = call.name;
+                emit_error(error);
+            }
+        }
+
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+
+        invocation.duration_ms = elapsed.count();
+        invocation.result = tool_result;
+        invocation.success = success;
+
+        bool terminal = false;
+        if (success && tool)
+            terminal = tool->isTerminalResult(tool_result);
+        invocation.terminal = terminal;
+
+        // Commit history, result record, and durable pending-queue removal atomically before emitting/after_tool.
+        histories_[history_key].push_back(detail::tool_result_message(call.id, tool_result));
+        const ToolInvocation committed_invocation = invocation;
+        result.tool_calls.push_back(std::move(invocation));
+        ++executed_tool_calls;
+        if (terminal)
+            terminal_success = true;
+        on_committed();
+
+        emit(StreamChunk::TOOL_RESULT,
+             {{"tool_name", call.name},
+              {"result", tool_result},
+              {"tool_call_id", call.id},
+              {"success", success},
+              {"terminal", terminal}});
+
+        const auto after_tool_hooks = hooks_;
+        for (const auto &hook : after_tool_hooks)
+            hook->after_tool(hook_user_id, committed_invocation);
+    }
+
     LlmProvider provider_;
     std::string model_;
     std::string system_prompt_;
@@ -1570,6 +2857,9 @@ private:
     std::vector<std::shared_ptr<AgentHook>> hooks_;
 #if AGENT_SDK_HAS_MEMORY
     memory::CompactionOptions compaction_options_;
+#endif
+#if AGENT_SDK_HAS_DURABLE
+    durable::DurableOptions durable_options_;
 #endif
     bool executing_ = false;
     mutable std::recursive_mutex mutex_;
@@ -1911,6 +3201,111 @@ inline memory::CompactionStats Agent::compactHistory(const std::string &user_id)
     memory::CompactionOptions opts = pImpl->compaction_options_;
     opts.enabled = true;
     return memory::ContextCompactor(std::move(opts)).compact(it->second);
+}
+#endif
+
+#if AGENT_SDK_HAS_DURABLE
+inline void Agent::setCheckpointStore(std::shared_ptr<durable::CheckpointStore> store,
+                                      durable::InterruptPolicy interrupt_policy)
+{
+    pImpl->set_checkpoint_store(std::move(store), std::move(interrupt_policy));
+}
+
+inline void Agent::setDurableOptions(durable::DurableOptions options)
+{
+    pImpl->set_durable_options(std::move(options));
+}
+
+inline durable::DurableOptions Agent::durableOptions() const
+{
+    return pImpl->durable_options();
+}
+
+inline std::shared_ptr<durable::CheckpointStore> Agent::checkpointStore() const
+{
+    return pImpl->checkpoint_store();
+}
+
+inline durable::DurableResult Agent::runDurable(const std::string &thread_id,
+                                                const std::string &message,
+                                                RunOptions run_options,
+                                                const std::string &user_id)
+{
+    AgentImpl::DurableDispatch spec;
+    spec.mode = AgentImpl::DurableDispatch::Mode::Start;
+    spec.thread_id = thread_id;
+    spec.user_id = user_id;
+    spec.message = message;
+    spec.run_options = std::move(run_options);
+    return pImpl->execute_durable(spec, nullptr);
+}
+
+inline durable::DurableResult Agent::runDurableStream(const std::string &thread_id,
+                                                      const std::string &message,
+                                                      StreamCallback callback,
+                                                      RunOptions run_options,
+                                                      const std::string &user_id)
+{
+    AgentImpl::DurableDispatch spec;
+    spec.mode = AgentImpl::DurableDispatch::Mode::Start;
+    spec.thread_id = thread_id;
+    spec.user_id = user_id;
+    spec.message = message;
+    spec.run_options = std::move(run_options);
+    return pImpl->execute_durable(spec, &callback);
+}
+
+inline durable::DurableResult Agent::resumeRun(const std::string &thread_id,
+                                               durable::ResumeOptions resume_options,
+                                               StreamCallback callback)
+{
+    AgentImpl::DurableDispatch spec;
+    spec.mode = AgentImpl::DurableDispatch::Mode::ResumeThread;
+    spec.thread_id = thread_id;
+    spec.resume_options = std::move(resume_options);
+    const StreamCallback *cb_ptr = callback ? &callback : nullptr;
+    return pImpl->execute_durable(spec, cb_ptr);
+}
+
+inline durable::DurableResult Agent::resumeFromCheckpoint(const std::string &checkpoint_id,
+                                                          durable::ResumeOptions resume_options,
+                                                          StreamCallback callback)
+{
+    AgentImpl::DurableDispatch spec;
+    spec.mode = AgentImpl::DurableDispatch::Mode::ResumeCheckpoint;
+    spec.checkpoint_id = checkpoint_id;
+    spec.resume_options = std::move(resume_options);
+    const StreamCallback *cb_ptr = callback ? &callback : nullptr;
+    return pImpl->execute_durable(spec, cb_ptr);
+}
+
+inline durable::DurableResult Agent::forkFromCheckpoint(
+    const std::string &checkpoint_id,
+    const std::string &new_thread_id,
+    const std::optional<std::string> &new_user_message,
+    durable::ResumeOptions resume_options,
+    StreamCallback callback)
+{
+    AgentImpl::DurableDispatch spec;
+    spec.mode = AgentImpl::DurableDispatch::Mode::ForkCheckpoint;
+    spec.checkpoint_id = checkpoint_id;
+    spec.new_thread_id = new_thread_id;
+    spec.fork_message = new_user_message;
+    spec.resume_options = std::move(resume_options);
+    const StreamCallback *cb_ptr = callback ? &callback : nullptr;
+    return pImpl->execute_durable(spec, cb_ptr);
+}
+
+inline std::vector<durable::AgentCheckpoint> Agent::getCheckpoints(
+    const std::string &thread_id) const
+{
+    return pImpl->get_checkpoints(thread_id);
+}
+
+inline std::vector<durable::AgentCheckpoint> Agent::getCheckpointLineage(
+    const std::string &checkpoint_id) const
+{
+    return pImpl->get_checkpoint_lineage(checkpoint_id);
 }
 #endif
 
