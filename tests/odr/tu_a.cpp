@@ -4,6 +4,14 @@
 
 #include "agent_sdk/agent_sdk.hpp"
 
+struct OdrReflectedItem
+{
+    std::string label;
+    int weight = 0;
+};
+
+AGENT_SDK_STRUCT(OdrReflectedItem, AGENT_SDK_FIELD(label), AGENT_SDK_FIELD(weight))
+
 int odr_translation_unit_a()
 {
     auto tool = agent_sdk::makeTool(
@@ -44,6 +52,10 @@ int odr_translation_unit_a()
     ckpt.step_label = "init";
     const std::string ckpt_id = ckpt_store->save(ckpt);
 
+    const auto rf = agent_sdk::structured::response_format_for<OdrReflectedItem>();
+    const nlohmann::json sample = {{"label", "ok"}, {"weight", 3}};
+    const auto vr = agent_sdk::structured::validate_json_schema(sample, rf.schema);
+
     const bool extra_ok =
         gemini.provider() == agent_sdk::LlmProvider::GEMINI &&
         std::string(agent_sdk::to_string(agent_sdk::LlmProvider::OPENAI)) == "openai" &&
@@ -51,7 +63,7 @@ int odr_translation_unit_a()
         !compactor.options().summary_prefix.empty() &&
         !rt_session.is_connected() && rt_init.is_object() &&
         exporter->spans().size() == 1 && suite.metrics().size() == 1 &&
-        !ckpt_id.empty();
+        !ckpt_id.empty() && vr.valid;
     return agent.options().max_iterations +
            static_cast<int>(tool->isTerminal() ? 1 : 0) +
            (extra_ok ? 0 : 100);

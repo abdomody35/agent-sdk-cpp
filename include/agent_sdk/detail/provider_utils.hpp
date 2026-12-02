@@ -17,6 +17,7 @@
 #include "agent_sdk/content.hpp"
 #include "agent_sdk/detail/json_utils.hpp"
 #include "agent_sdk/options.hpp"
+#include "agent_sdk/structured/schema.hpp"
 
 namespace agent_sdk
 {
@@ -31,6 +32,56 @@ inline nlohmann::json openai_tool_choice(const std::string &choice)
         return nlohmann::json("required");
     return {{"type", "function"}, {"function", {{"name", choice}}}};
 }
+
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+inline const structured::ResponseFormat *effective_response_format(
+    const AgentOptions &options,
+    const RunOptions &run_options)
+{
+    const structured::ResponseFormat *rf = nullptr;
+    if (run_options.response_format)
+        rf = &(*run_options.response_format);
+    else if (options.model.response_format)
+        rf = &(*options.model.response_format);
+
+    if (!rf || rf->kind == structured::ResponseFormatKind::Text)
+        return nullptr;
+    return rf;
+}
+
+inline nlohmann::json openai_response_format_json(const structured::ResponseFormat &rf)
+{
+    if (rf.kind == structured::ResponseFormatKind::JsonObject)
+        return {{"type", "json_object"}};
+
+    nlohmann::json schema =
+        rf.strict ? structured::normalize_strict_object_schema(rf.schema) : rf.schema;
+    nlohmann::json js = {
+        {"name", rf.name},
+        {"schema", std::move(schema)},
+        {"strict", rf.strict}};
+    if (!rf.description.empty())
+        js["description"] = rf.description;
+    return {{"type", "json_schema"}, {"json_schema", std::move(js)}};
+}
+
+inline nlohmann::json openai_responses_text_format_json(const structured::ResponseFormat &rf)
+{
+    if (rf.kind == structured::ResponseFormatKind::JsonObject)
+        return {{"type", "json_object"}};
+
+    nlohmann::json schema =
+        rf.strict ? structured::normalize_strict_object_schema(rf.schema) : rf.schema;
+    nlohmann::json fmt = {
+        {"type", "json_schema"},
+        {"name", rf.name},
+        {"schema", std::move(schema)},
+        {"strict", rf.strict}};
+    if (!rf.description.empty())
+        fmt["description"] = rf.description;
+    return fmt;
+}
+#endif
 
 inline void apply_model_settings(nlohmann::json &body, const ModelSettings &settings)
 {
@@ -48,20 +99,38 @@ inline void apply_model_settings(nlohmann::json &body, const ModelSettings &sett
         body["enable_thinking"] = *settings.enable_thinking;
 }
 
+inline void merge_extra_body_value(nlohmann::json &target,
+                                   const nlohmann::json &overlay,
+                                   const std::string &key)
+{
+    // Tagged format unions must replace cleanly instead of inheriting stale sibling fields.
+    if (key == "response_format" || key == "format" || key == "textFormat" ||
+        key == "responseJsonSchema" || !target.is_object() || !overlay.is_object())
+    {
+        target = overlay;
+        return;
+    }
+    if (target.contains("type") && overlay.contains("type") &&
+        target["type"].is_string() && overlay["type"].is_string() &&
+        target["type"].get_ref<const std::string &>() !=
+            overlay["type"].get_ref<const std::string &>())
+    {
+        target = overlay;
+        return;
+    }
+    for (auto it = overlay.begin(); it != overlay.end(); ++it)
+        merge_extra_body_value(target[it.key()], it.value(), it.key());
+}
+
 inline void apply_extra_body(nlohmann::json &body,
                              const std::map<std::string, nlohmann::json> &extra)
 {
     for (const auto &entry : extra)
     {
-        if (body.is_object() && body.contains(entry.first) &&
-            body[entry.first].is_object() && entry.second.is_object())
-        {
-            merge_into(body[entry.first], entry.second);
-        }
+        if (body.is_object() && body.contains(entry.first))
+            merge_extra_body_value(body[entry.first], entry.second, entry.first);
         else
-        {
             body[entry.first] = entry.second;
-        }
     }
 }
 

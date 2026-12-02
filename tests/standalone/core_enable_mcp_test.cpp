@@ -12,8 +12,8 @@
 #error "CORE_ONLY + ENABLE_MCP must enable AGENT_SDK_HAS_MCP"
 #endif
 
-#if AGENT_SDK_HAS_MEMORY != 0 || AGENT_SDK_HAS_REALTIME != 0 || AGENT_SDK_HAS_TELEMETRY != 0 || AGENT_SDK_HAS_EVALS != 0 || AGENT_SDK_HAS_DURABLE != 0
-#error "CORE_ONLY + ENABLE_MCP must keep memory, realtime, telemetry, evals, and durable disabled"
+#if AGENT_SDK_HAS_MEMORY != 0 || AGENT_SDK_HAS_REALTIME != 0 || AGENT_SDK_HAS_TELEMETRY != 0 || AGENT_SDK_HAS_EVALS != 0 || AGENT_SDK_HAS_DURABLE != 0 || AGENT_SDK_HAS_STRUCTURED_OUTPUT != 0
+#error "CORE_ONLY + ENABLE_MCP must keep other modules disabled"
 #endif
 
 TEST_SUITE("selective core_only toggles")

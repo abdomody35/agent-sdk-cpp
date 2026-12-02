@@ -9,6 +9,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Structured outputs & C++17 struct schema reflection
+  (`include/agent_sdk/structured/`): `ResponseFormat` (`Text`, `JsonObject`,
+  `JsonSchema`), `"response_format"` JSON config support, provider-native wire
+  mapping across all 9 dialects (OpenAI Chat & Azure, OpenAI Responses,
+  Anthropic & Vertex Claude, Gemini & Vertex Gemini, Ollama, Cohere, Bedrock),
+  `normalize_strict_object_schema`, deterministic `validate_json_schema` (draft
+  types, bounds, `enum`/`const`, `anyOf`/`oneOf`/`allOf`, `$ref` cycle guard),
+  `SchemaTraits<T>`, ISO C++17 `AGENT_SDK_STRUCT` / `AGENT_SDK_EMPTY_STRUCT` /
+  `AGENT_SDK_FIELD*` macros (including recursive struct `$defs`/`$ref` reflection)
+  and macro-free `make_struct_descriptor`, `Agent::runStructured<T>` /
+  `runStructuredJson` with bounded validation repair retries, and
+  `examples/structured_outputs.cpp`.
 - Durable execution, state checkpointing, HITL interrupts, and time-travel
   (`include/agent_sdk/durable/`, `StopReason::Suspended`): versioned
   `AgentCheckpoint` snapshots, `InMemoryCheckpointStore`, atomic POSIX
@@ -21,11 +33,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Compile-time feature toggles in `include/agent_sdk/config.hpp`
   (`AGENT_SDK_CORE_ONLY`, `AGENT_SDK_NO_MULTIMODAL`, `AGENT_SDK_NO_MCP`,
   `AGENT_SDK_NO_MEMORY`, `AGENT_SDK_NO_REALTIME`, `AGENT_SDK_NO_TELEMETRY`,
-  `AGENT_SDK_NO_EVALS`, `AGENT_SDK_NO_DURABLE`, `AGENT_SDK_ENABLE_MULTIMODAL`,
-  `AGENT_SDK_ENABLE_MCP`, `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`,
+  `AGENT_SDK_NO_EVALS`, `AGENT_SDK_NO_DURABLE`, `AGENT_SDK_NO_STRUCTURED_OUTPUT`,
+  `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
+  `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`,
   `AGENT_SDK_ENABLE_TELEMETRY`, `AGENT_SDK_ENABLE_EVALS`,
-  `AGENT_SDK_ENABLE_DURABLE`) honored across both modular headers and
-  amalgamated root single headers.
+  `AGENT_SDK_ENABLE_DURABLE`, `AGENT_SDK_ENABLE_STRUCTURED_OUTPUT`) honored
+  across both modular headers and amalgamated root single headers.
 - Built-in OpenTelemetry GenAI tracing & evaluation suite (`include/agent_sdk/telemetry/otel.hpp`,
   `include/agent_sdk/eval/eval.hpp`): RAII spans with 128-bit/64-bit IDs,
   W3C `traceparent` header propagation, privacy-by-default attribute redaction/bounds,

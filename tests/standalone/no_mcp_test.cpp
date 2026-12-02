@@ -15,8 +15,8 @@
 #error "AGENT_SDK_NO_MCP must keep AGENT_SDK_HAS_MEMORY enabled"
 #endif
 
-#if AGENT_SDK_HAS_REALTIME != 1 || AGENT_SDK_HAS_TELEMETRY != 1 || AGENT_SDK_HAS_EVALS != 1 || AGENT_SDK_HAS_DURABLE != 1
-#error "AGENT_SDK_NO_MCP must keep realtime, telemetry, evals, and durable enabled"
+#if AGENT_SDK_HAS_REALTIME != 1 || AGENT_SDK_HAS_TELEMETRY != 1 || AGENT_SDK_HAS_EVALS != 1 || AGENT_SDK_HAS_DURABLE != 1 || AGENT_SDK_HAS_STRUCTURED_OUTPUT != 1
+#error "AGENT_SDK_NO_MCP must keep realtime, telemetry, evals, durable, and structured_output enabled"
 #endif
 
 TEST_SUITE("modular feature toggles")

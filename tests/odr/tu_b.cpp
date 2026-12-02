@@ -3,6 +3,14 @@
 
 #include "agent_sdk/agent_sdk.hpp"
 
+struct OdrReflectedItem
+{
+    std::string label;
+    int weight = 0;
+};
+
+AGENT_SDK_STRUCT(OdrReflectedItem, AGENT_SDK_FIELD(label), AGENT_SDK_FIELD(weight))
+
 int odr_translation_unit_b()
 {
     auto tool = agent_sdk::makeTool(
@@ -44,12 +52,17 @@ int odr_translation_unit_b()
     ckpt.step_label = "init";
     const std::string ckpt_id = ckpt_store->save(ckpt);
 
+    OdrReflectedItem item;
+    std::string perr;
+    const bool parsed_item = agent_sdk::structured::SchemaTraits<OdrReflectedItem>::from_json(
+        nlohmann::json{{"label", "b"}, {"weight", 4}}, item, perr);
+
     const bool extra_ok =
         bedrock.provider() == agent_sdk::LlmProvider::BEDROCK &&
         encoded_parts.size() == 1 && client->connect().ok && hits.empty() &&
         !rt_session.is_connected() && rt_turn.size() == 1 &&
         exporter->spans().size() == 1 && suite.metrics().size() == 1 &&
-        !ckpt_id.empty();
+        !ckpt_id.empty() && parsed_item;
     return static_cast<int>(history.size()) +
            (agent.provider() == agent_sdk::LlmProvider::OLLAMA ? 1 : 0) +
            (extra_ok ? 0 : 100);

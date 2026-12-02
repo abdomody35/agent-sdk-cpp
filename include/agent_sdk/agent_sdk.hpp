@@ -20,6 +20,7 @@
 #include "agent_sdk/mcp/server.hpp"
 #include "agent_sdk/memory/memory.hpp"
 #include "agent_sdk/realtime/realtime.hpp"
+#include "agent_sdk/structured/structured.hpp"
 #include "agent_sdk/telemetry/otel.hpp"
 
 #endif // AGENT_SDK_INCLUDED

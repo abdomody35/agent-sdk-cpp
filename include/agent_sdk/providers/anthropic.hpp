@@ -426,6 +426,28 @@ inline nlohmann::json anthropic_build_request_body(const std::string &model,
     body["stream"] = true;
     body["messages"] = std::move(converted);
 
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+    if (!run_options.response_format && options.model.response_format)
+    {
+        const auto &rf = *options.model.response_format;
+        if (rf.kind == structured::ResponseFormatKind::JsonObject &&
+            options.extra_body.count("output_config") == 0)
+        {
+            if (!system.empty())
+                system += "\n\n";
+            system += "Respond with a valid JSON object only. Do not include markdown fences or extra prose.";
+        }
+        else if (rf.kind == structured::ResponseFormatKind::JsonSchema)
+        {
+            nlohmann::json schema =
+                rf.strict ? structured::normalize_strict_object_schema(rf.schema) : rf.schema;
+            body["output_config"] = {
+                {"format",
+                 {{"type", "json_schema"}, {"schema", std::move(schema)}}}};
+        }
+    }
+#endif
+
     if (!system.empty())
         body["system"] = system;
 
@@ -463,6 +485,48 @@ inline nlohmann::json anthropic_build_request_body(const std::string &model,
     }
 
     apply_extra_body(body, options.extra_body);
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+    if (run_options.response_format)
+    {
+        if (body.contains("output_config") && body["output_config"].is_object())
+        {
+            body["output_config"].erase("format");
+            if (body["output_config"].empty())
+                body.erase("output_config");
+        }
+        const auto &rf = *run_options.response_format;
+        if (rf.kind == structured::ResponseFormatKind::JsonSchema)
+        {
+            if (!body.contains("output_config") || !body["output_config"].is_object())
+                body["output_config"] = nlohmann::json::object();
+            nlohmann::json schema =
+                rf.strict ? structured::normalize_strict_object_schema(rf.schema) : rf.schema;
+            body["output_config"]["format"] = {
+                {"type", "json_schema"}, {"schema", std::move(schema)}};
+        }
+        else if (rf.kind == structured::ResponseFormatKind::JsonObject &&
+                 run_options.extra_body.count("output_config") == 0)
+        {
+            const std::string json_note =
+                "Respond with a valid JSON object only. Do not include markdown fences or extra prose.";
+            if (!body.contains("system"))
+            {
+                body["system"] = json_note;
+            }
+            else if (body["system"].is_string())
+            {
+                std::string &sys_str = body["system"].get_ref<std::string &>();
+                if (!sys_str.empty())
+                    sys_str += "\n\n";
+                sys_str += json_note;
+            }
+            else if (body["system"].is_array())
+            {
+                body["system"].push_back({{"type", "text"}, {"text", json_note}});
+            }
+        }
+    }
+#endif
     apply_extra_body(body, run_options.extra_body);
 
     if (body.contains("thinking") && body["thinking"].is_object())

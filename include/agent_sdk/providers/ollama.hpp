@@ -255,8 +255,45 @@ public:
             body["options"]["stop"] = options.model.stop;
         if (options.model.enable_thinking)
             body["think"] = *options.model.enable_thinking;
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (options.model.response_format &&
+            options.model.response_format->kind != structured::ResponseFormatKind::Text)
+        {
+            const auto &rf = *options.model.response_format;
+            if (rf.kind == structured::ResponseFormatKind::JsonObject)
+            {
+                body["format"] = "json";
+            }
+            else if (rf.kind == structured::ResponseFormatKind::JsonSchema)
+            {
+                body["format"] =
+                    rf.strict ? structured::normalize_strict_object_schema(rf.schema)
+                              : rf.schema;
+            }
+        }
+#endif
 
         apply_extra_body(body, options.extra_body);
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (run_options.response_format)
+        {
+            const auto &rf = *run_options.response_format;
+            if (rf.kind == structured::ResponseFormatKind::Text)
+            {
+                body.erase("format");
+            }
+            else if (rf.kind == structured::ResponseFormatKind::JsonObject)
+            {
+                body["format"] = "json";
+            }
+            else if (rf.kind == structured::ResponseFormatKind::JsonSchema)
+            {
+                body["format"] =
+                    rf.strict ? structured::normalize_strict_object_schema(rf.schema)
+                              : rf.schema;
+            }
+        }
+#endif
         apply_extra_body(body, run_options.extra_body);
 
         request.body = std::move(body);

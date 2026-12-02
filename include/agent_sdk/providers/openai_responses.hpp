@@ -400,8 +400,37 @@ public:
             body["reasoning"] = {{"summary", "auto"}};
             body["include"] = nlohmann::json::array({"reasoning.encrypted_content"});
         }
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (options.model.response_format &&
+            options.model.response_format->kind != structured::ResponseFormatKind::Text)
+        {
+            body["text"]["format"] =
+                openai_responses_text_format_json(*options.model.response_format);
+        }
+#endif
 
         apply_extra_body(body, options.extra_body);
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (run_options.response_format)
+        {
+            if (run_options.response_format->kind == structured::ResponseFormatKind::Text)
+            {
+                if (body.contains("text") && body["text"].is_object())
+                {
+                    body["text"].erase("format");
+                    if (body["text"].empty())
+                        body.erase("text");
+                }
+            }
+            else
+            {
+                if (!body.contains("text") || !body["text"].is_object())
+                    body["text"] = nlohmann::json::object();
+                body["text"]["format"] =
+                    openai_responses_text_format_json(*run_options.response_format);
+            }
+        }
+#endif
         apply_extra_body(body, run_options.extra_body);
 
         request.body = std::move(body);

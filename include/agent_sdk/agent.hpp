@@ -43,6 +43,7 @@
 #include "agent_sdk/options.hpp"
 #include "agent_sdk/provider.hpp"
 #include "agent_sdk/providers/factory.hpp"
+#include "agent_sdk/structured/structured.hpp"
 #include "agent_sdk/telemetry/otel.hpp"
 #include "agent_sdk/tool.hpp"
 #include "agent_sdk/transport.hpp"
@@ -340,6 +341,16 @@ inline AgentOptions options_from_json(const nlohmann::json &config)
         options.model.tool_choice = config["tool_choice"].get<std::string>();
     if (config.contains("enable_thinking"))
         options.model.enable_thinking = config["enable_thinking"].get<bool>();
+    if (config.contains("response_format"))
+    {
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        options.model.response_format =
+            structured::ResponseFormat::from_json(config["response_format"]);
+#else
+        throw std::invalid_argument(
+            "agent config 'response_format' requires AGENT_SDK_HAS_STRUCTURED_OUTPUT");
+#endif
+    }
 
     if (config.contains("base_url"))
         options.base_url = config["base_url"].get<std::string>();
@@ -514,6 +525,24 @@ public:
         const std::string &checkpoint_id) const;
 #endif
 
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+    /// Run a turn enforcing `schema` with bounded automatic repair retries.
+    structured::StructuredResult<nlohmann::json> runStructuredJson(
+        const std::string &user_id,
+        const std::string &message,
+        const nlohmann::json &schema,
+        std::string schema_name = "structured_output",
+        structured::StructuredOptions options = {});
+
+    /// Run a turn enforcing `SchemaTraits<T>` and decoding the typed C++ struct/value.
+    template <typename T>
+    structured::StructuredResult<T> runStructured(
+        const std::string &user_id,
+        const std::string &message,
+        structured::StructuredOptions options = {},
+        std::string schema_name = {});
+#endif
+
     void addHook(std::shared_ptr<AgentHook> hook);
 
     /// Process-wide log sink. Equivalent to `agent_sdk::set_logger`.
@@ -533,6 +562,16 @@ public:
     const AgentOptions &options() const;
 
 private:
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+    template <typename T, typename ParseFn>
+    structured::StructuredResult<T> execute_structured_loop(
+        const std::string &user_id,
+        const std::string &message,
+        const std::string &schema_name,
+        const nlohmann::json &schema,
+        const structured::StructuredOptions &structured_options,
+        const ParseFn &parse_fn);
+#endif
     class AgentImpl;
     std::unique_ptr<AgentImpl> pImpl;
 };
@@ -832,6 +871,10 @@ public:
             throw std::invalid_argument("temperature must be finite");
         if (options_.model.top_p && !std::isfinite(*options_.model.top_p))
             throw std::invalid_argument("top_p must be finite");
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (options_.model.response_format)
+            options_.model.response_format->validate();
+#endif
 
         if (!custom_adapter)
         {
@@ -870,10 +913,19 @@ public:
                          : std::make_unique<HttplibTransport>();
     }
 
+    struct ExecuteBudgetState
+    {
+        Usage prior_usage;
+        bool has_prior_usage = false;
+        int prior_tool_calls = 0;
+        std::string final_turn_text;
+    };
+
     AgentResult execute(const std::string &user_id,
                         const nlohmann::json &user_content,
                         const StreamCallback *callback,
-                        const RunOptions &run_options)
+                        const RunOptions &run_options,
+                        ExecuteBudgetState *budget_state = nullptr)
     {
         // Serialize runs of the same agent; hooks may re-enter history access.
         std::lock_guard<std::recursive_mutex> run_lock(mutex_);
@@ -955,6 +1007,26 @@ public:
             return result;
         }
 
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (run_options.response_format)
+        {
+            try
+            {
+                run_options.response_format->validate();
+            }
+            catch (const std::exception &e)
+            {
+                Error error;
+                error.code = ErrorCode::InvalidConfig;
+                error.message = "Invalid run response_format";
+                error.detail = e.what();
+                fail(error);
+                emit_done();
+                return result;
+            }
+        }
+#endif
+
         struct HistoryCleanupGuard
         {
             std::map<std::string, std::vector<nlohmann::json>> &histories;
@@ -1017,10 +1089,13 @@ public:
 
             std::string last_signature;
             int repeated_signature_count = 0;
-            int executed_tool_calls = 0;
+            int executed_tool_calls = budget_state ? budget_state->prior_tool_calls : 0;
             int iteration = 0;
-            Usage aggregate_usage;
-            bool have_usage = false;
+            Usage run_usage;
+            Usage aggregate_usage = budget_state ? budget_state->prior_usage : Usage{};
+            bool have_usage = budget_state ? budget_state->has_prior_usage : false;
+            if (budget_state)
+                budget_state->final_turn_text.clear();
             bool abort = false;
 
             for (;;)
@@ -1086,15 +1161,18 @@ public:
                 ++iteration;
                 result.iterations = iteration;
                 result.text += turn.text;
+                if (budget_state)
+                    budget_state->final_turn_text = turn.text;
                 result.thinking += turn.thinking;
                 if (!turn.finish_reason.empty())
                     result.finish_reason = turn.finish_reason;
 
                 if (turn.usage)
                 {
+                    run_usage.add(*turn.usage);
                     aggregate_usage.add(*turn.usage);
                     have_usage = true;
-                    result.usage = aggregate_usage;
+                    result.usage = run_usage;
                     emit(StreamChunk::USAGE, turn.usage->to_json());
                 }
 
@@ -1687,6 +1765,26 @@ public:
             emit_done();
             return out;
         }
+
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (run_options.response_format)
+        {
+            try
+            {
+                run_options.response_format->validate();
+            }
+            catch (const std::exception &e)
+            {
+                Error error;
+                error.code = ErrorCode::InvalidConfig;
+                error.message = "Invalid run response_format";
+                error.detail = e.what();
+                fail(error);
+                emit_done();
+                return out;
+            }
+        }
+#endif
 
         if (spec.mode != DurableDispatch::Mode::Start && spec.resume_options.override_history)
         {
@@ -3306,6 +3404,292 @@ inline std::vector<durable::AgentCheckpoint> Agent::getCheckpointLineage(
     const std::string &checkpoint_id) const
 {
     return pImpl->get_checkpoint_lineage(checkpoint_id);
+}
+#endif
+
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+template <typename T, typename ParseFn>
+inline structured::StructuredResult<T> Agent::execute_structured_loop(
+    const std::string &user_id,
+    const std::string &message,
+    const std::string &schema_name,
+    const nlohmann::json &schema,
+    const structured::StructuredOptions &structured_options,
+    const ParseFn &parse_fn)
+{
+    std::lock_guard<std::recursive_mutex> lock(pImpl->mutex_);
+    detail::register_header_secrets(structured_options.run_options.extra_headers);
+
+    structured::StructuredResult<T> out;
+    const std::string effective_name =
+        schema_name.empty() ? std::string("structured_output") : schema_name;
+
+    structured::ResponseFormat rf;
+    try
+    {
+        structured_options.validate();
+        if (!structured::is_valid_schema_name(effective_name))
+        {
+            throw std::invalid_argument(
+                "ResponseFormat json_schema name must match [A-Za-z0-9_-]{1,64}");
+        }
+        if (!schema.is_object() && !schema.is_boolean())
+        {
+            throw std::invalid_argument(
+                "ResponseFormat schema must be a JSON object or boolean");
+        }
+
+        const bool is_unconstrained_schema = schema.is_object() && schema.empty();
+        if (is_unconstrained_schema)
+        {
+            rf = structured::ResponseFormat::json_object();
+            rf.name = effective_name;
+            rf.schema = schema;
+        }
+        else
+        {
+            rf = structured::ResponseFormat::json_schema(
+                effective_name, schema, structured_options.strict_schema);
+            rf.validate();
+        }
+        if (structured_options.run_options.response_format)
+            structured_options.run_options.response_format->validate();
+    }
+    catch (const std::exception &e)
+    {
+        Error error;
+        error.code = ErrorCode::InvalidConfig;
+        error.message = "Invalid structured output configuration";
+        error.detail = detail::sanitize_error_text(e.what());
+        out.agent_result.stop_reason = StopReason::Error;
+        out.agent_result.error = std::move(error);
+        return out;
+    }
+
+    RunOptions eff_run_opts = structured_options.run_options;
+    if (!eff_run_opts.response_format.has_value())
+    {
+        if (structured_options.use_provider_response_format)
+            eff_run_opts.response_format = rf;
+        else
+            eff_run_opts.response_format = structured::ResponseFormat::text();
+    }
+
+    Usage agg_usage;
+    bool have_usage = false;
+    int total_iterations = 0;
+    std::vector<ToolInvocation> all_tool_calls;
+    std::string all_thinking;
+    std::string last_failure;
+
+    for (int attempt = 0; attempt <= structured_options.max_validation_retries; ++attempt)
+    {
+        if (attempt > 0)
+        {
+            if (eff_run_opts.cancel_flag && eff_run_opts.cancel_flag->load())
+            {
+                out.agent_result.stop_reason = StopReason::Cancelled;
+                out.agent_result.error = detail::cancelled_error();
+                out.agent_result.iterations = total_iterations;
+                out.agent_result.tool_calls = std::move(all_tool_calls);
+                out.agent_result.thinking = std::move(all_thinking);
+                if (have_usage)
+                    out.agent_result.usage = agg_usage;
+                return out;
+            }
+            if (options().usage_limits.max_total_tokens && have_usage &&
+                agg_usage.total_tokens >= *options().usage_limits.max_total_tokens)
+            {
+                Error error;
+                error.code = ErrorCode::UsageLimitReached;
+                error.message = "Token usage limit reached";
+                error.detail = "total_tokens=" + std::to_string(agg_usage.total_tokens);
+                out.agent_result.stop_reason = StopReason::UsageLimitReached;
+                out.agent_result.error = std::move(error);
+                out.agent_result.iterations = total_iterations;
+                out.agent_result.tool_calls = std::move(all_tool_calls);
+                out.agent_result.thinking = std::move(all_thinking);
+                out.agent_result.usage = agg_usage;
+                return out;
+            }
+        }
+
+        const std::string prompt =
+            (attempt == 0)
+                ? message
+                : ("Your previous response did not conform to the required JSON schema '" +
+                   rf.name + "'.\nValidation error: " +
+                   detail::sanitize_error_text(last_failure, 1024) +
+                   "\nReturn ONLY valid JSON matching schema '" + rf.name + "'.");
+
+        AgentImpl::ExecuteBudgetState budget_state;
+        budget_state.prior_usage = agg_usage;
+        budget_state.has_prior_usage = have_usage;
+        budget_state.prior_tool_calls = static_cast<int>(all_tool_calls.size());
+
+        AgentResult turn_res =
+            pImpl->execute(user_id, nlohmann::json(prompt), nullptr, eff_run_opts, &budget_state);
+        out.attempts = attempt + 1;
+        total_iterations += turn_res.iterations;
+        all_thinking += turn_res.thinking;
+        all_tool_calls.insert(all_tool_calls.end(),
+                              std::make_move_iterator(turn_res.tool_calls.begin()),
+                              std::make_move_iterator(turn_res.tool_calls.end()));
+        if (turn_res.usage)
+        {
+            agg_usage.add(*turn_res.usage);
+            have_usage = true;
+        }
+
+        out.agent_result.text = turn_res.text;
+        out.agent_result.thinking = all_thinking;
+        out.agent_result.tool_calls = all_tool_calls;
+        out.agent_result.usage = have_usage ? std::optional<Usage>(agg_usage) : std::nullopt;
+        out.agent_result.stop_reason = turn_res.stop_reason;
+        out.agent_result.iterations = total_iterations;
+        out.agent_result.finish_reason = turn_res.finish_reason;
+        out.agent_result.error = turn_res.error;
+
+        if (!turn_res.ok() || turn_res.stop_reason != StopReason::Completed)
+            return out;
+
+        if (options().usage_limits.max_total_tokens && have_usage &&
+            agg_usage.total_tokens >= *options().usage_limits.max_total_tokens)
+        {
+            Error error;
+            error.code = ErrorCode::UsageLimitReached;
+            error.message = "Token usage limit reached";
+            error.detail = "total_tokens=" + std::to_string(agg_usage.total_tokens);
+            out.agent_result.stop_reason = StopReason::UsageLimitReached;
+            out.agent_result.error = std::move(error);
+            return out;
+        }
+
+        const std::string &final_text = budget_state.final_turn_text;
+        const std::vector<nlohmann::json> candidates =
+            structured::extract_json_candidates(final_text, structured_options.extract_fenced_json);
+        if (candidates.empty())
+        {
+            const std::string raw_err = detail::trim_copy(final_text).empty()
+                                            ? std::string("model response is empty")
+                                            : std::string("response did not contain valid JSON");
+            const std::string safe_err = detail::sanitize_error_text(raw_err);
+            out.validation_errors = {{"$", safe_err}};
+            last_failure = safe_err;
+            continue;
+        }
+
+        std::vector<structured::ValidationError> best_errors;
+        std::string best_failure;
+        bool have_preferred_failure = false;
+
+        for (std::size_t idx = 0; idx < candidates.size(); ++idx)
+        {
+            const nlohmann::json &cand = candidates[idx];
+            structured::ValidationResult vr = structured::validate_structured_output(
+                cand, rf.schema, structured_options.strict_schema);
+            if (!vr.valid)
+            {
+                for (auto &ve : vr.errors)
+                {
+                    ve.path = detail::sanitize_error_text(ve.path);
+                    ve.message = detail::sanitize_error_text(ve.message);
+                }
+                const bool skip_citation_penalty =
+                    (candidates.size() > 1 && idx == 0 && cand.is_array() && cand.size() == 1 &&
+                     cand[0].is_number_integer());
+                if (!have_preferred_failure && !skip_citation_penalty)
+                {
+                    const std::string summary =
+                        structured::ValidationResult{false, vr.errors}.summary();
+                    best_failure = summary.empty() ? std::string("schema validation failed") : summary;
+                    best_errors = std::move(vr.errors);
+                    have_preferred_failure = true;
+                }
+                else if (best_errors.empty())
+                {
+                    const std::string summary =
+                        structured::ValidationResult{false, vr.errors}.summary();
+                    best_failure = summary.empty() ? std::string("schema validation failed") : summary;
+                    best_errors = std::move(vr.errors);
+                }
+                continue;
+            }
+
+            T typed_val{};
+            std::string type_err;
+            if (!parse_fn(cand, typed_val, type_err))
+            {
+                const std::string safe_type_err = detail::sanitize_error_text(type_err);
+                if (!have_preferred_failure)
+                {
+                    best_errors = {{"$", safe_type_err}};
+                    best_failure = safe_type_err;
+                    have_preferred_failure = true;
+                }
+                continue;
+            }
+
+            out.raw_json = cand;
+            out.value = std::move(typed_val);
+            out.validation_errors.clear();
+            return out;
+        }
+
+        out.validation_errors = std::move(best_errors);
+        last_failure = best_failure.empty() ? std::string("schema validation failed") : best_failure;
+    }
+
+    Error exhausted;
+    exhausted.code = ErrorCode::InvalidResponse;
+    exhausted.message = "Structured output failed validation after retries";
+    exhausted.detail = detail::sanitize_error_text(last_failure);
+    out.agent_result.stop_reason = StopReason::Error;
+    out.agent_result.error = std::move(exhausted);
+    return out;
+}
+
+inline structured::StructuredResult<nlohmann::json> Agent::runStructuredJson(
+    const std::string &user_id,
+    const std::string &message,
+    const nlohmann::json &schema,
+    std::string schema_name,
+    structured::StructuredOptions options)
+{
+    return execute_structured_loop<nlohmann::json>(
+        user_id,
+        message,
+        schema_name,
+        schema,
+        options,
+        [](const nlohmann::json &j, nlohmann::json &out, std::string &)
+        {
+            out = j;
+            return true;
+        });
+}
+
+template <typename T>
+inline structured::StructuredResult<T> Agent::runStructured(
+    const std::string &user_id,
+    const std::string &message,
+    structured::StructuredOptions options,
+    std::string schema_name)
+{
+    const std::string effective_name =
+        schema_name.empty() ? structured::detail_structured::resolve_schema_name<T>()
+                            : std::move(schema_name);
+    const nlohmann::json schema = structured::SchemaTraits<T>::schema();
+    return execute_structured_loop<T>(
+        user_id,
+        message,
+        effective_name,
+        schema,
+        options,
+        [](const nlohmann::json &j, T &out, std::string &err)
+        {
+            return structured::SchemaTraits<T>::from_json(j, out, err);
+        });
 }
 #endif
 

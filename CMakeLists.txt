@@ -86,11 +86,13 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
         tests/contract/realtime_test.cpp
         tests/contract/telemetry_and_eval_test.cpp
         tests/contract/durable_test.cpp
+        tests/contract/structured_output_test.cpp
         tests/unit/multimodal_and_base64_test.cpp
         tests/unit/memory_test.cpp
         tests/unit/realtime_test.cpp
         tests/unit/telemetry_and_eval_test.cpp
         tests/unit/durable_test.cpp
+        tests/unit/structured_output_test.cpp
         tests/adversarial/robustness_test.cpp
     )
     if(AGENT_SDK_ENABLE_HTTPS)
@@ -336,6 +338,25 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
         endif()
         agent_sdk_apply_warnings(agent_sdk_core_enable_durable_tests)
         add_test(NAME agent_sdk_core_enable_durable_tests COMMAND agent_sdk_core_enable_durable_tests)
+
+        # Selective CORE_ONLY + ENABLE_STRUCTURED_OUTPUT on standalone header.
+        add_executable(agent_sdk_core_enable_structured_output_tests
+            tests/main.cpp
+            tests/standalone/core_enable_structured_output_test.cpp
+        )
+        add_dependencies(agent_sdk_core_enable_structured_output_tests agent_sdk_copy_standalone_header)
+        target_include_directories(agent_sdk_core_enable_structured_output_tests PRIVATE
+            ${CMAKE_CURRENT_BINARY_DIR}/isolated_headers/standalone
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
+        )
+        target_compile_features(agent_sdk_core_enable_structured_output_tests PRIVATE cxx_std_17)
+        target_link_libraries(agent_sdk_core_enable_structured_output_tests PRIVATE Threads::Threads)
+        if(AGENT_SDK_ENABLE_HTTPS)
+            target_compile_definitions(agent_sdk_core_enable_structured_output_tests PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+            target_link_libraries(agent_sdk_core_enable_structured_output_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        endif()
+        agent_sdk_apply_warnings(agent_sdk_core_enable_structured_output_tests)
+        add_test(NAME agent_sdk_core_enable_structured_output_tests COMMAND agent_sdk_core_enable_structured_output_tests)
     endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/agent_sdk.h")
@@ -567,6 +588,25 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
     agent_sdk_apply_warnings(agent_sdk_no_durable_tests)
     add_test(NAME agent_sdk_no_durable_tests COMMAND agent_sdk_no_durable_tests)
 
+    # Modular headers compiled with AGENT_SDK_NO_STRUCTURED_OUTPUT while keeping other modules enabled.
+    add_executable(agent_sdk_no_structured_output_tests
+        tests/main.cpp
+        tests/standalone/no_structured_output_test.cpp
+    )
+    target_include_directories(agent_sdk_no_structured_output_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/third_party
+    )
+    target_compile_features(agent_sdk_no_structured_output_tests PRIVATE cxx_std_17)
+    target_link_libraries(agent_sdk_no_structured_output_tests PRIVATE Threads::Threads)
+    if(AGENT_SDK_ENABLE_HTTPS)
+        target_compile_definitions(agent_sdk_no_structured_output_tests PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+        target_link_libraries(agent_sdk_no_structured_output_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    agent_sdk_apply_warnings(agent_sdk_no_structured_output_tests)
+    add_test(NAME agent_sdk_no_structured_output_tests COMMAND agent_sdk_no_structured_output_tests)
+
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(
@@ -589,6 +629,7 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
             agent_sdk_core_enable_telemetry_tests
             agent_sdk_core_enable_evals_tests
             agent_sdk_core_enable_durable_tests
+            agent_sdk_core_enable_structured_output_tests
             agent_sdk_legacy_header_tests
             agent_sdk_single_header_tests
             agent_sdk_http_only_tests
@@ -598,7 +639,8 @@ if(AGENT_SDK_BUILD_TESTS AND BUILD_TESTING)
             agent_sdk_no_realtime_tests
             agent_sdk_no_telemetry_tests
             agent_sdk_no_evals_tests
-            agent_sdk_no_durable_tests)
+            agent_sdk_no_durable_tests
+            agent_sdk_no_structured_output_tests)
             if(TARGET ${target})
                 target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
                 target_link_options(${target} PRIVATE -fsanitize=address,undefined)
@@ -623,6 +665,7 @@ if(AGENT_SDK_BUILD_EXAMPLES)
         realtime_session
         telemetry_and_evals
         durable_agent
+        structured_outputs
     )
     if(AGENT_SDK_ENABLE_HTTPS)
         list(APPEND AGENT_SDK_EXAMPLES openrouter_example)

@@ -34,6 +34,10 @@
 #error "AGENT_SDK_CORE_ONLY must disable AGENT_SDK_HAS_DURABLE"
 #endif
 
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT != 0
+#error "AGENT_SDK_CORE_ONLY must disable AGENT_SDK_HAS_STRUCTURED_OUTPUT"
+#endif
+
 using namespace agent_sdk;
 using namespace agent_sdk_test;
 

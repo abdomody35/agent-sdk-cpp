@@ -237,8 +237,44 @@ public:
             body["thinking"] = {
                 {"type", *options.model.enable_thinking ? "enabled" : "disabled"}};
         }
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (options.model.response_format &&
+            options.model.response_format->kind != structured::ResponseFormatKind::Text)
+        {
+            const auto &rf = *options.model.response_format;
+            nlohmann::json rf_obj = {{"type", "json_object"}};
+            if (rf.kind == structured::ResponseFormatKind::JsonSchema)
+            {
+                rf_obj["json_schema"] =
+                    rf.strict ? structured::normalize_strict_object_schema(rf.schema)
+                              : rf.schema;
+            }
+            body["response_format"] = std::move(rf_obj);
+        }
+#endif
 
         apply_extra_body(body, options.extra_body);
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (run_options.response_format)
+        {
+            const auto &rf = *run_options.response_format;
+            if (rf.kind == structured::ResponseFormatKind::Text)
+            {
+                body.erase("response_format");
+            }
+            else
+            {
+                nlohmann::json rf_obj = {{"type", "json_object"}};
+                if (rf.kind == structured::ResponseFormatKind::JsonSchema)
+                {
+                    rf_obj["json_schema"] =
+                        rf.strict ? structured::normalize_strict_object_schema(rf.schema)
+                                  : rf.schema;
+                }
+                body["response_format"] = std::move(rf_obj);
+            }
+        }
+#endif
         apply_extra_body(body, run_options.extra_body);
 
         request.body = std::move(body);

@@ -105,7 +105,23 @@ public:
             body["tools"] = tool_schemas;
 
         apply_model_settings(body, options.model);
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (options.model.response_format &&
+            options.model.response_format->kind != structured::ResponseFormatKind::Text)
+        {
+            body["response_format"] = openai_response_format_json(*options.model.response_format);
+        }
+#endif
         apply_extra_body(body, options.extra_body);
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+        if (run_options.response_format)
+        {
+            if (run_options.response_format->kind == structured::ResponseFormatKind::Text)
+                body.erase("response_format");
+            else
+                body["response_format"] = openai_response_format_json(*run_options.response_format);
+        }
+#endif
         apply_extra_body(body, run_options.extra_body);
 
         request.body = std::move(body);

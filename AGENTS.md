@@ -47,24 +47,27 @@ Layering, from leaves to root:
    Base64/MIME helpers, line buffering, SSE, think tags, strict JSON parsing,
    redaction (note `detail/provider_utils.hpp` bridges Layer 2/3 `content.hpp`
    and `options.hpp` into Layer 4 `providers/*`).
-2. `error.hpp`, `types.hpp`, `content.hpp` — `ErrorCode`, `Error`, `Usage`,
-   `ToolCall`, `ToolInvocation`, `AgentResult`, `StreamChunk`, `ContentPart`.
+2. `error.hpp`, `types.hpp`, `content.hpp`, `structured/schema.hpp` — `ErrorCode`, `Error`, `Usage`,
+   `ToolCall`, `ToolInvocation`, `AgentResult`, `StreamChunk`, `ContentPart`,
+   structured `ResponseFormat`, JSON Schema validator, and C++17 `SchemaTraits<T>` reflection.
 3. `logging.hpp`, `options.hpp`, `hooks.hpp`, `history.hpp`, `tool.hpp`,
    `transport.hpp` — configuration, lifecycle, tools, HTTP.
 4. `provider.hpp`, `providers/*`, `mcp/*`, `memory/*`, `realtime/*`,
-   `telemetry/*`, `eval/*`, `durable/*` — build requests, decode streams, native MCP
-   JSON-RPC protocol/transports/client/server, embeddings, vector/file memory,
-   context compaction, bidirectional realtime WebSocket sessions, OpenTelemetry
-   GenAI tracing/OTLP export, evaluation suites/metrics, and durable execution/checkpointing.
-5. `agent.hpp` — the run loop, durable checkpointing & HITL resume/fork, hooks,
-   retries, limits, cancellation, MCP, memory & telemetry wiring.
+   `telemetry/*`, `eval/*`, `durable/*`, `structured/structured.hpp` — build requests,
+   decode streams, native MCP JSON-RPC protocol/transports/client/server, embeddings,
+   vector/file memory, context compaction, bidirectional realtime WebSocket sessions,
+   OpenTelemetry GenAI tracing/OTLP export, evaluation suites/metrics, durable
+   execution/checkpointing, and structured output orchestration types.
+5. `agent.hpp` — the run loop, durable checkpointing & HITL resume/fork, structured
+   output validation/retry loop, hooks, retries, limits, cancellation, MCP, memory &
+   telemetry wiring.
 6. `agent_sdk.hpp` — modular umbrella header, amalgamated into the root single headers.
 
 Rules:
 
 - A header may only include headers in its own or a lower layer. No cycles.
 - Optional module headers (`content.hpp`, `mcp/*`, `memory/*`, `realtime/*`,
-  `telemetry/*`, `eval/*`, `durable/*`) must
+  `telemetry/*`, `eval/*`, `durable/*`, `structured/*`) must
   `#include "agent_sdk/config.hpp"` and wrap their entire body (including system
   includes) in `#if AGENT_SDK_HAS_*` so `AGENT_SDK_CORE_ONLY` / `AGENT_SDK_NO_*`
   work identically in modular and amalgamated single-header distributions.

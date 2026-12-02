@@ -460,10 +460,12 @@ disable optional modules at compile time:
 - `AGENT_SDK_NO_TELEMETRY` — disables `telemetry::Tracer`, spans, and `OtlpHttpSpanExporter`
 - `AGENT_SDK_NO_EVALS` — disables `eval::EvalSuite`, built-in metrics, and LLM judges
 - `AGENT_SDK_NO_DURABLE` — disables `durable::CheckpointStore`, HITL interrupts, and `Agent::runDurable`/`resumeRun`/`forkFromCheckpoint`
+- `AGENT_SDK_NO_STRUCTURED_OUTPUT` — disables `structured::ResponseFormat`, JSON Schema validation, `SchemaTraits<T>` reflection, and `Agent::runStructured`/`runStructuredJson`
 - `AGENT_SDK_CORE_ONLY` — disables all optional modules unless selectively
   re-enabled with `AGENT_SDK_ENABLE_MULTIMODAL`, `AGENT_SDK_ENABLE_MCP`,
   `AGENT_SDK_ENABLE_MEMORY`, `AGENT_SDK_ENABLE_REALTIME`,
-  `AGENT_SDK_ENABLE_TELEMETRY`, `AGENT_SDK_ENABLE_EVALS`, or `AGENT_SDK_ENABLE_DURABLE`
+  `AGENT_SDK_ENABLE_TELEMETRY`, `AGENT_SDK_ENABLE_EVALS`,
+  `AGENT_SDK_ENABLE_DURABLE`, or `AGENT_SDK_ENABLE_STRUCTURED_OUTPUT`
 
 ## Memory, Embeddings & Context Compaction
 
@@ -563,6 +565,42 @@ if (paused.suspended()) {
 
 Disable via `AGENT_SDK_NO_DURABLE` (or selective `AGENT_SDK_CORE_ONLY` + `AGENT_SDK_ENABLE_DURABLE`).
 
+## Structured Outputs & C++17 Schema Reflection (`structured/`)
+
+Bind a C++17 struct directly to provider constrained decoding (`response_format` /
+`text.format` / `output_config` / `generationConfig` / `outputConfig` / `format`)
+plus deterministic client-side schema validation and bounded automatic retries:
+
+```cpp
+struct WeatherReport
+{
+    std::string city;
+    int temperature_c = 0;
+    std::string condition;
+    std::optional<std::string> advisory;
+};
+
+AGENT_SDK_STRUCT(WeatherReport,
+    AGENT_SDK_FIELD_DESC(city, "City name"),
+    AGENT_SDK_FIELD_DESC(temperature_c, "Temperature in Celsius"),
+    AGENT_SDK_FIELD_ENUM(condition, "Sky condition", "sunny", "cloudy", "rainy"),
+    AGENT_SDK_FIELD(advisory)
+)
+
+const auto res = agent.runStructured<WeatherReport>("user-1", "Weather in Cairo?");
+if (res.ok()) {
+    std::cout << res.value->city << ": " << res.value->temperature_c << "C\n";
+}
+```
+
+Raw JSON schemas are supported via `agent.runStructuredJson(user_id, message, schema)` or
+by configuring `AgentOptions::model.response_format` / `RunOptions::response_format`
+(and the `"response_format"` JSON config key). Zero-field structs use
+`AGENT_SDK_EMPTY_STRUCT(Type)`, and self-referential structs (`std::vector<Node>`)
+automatically emit `$defs`/`$ref` with bounded deserialization depth.
+
+Disable via `AGENT_SDK_NO_STRUCTURED_OUTPUT` (or selective `AGENT_SDK_CORE_ONLY` + `AGENT_SDK_ENABLE_STRUCTURED_OUTPUT`).
+
 Intentional hardening changes in 1.0:
 
 - Streaming requires a completion marker; truncated streams are errors.
@@ -611,6 +649,7 @@ include/agent_sdk/        modular public headers
   telemetry/              OpenTelemetry spans & OTLP/HTTP JSON exporter
   eval/                   evaluation suites, deterministic metrics & LLM judges
   durable/                checkpointing, crash recovery, HITL & time-travel
+  structured/             ResponseFormat, JSON Schema validator & C++17 SchemaTraits
   providers/              wire-format adapters
 third_party/              pinned nlohmann/json and cpp-httplib
 tests/                    unit, contract, adversarial, ODR, standalone

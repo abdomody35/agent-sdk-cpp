@@ -13,9 +13,11 @@
 #include <string>
 #include <vector>
 
+#include "agent_sdk/config.hpp"
 #include "agent_sdk/detail/json_include.hpp"
 
 #include "agent_sdk/hooks.hpp"
+#include "agent_sdk/structured/schema.hpp"
 
 namespace agent_sdk
 {
@@ -67,6 +69,10 @@ struct ModelSettings
     std::optional<std::string> tool_choice;
     /// Provider extension (Unsloth/vLLM style). Only emitted when set.
     std::optional<bool> enable_thinking;
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+    /// Optional structured output format applied to provider requests.
+    std::optional<structured::ResponseFormat> response_format;
+#endif
 };
 
 struct CloudOptions
@@ -119,6 +125,10 @@ struct RunOptions
     std::map<std::string, std::string> extra_headers;
     std::optional<std::chrono::milliseconds> read_timeout;
     std::shared_ptr<std::atomic<bool>> cancel_flag;
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+    /// Per-run override for `AgentOptions::model.response_format`.
+    std::optional<structured::ResponseFormat> response_format;
+#endif
 };
 
 } // namespace agent_sdk

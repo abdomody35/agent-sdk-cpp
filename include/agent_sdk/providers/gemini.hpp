@@ -466,10 +466,54 @@ inline nlohmann::json gemini_build_body(const std::vector<nlohmann::json> &messa
         else
             generation_config["thinkingConfig"] = {{"thinkingBudget", 0}};
     }
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+    if (options.model.response_format &&
+        options.model.response_format->kind != structured::ResponseFormatKind::Text)
+    {
+        const auto &rf = *options.model.response_format;
+        generation_config["responseMimeType"] = "application/json";
+        if (rf.kind == structured::ResponseFormatKind::JsonSchema)
+        {
+            generation_config["responseJsonSchema"] =
+                rf.strict ? structured::normalize_strict_object_schema(rf.schema) : rf.schema;
+        }
+    }
+#endif
     if (!generation_config.empty())
         body["generationConfig"] = std::move(generation_config);
 
     apply_extra_body(body, options.extra_body);
+#if AGENT_SDK_HAS_STRUCTURED_OUTPUT
+    if (run_options.response_format)
+    {
+        const auto &rf = *run_options.response_format;
+        if (rf.kind == structured::ResponseFormatKind::Text)
+        {
+            if (body.contains("generationConfig") && body["generationConfig"].is_object())
+            {
+                body["generationConfig"].erase("responseMimeType");
+                body["generationConfig"].erase("responseJsonSchema");
+                if (body["generationConfig"].empty())
+                    body.erase("generationConfig");
+            }
+        }
+        else
+        {
+            if (!body.contains("generationConfig") || !body["generationConfig"].is_object())
+                body["generationConfig"] = nlohmann::json::object();
+            body["generationConfig"]["responseMimeType"] = "application/json";
+            if (rf.kind == structured::ResponseFormatKind::JsonSchema)
+            {
+                body["generationConfig"]["responseJsonSchema"] =
+                    rf.strict ? structured::normalize_strict_object_schema(rf.schema) : rf.schema;
+            }
+            else
+            {
+                body["generationConfig"].erase("responseJsonSchema");
+            }
+        }
+    }
+#endif
     apply_extra_body(body, run_options.extra_body);
 
     return body;
